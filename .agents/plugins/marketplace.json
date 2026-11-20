@@ -1,0 +1,12 @@
+{
+  "name": "memory-bridge-development",
+  "interface": {"displayName": "Memory Bridge"},
+  "plugins": [
+    {
+      "name": "angelbot-memory-bridge",
+      "source": {"source": "local", "path": "./packages/memory-bridge"},
+      "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
+      "category": "Productivity"
+    }
+  ]
+}

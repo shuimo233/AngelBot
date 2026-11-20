@@ -45,6 +45,12 @@ CHECKS = {
         Check("frontend unit tests", ("npm", "test", "--", "--run")),
         Check("frontend production build", ("npm", "run", "build")),
     ),
+    "memory": (
+        Check("Memory Bridge tests", (
+            "uv", "run", "--offline", "--frozen", "--no-sync", "--project", "packages/memory-bridge",
+            "python", "-m", "pytest", "-q", "packages/memory-bridge/tests",
+        )),
+    ),
     "backend": (
         Check("Rust formatting", ("cargo", "fmt", "--manifest-path", TAURI_MANIFEST, "--check")),
         Check("Rust type check", ("cargo", "check", "--manifest-path", TAURI_MANIFEST)),
@@ -70,7 +76,8 @@ PROFILES = {
     + CHECKS["backend"][:2],
     "frontend": CHECKS["frontend"],
     "backend": CHECKS["backend"],
-    "full": CHECKS["workspace"] + CHECKS["frontend"] + CHECKS["backend"],
+    "memory": CHECKS["memory"],
+    "full": CHECKS["workspace"] + CHECKS["memory"] + CHECKS["frontend"] + CHECKS["backend"],
     # Explicit opt-in: never append native credential I/O to backend/full/CI.
     "native-storage": (
         Check("native Windows storage credentials", (

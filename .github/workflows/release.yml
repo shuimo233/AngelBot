@@ -114,6 +114,11 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Install locked Memory Bridge dependencies
+        run: |
+          python -m pip install uv==0.7.13
+          uv sync --locked --extra test --project packages/memory-bridge
+
       - name: Run canonical verification
         run: python scripts/verify.py full
 

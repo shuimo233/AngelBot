@@ -11,6 +11,9 @@ to stop approved development or ask for routine confirmation.
 
 ## Choose evidence for the changed contract
 
+- Prepare the standalone memory plugin's test dependencies with
+  `uv sync --locked --extra test --project packages/memory-bridge` before
+  the first `memory` or `full` run. Both profiles run its tests offline.
 - During implementation, run the smallest relevant regression using the existing
   npm/Cargo runners. Route focused commands through
   `scripts.verify.run_check(Check(...), fail_fast=True)` to reuse its isolated

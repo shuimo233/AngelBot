@@ -97,6 +97,8 @@ Windows 桌面版的桌宠默认关闭，可从外观设置或托盘打开。拖
 
 普通卸载默认保留资料；如果显式选择删除应用数据，资料及其目录内的迁移备份也会删除。备份文件应保存在该目录之外。
 
+[Memory Bridge](packages/memory-bridge/README.md) 提供独立的本地记忆 MCP 服务。Codex、Claude 等客户端可以通过 stdio 记录和回查带证据的项目决策，无需启动 AngelBot 桌面应用。
+
 <details>
 <summary>支持的附件与限制</summary>
 

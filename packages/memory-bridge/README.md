@@ -1,0 +1,145 @@
+# Memory Bridge
+
+Memory Bridge is a standalone local MCP server for source evidence, decisions,
+and task state. It keeps original events in SQLite and builds recall from
+versioned records that cite those events. Codex, Claude, and other stdio MCP
+clients can use it without running AngelBot or configuring a model on the server.
+
+## Install and connect
+
+Use Python 3.11 or newer and [uv](https://docs.astral.sh/uv/). Set the project path
+to the `packages/memory-bridge` directory in a checkout or the `plugin` directory
+in a packaged copy. The following commands use PowerShell.
+
+```powershell
+$bridge = (Resolve-Path packages/memory-bridge).Path
+$bridgeUv = (Get-Command uv -CommandType Application).Source
+& $bridgeUv sync --locked --project "$bridge"
+& $bridgeUv run --offline --no-sync --project "$bridge" angelbot-memory-bridge check
+```
+
+Run the registration command for your client in a terminal. Then start a new
+conversation and check that `memory_context` is available.
+
+```powershell
+codex mcp add memory-bridge -- "$bridgeUv" run --offline --no-sync --project "$bridge" angelbot-memory-bridge serve
+claude mcp add --transport stdio memory-bridge -- "$bridgeUv" run --offline --no-sync --project "$bridge" angelbot-memory-bridge serve
+```
+
+Any stdio client can launch the same command and arguments. Use absolute paths
+for both the `uv` executable and `--project` when the client has a different PATH
+or working directory. Stdout carries MCP messages during `serve`.
+
+For Claude Desktop, merge the entry below into `claude_desktop_config.json` and
+replace both example paths. Fully quit and reopen the desktop app to load the
+change. [Claude Desktop configuration locations](https://py.sdk.modelcontextprotocol.io/get-started/real-host/#claude-desktop)
+
+```json
+{
+  "mcpServers": {
+    "memory-bridge": {
+      "command": "C:\\Tools\\uv.exe",
+      "args": [
+        "run", "--offline", "--no-sync", "--project", "C:\\Tools\\memory-bridge",
+        "angelbot-memory-bridge", "serve"
+      ]
+    }
+  }
+}
+```
+
+To install through a local Codex marketplace, run this from a repository checkout
+and supply a new or empty destination.
+
+```powershell
+python scripts/package_memory_bridge.py "$bridgeMarketplace"
+codex plugin marketplace add "$bridgeMarketplace"
+codex plugin add angelbot-memory-bridge@memory-bridge-local
+```
+
+First launch from the plugin can install locked dependencies. The packaged copy
+contains source, manifests, dependency metadata, documentation, and the license.
+
+## Storage and compatibility
+
+The server binds one workspace at process startup. `--workspace` defaults to
+`default` regardless of the client's current project or directory. Give each
+project its own workspace name when you want separate recall. Add `--db` with an
+absolute path to use a separate SQLite file. To share records between clients,
+configure both clients with the same file and workspace. Workspace selection
+restricts MCP calls and has no effect on operating-system access to the file.
+
+The application-data path remains
+`%LOCALAPPDATA%/AngelBotMemoryBridge/memory.sqlite3` on Windows and
+`${XDG_DATA_HOME:-~/.local/share}/angelbot-memory-bridge/memory.sqlite3` otherwise.
+To recover records from the 0.1.0 plugin, add `--workspace angelbot` after `serve`
+in the client launch command or JSON argument list. If the earlier setup used
+a custom workspace or `--db` path, pass those same values. Existing events,
+versions, and idempotency keys remain usable. Only dedicated Memory Bridge
+databases are accepted.
+
+`check` opens or initializes the selected database and reports the workspace
+revision. `rebuild` reconstructs the selected workspace's records and search
+projection from its event log. Both commands accept `--db` and `--workspace`.
+Keep the SQLite file private and back it up while clients are stopped. Revoked
+records retain their evidence and historical versions.
+
+## Use with a client
+
+For a synthetic walkthrough, use a temporary database and set
+`--workspace cookbook-demo`.
+
+1. Call `memory_append` with `kind: "user_decision"`, `content: "Use metric units in recipes."`
+   and `idempotency_key: "cookbook/units/source-v1"`. Save the returned `event_id`.
+2. Call `memory_write` with `key: "recipe-units"`, `kind: "decision"`,
+   `content: "Use metric units."`, `evidence_ids` containing that ID,
+   `expected_version: 0`, and `idempotency_key: "cookbook/units/write-v1"`.
+3. Call `memory_context` with `query: "recipe units"`. Use `memory_read_event` to
+   verify the original evidence. `memory_search` looks up active records by
+   keywords. `memory_get` reads the current record or a specified historical version.
+4. Append new evidence before correcting a record. Call `memory_write` with the
+   same record key, a new idempotency key, and the last observed
+   `expected_version`. `memory_revoke` also requires a current version, a reason,
+   evidence, and its own idempotency key.
+
+Every write needs a stable idempotency key. Retry the same mutation with the same
+key and arguments. Changed arguments under the same key return a conflict.
+Records can be a `constraint`, `decision`, `preference`, `task_state`, or `lesson`.
+A task-scoped record needs `scope: "task"` and a `scope_id` matching the recall
+`task_id`. Project and global records apply within the configured workspace.
+Expiration timestamps require a time zone.
+
+When a user explicitly picks up an existing project or task, call
+`memory_context` with `{"mode":"resume","task_id":"cookbook-demo"}` using the
+known task ID. Omit `task_id` to include only project and global scopes. Resume considers
+applicable constraints first, then up to five current task states and five
+current decisions. Within each kind, matching task-scoped records come first,
+followed by priority and recency. This works even when the user's wording has
+no overlap with the saved text. A call without `mode` still uses keyword search.
+Read `coverage.resume` for records omitted by the selection limit or the
+character budget. Historical versions remain available through `memory_get`.
+
+Check `coverage.complete_constraints` when recalling context. If it is false,
+page through `memory_list` using the returned kind, task, and revision, and
+check each item's status. Restart pagination when its revision guard reports a
+conflict. Memory responses are advisory. The client retains responsibility for
+permission and execution decisions.
+
+## Local HTTP
+
+The same server accepts `serve --transport streamable-http --host 127.0.0.1 --port 8766`.
+Set a random `MEMORY_BRIDGE_TOKEN` of at least 32 non-whitespace characters in
+the server environment. Clients send `Authorization: Bearer <token>` to
+`http://127.0.0.1:8766/mcp`. HTTP is loopback-only.
+
+## Verify
+
+From the repository root, install the test dependencies once and then run the
+suite offline with synthetic data and isolated databases.
+
+```powershell
+uv sync --locked --extra test --project packages/memory-bridge
+uv run --offline --no-sync --project packages/memory-bridge python -m pytest packages/memory-bridge/tests
+```
+
+[MIT license](LICENSE)

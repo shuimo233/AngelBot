@@ -1,0 +1,19 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "angelbot-memory-bridge",
+  "version": "0.2.0",
+  "description": "Keep source-backed project decisions and task state in a local memory store.",
+  "license": "MIT",
+  "keywords": ["memory", "mcp"],
+  "extensions": {
+    "com.openai": {
+      "requires_local_executor": true,
+      "interface": {
+        "displayName": "Memory Bridge",
+        "shortDescription": "Local memory with source evidence and version history",
+        "category": "Developer Tools",
+        "capabilities": ["Recall source-backed records", "Correct and revoke remembered records"]
+      }
+    }
+  }
+}
