@@ -4,6 +4,8 @@ use crate::agent::tool::ToolResult;
 use serde_json::{json, Value};
 
 pub(crate) const MAX_VIEW_BYTES: usize = 5000;
+pub(crate) const MAX_INLINE_VALUE_BYTES: usize = 512;
+pub(crate) const MAX_TEXT_WINDOW_CHARS: usize = 2000;
 pub(crate) const MAX_TOOL_RESULT_CONTEXT_CHARS: usize = 6_000;
 pub(crate) trait ToolContextProjector: Send + Sync {
     /// None means the original must remain visible: no durable source, an
@@ -29,13 +31,13 @@ pub(crate) fn view(
     raw: bool,
     tail: bool,
 ) -> Result<String, String> {
-    if !(1..=2000).contains(&limit) || path.len() > 512 || (tail && offset != 0) {
+    if !(1..=MAX_TEXT_WINDOW_CHARS).contains(&limit) || path.len() > 512 || (tail && offset != 0) {
         return Err("Invalid bounded source window".into());
     }
     let mut result = json!({"source_ref":source_ref,"tool_name":tool_name,"reported_success":reported_success,"historical_data":true,"path":path});
     if raw {
         if !path.is_empty() {
-            return Err("Raw text windows require an empty path".into());
+            return Err("Use format=view for a JSON path such as /content. format=text requires an empty path.".into());
         }
         add_text_window(&mut result, output, "text", offset, limit, tail)?;
     } else if let Ok(value) = serde_json::from_str::<Value>(output) {
@@ -66,7 +68,7 @@ pub(crate) fn view(
                     let previous = result.clone();
                     if pointer.len() > 512 {
                         result["unaddressable_entries"] = json!(true);
-                    } else if value.to_string().len() <= 512 {
+                    } else if value.to_string().len() <= MAX_INLINE_VALUE_BYTES {
                         result["values"][key] = value.clone();
                     } else {
                         result["omitted_paths"]
@@ -110,7 +112,7 @@ pub(crate) fn view(
                 for (index, value) in items.iter().enumerate().skip(offset).take(limit.min(16)) {
                     let previous = result.clone();
                     let pointer = format!("{path}/{index}");
-                    if value.to_string().len() <= 512 {
+                    if value.to_string().len() <= MAX_INLINE_VALUE_BYTES {
                         result["values"][index.to_string()] = value.clone();
                     } else if pointer.len() > 512 {
                         result["unaddressable_entries"] = json!(true);
@@ -175,7 +177,7 @@ pub(crate) fn add_text_window(
     limit: usize,
     tail: bool,
 ) -> Result<(), String> {
-    if !(1..=2000).contains(&limit) || (tail && offset != 0) {
+    if !(1..=MAX_TEXT_WINDOW_CHARS).contains(&limit) || (tail && offset != 0) {
         return Err("Invalid bounded text window".into());
     }
     let total = text.chars().count();
@@ -192,7 +194,7 @@ pub(crate) fn add_text_window(
     result["unit"] = json!("characters");
     result["offset"] = json!(offset);
     result["total_chars"] = json!(total);
-    let make = |count: usize| {
+    *result = fit_encoded_text_view(chars.len(), |count| {
         let mut value = result.clone();
         // Byte-budget trimming must preserve the END of a requested tail,
         // including escaped/non-ASCII text, not the beginning of that window.
@@ -210,9 +212,24 @@ pub(crate) fn add_text_window(
         value["next_offset"] = json!(if next < total { Some(next) } else { None });
         value["complete"] = json!(offset == 0 && next == total);
         value
-    };
+    })?;
+    Ok(())
+}
+
+/// Fit the longest selected text while accounting for JSON escaping and all
+/// metadata in the final view. A nonempty window must make progress.
+pub(crate) fn fit_encoded_text_view(
+    max_chars: usize,
+    make: impl Fn(usize) -> Value,
+) -> Result<Value, String> {
+    // The full selection can be smaller than its predecessor when pagination
+    // metadata disappears at the end of the source.
+    let full = make(max_chars);
+    if full.to_string().len() <= MAX_VIEW_BYTES {
+        return Ok(full);
+    }
     let mut low = 0;
-    let mut high = chars.len();
+    let mut high = max_chars.saturating_sub(1);
     while low < high {
         let mid = (low + high + 1) / 2;
         if make(mid).to_string().len() <= MAX_VIEW_BYTES {
@@ -221,15 +238,10 @@ pub(crate) fn add_text_window(
             high = mid - 1;
         }
     }
-    if low == 0 && offset < total {
+    if low == 0 {
         return Err("Source text metadata exceeds budget".into());
     }
-    let selected = make(low);
-    if selected.to_string().len() > MAX_VIEW_BYTES {
-        return Err("Source text metadata exceeds budget".into());
-    }
-    *result = selected;
-    Ok(())
+    Ok(make(low))
 }
 
 #[cfg(test)]

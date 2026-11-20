@@ -17,6 +17,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+const LARGE_OUTPUT_BYTES: usize = 6000;
+
 pub(crate) struct ForegroundToolSources {
     db: Arc<Mutex<Connection>>,
     session: String,
@@ -126,8 +128,11 @@ impl ForegroundToolSources {
         let args: ReadArgs = serde_json::from_value(args.clone())
             .map_err(|e| format!("Invalid source read: {e}"))?;
         let limit = args.limit.unwrap_or(1200);
-        if !(1..=2000).contains(&limit) {
-            return Err("Invalid bounded source window".into());
+        if !(1..=tool_context::MAX_TEXT_WINDOW_CHARS).contains(&limit) {
+            return Err(format!(
+                "Use a source read limit between 1 and {}.",
+                tool_context::MAX_TEXT_WINDOW_CHARS
+            ));
         }
         let Some(reference) = args.source_ref.as_deref() else {
             if !args.path.as_deref().unwrap_or("").is_empty()
@@ -334,13 +339,31 @@ impl ToolContextProjector for ForegroundToolSources {
 }
 
 fn projectable_output(tool_name: &str, output: &str) -> bool {
-    tool_name != "read_tool_result" && output.len() > 6000
+    if tool_name == "read_tool_result" {
+        return false;
+    }
+    if output.len() > LARGE_OUTPUT_BYTES {
+        return true;
+    }
+    let prefix_len = "Result: ".len();
+    tool_name == "read_file"
+        && output.len() + prefix_len > tool_context::MAX_TOOL_RESULT_CONTEXT_CHARS
+        && output.chars().count() + prefix_len > tool_context::MAX_TOOL_RESULT_CONTEXT_CHARS
 }
 
 fn bounded_model_view(reference: &str, source: &ToolSource) -> Result<Option<String>, String> {
     if !source.reported_success || !projectable_output(&source.tool_name, &source.output) {
         return Ok(None);
     }
+    if source.tool_name == "read_file" {
+        if let Some(preview) = file_projection(reference, &source.output) {
+            return Ok(Some(preview));
+        }
+    }
+    root_model_view(reference, source)
+}
+
+fn root_model_view(reference: &str, source: &ToolSource) -> Result<Option<String>, String> {
     let mut visible = tool_context::view(
         reference,
         &source.tool_name,
@@ -360,6 +383,64 @@ fn bounded_model_view(reference: &str, source: &ToolSource) -> Result<Option<Str
     Ok((visible.len() + 256 < source.output.len()).then_some(visible))
 }
 
+fn file_projection(reference: &str, output: &str) -> Option<String> {
+    const HEAD_CHARS: usize = 320;
+
+    let snapshot: Value = serde_json::from_str(output).ok()?;
+    // Full snapshots carry just these two fields. Direct file windows have
+    // their own file-relative offsets and already fit the encoded budget.
+    if snapshot.as_object()?.len() != 2 {
+        return None;
+    }
+    let resolved_path = snapshot["resolvedPath"].as_str()?;
+    let content = snapshot["content"].as_str()?;
+    let total_chars = content.chars().count();
+    let mut base = json!({
+        "source_ref": reference,
+        "unit": "characters",
+        "total_chars": total_chars,
+        "offset": 0,
+    });
+    // Apply the source view's inline field limit so very long host paths
+    // still leave room for the file previews.
+    let path = &snapshot["resolvedPath"];
+    if path.to_string().len() <= tool_context::MAX_INLINE_VALUE_BYTES {
+        base["resolvedPath"] = json!(resolved_path);
+    } else {
+        base["omitted_paths"] = json!(["/resolvedPath"]);
+    }
+    let head_len = total_chars.min(HEAD_CHARS);
+    let head: String = content.chars().take(head_len).collect();
+    let tail_chars: Vec<_> = content
+        .chars()
+        .rev()
+        .take((total_chars - head_len).min(tool_context::MAX_VIEW_BYTES))
+        .collect();
+    let preview = tool_context::fit_encoded_text_view(tail_chars.len(), |count| {
+        let tail_offset = total_chars - count;
+        let gap = tail_offset - head_len;
+        let mut view = base.clone();
+        view["complete"] = json!(gap == 0);
+        if gap == 0 {
+            view["content"] = json!(content);
+        } else {
+            let tail = tail_chars[..count].iter().rev().collect::<String>();
+            view["content"] = json!(head);
+            view["tail_preview"] = json!({"offset": tail_offset, "content": tail});
+            view["read_tool_result_args"] = json!({
+                "source_ref": reference,
+                "path": "/content",
+                "format": "view",
+                "offset": head_len,
+                "limit": gap.min(tool_context::MAX_TEXT_WINDOW_CHARS),
+            });
+        }
+        view
+    })
+    .ok()?;
+    Some(preview.to_string())
+}
+
 /// Verify the exact model-visible text against an already opened, sealed source.
 pub(crate) fn matches_sealed_model_output(
     reference: &str,
@@ -376,7 +457,12 @@ pub(crate) fn matches_sealed_model_output(
         if result == source.output {
             return text.chars().count() <= tool_context::MAX_TOOL_RESULT_CONTEXT_CHARS;
         }
+        // Older file previews may still be present in an active checkpoint.
         bounded_model_view(reference, source).is_ok_and(|view| view.as_deref() == Some(result))
+            || (source.tool_name == "read_file"
+                && source.output.len() > LARGE_OUTPUT_BYTES
+                && root_model_view(reference, source)
+                    .is_ok_and(|view| view.as_deref() == Some(result)))
     })
 }
 
@@ -611,13 +697,13 @@ impl ToolHandler for ForegroundToolSources {
 }
 pub(crate) fn register(registry: &mut ToolRegistry, sources: Arc<ForegroundToolSources>) {
     registry.register(Tool::new("read_tool_result",
-        "只读当前Main已有工具结果，不重跑操作。无source_ref时列最近已核验来源；有引用时读原件。先按任务选择字段或文本范围；只需结尾时用tail=true，不从头翻页。部分视图／空索引不代表完整历史、当前状态或授权。输出最多5000字节。",
+        "只读当前Main已有工具结果，不重跑操作。无source_ref时列最近已核验来源；有引用时读原件。可原样传入 read_file 返回的 read_tool_result_args，从已显示的开头与尾部之间续读正文。只需结尾时保留 source_ref 和 path，省略 offset 并设 tail=true。部分视图／空索引不代表完整历史、当前状态或授权。输出最多5000字节。",
         json!({"type":"object","additionalProperties":false,"properties":{
             "source_ref":{"type":"string","minLength":24,"maxLength":24,"description":"照抄已返回的引用；省略则列索引，不猜造引用。"},
             "path":{"type":"string","maxLength":512,"description":"view的JSON Pointer，如/content；优先选择所需字段，子字段可继续回查。"},
             "offset":{"type":"integer","minimum":0,"description":"默认0；文本按Unicode字、容器按条目定位。续读用next_offset，不是页码。"},
-            "limit":{"type":"integer","minimum":1,"maximum":2000,"description":"默认1200；文本为字数，容器最多16项，来源索引最多3条。"},
-            "format":{"type":"string","enum":["view","text"],"description":"默认view，返回字段及omitted_paths；text精确读原文，仅限空path。"},
+            "limit":{"type":"integer","minimum":1,"maximum":tool_context::MAX_TEXT_WINDOW_CHARS,"description":"默认1200；文本为字数，容器最多16项，来源索引最多3条。"},
+            "format":{"type":"string","enum":["view","text"],"description":"读取 /content 等 JSON 字符串字段用 view（默认），返回该字段原文的文字窗口。text 读取整个原始回执的文字窗口，仅限空 path。"},
             "tail":{"type":"boolean","description":"需要文本结尾时设true，直接取末尾limit字，不必从头翻页；仅限文本且offset须为0。索引须为false。"}
         },"required":[]})).with_category(ToolCategory::Extension).with_read_only_budget_hint(true),sources);
 }
@@ -977,6 +1063,144 @@ mod tests {
             .unwrap();
             assert_eq!(reread["text"], preview);
         }
+    }
+
+    #[test]
+    fn long_file_projection_shows_exact_head_and_tail_and_reads_the_sealed_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.txt");
+        let text = format!(
+            "File heading\r\n{}\nRequired: Node.js and Rust.\nStart: npm run tauri dev\n",
+            "预览🪶\0\r\n\"\\".repeat(700)
+        );
+        std::fs::write(&file, &text).unwrap();
+        let tool = "read_file";
+        let result = crate::agent::handlers::ReadFileHandler::new()
+            .execute(&json!({"path":"notes.txt"}), dir.path());
+        assert!(result.success, "{}", result.content);
+        let db = Arc::new(Mutex::new(Connection::open_in_memory().unwrap()));
+        seed(&db.lock().unwrap());
+        append_tool(db.clone(), "full-file", tool, &result.content);
+        let sources = ForegroundToolSources::new(db, "s".into(), Some("r".into()), false);
+        let projection = sources
+            .project("full-file", tool, &result, &[])
+            .unwrap()
+            .unwrap();
+        assert!(projection.len() <= tool_context::MAX_VIEW_BYTES);
+        let preview: Value = serde_json::from_str(&projection).unwrap();
+        let (reference, sealed) = sources
+            .current_source("full-file", tool, &result.content)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sealed.output, result.content);
+        let raw: Value = serde_json::from_str(&sealed.output).unwrap();
+        assert_eq!(raw["content"], text);
+        assert_eq!(preview["resolvedPath"], raw["resolvedPath"]);
+        assert_eq!(preview["complete"], false);
+        assert_eq!(preview["total_chars"], text.chars().count());
+        assert_eq!(preview["offset"], 0);
+        let head = preview["content"].as_str().unwrap();
+        assert!(head.starts_with("File heading\r\n"));
+        assert!(text.starts_with(head));
+        let tail_offset = preview["tail_preview"]["offset"].as_u64().unwrap() as usize;
+        let tail = preview["tail_preview"]["content"].as_str().unwrap();
+        assert!(tail.contains("Start: npm run tauri dev"));
+        assert_eq!(tail, text.chars().skip(tail_offset).collect::<String>());
+        assert!(matches_sealed_model_output(
+            &reference,
+            &sealed,
+            &format!("Result: {projection}"),
+        ));
+        let legacy = root_model_view(&reference, &sealed).unwrap().unwrap();
+        assert!(matches_sealed_model_output(
+            &reference,
+            &sealed,
+            &format!("Result: {legacy}"),
+        ));
+
+        std::fs::write(&file, "changed on disk").unwrap();
+        let args = &preview["read_tool_result_args"];
+        let offset = args["offset"].as_u64().unwrap() as usize;
+        assert_eq!(offset, head.chars().count());
+        assert!(offset < tail_offset);
+        let next = sources.execute(args, dir.path());
+        assert!(next.success, "{}", next.content);
+        assert!(next.content.len() <= tool_context::MAX_VIEW_BYTES);
+        let next: Value = serde_json::from_str(&next.content).unwrap();
+        let gap = next["text"].as_str().unwrap();
+        assert!(!gap.is_empty());
+        assert!(offset + gap.chars().count() <= tail_offset);
+        assert_eq!(
+            gap,
+            text.chars()
+                .skip(offset)
+                .take(gap.chars().count())
+                .collect::<String>()
+        );
+    }
+
+    #[test]
+    fn file_projection_keeps_body_visible_with_an_oversized_resolved_path() {
+        let db = Arc::new(Mutex::new(Connection::open_in_memory().unwrap()));
+        seed(&db.lock().unwrap());
+        let path = format!(r"C:\project{}", r"\nested-directory".repeat(300));
+        assert!(path.len() > tool_context::MAX_VIEW_BYTES);
+        let text = format!("heading\n{}\nend of file", "x".repeat(9000));
+        let output = json!({"resolvedPath":path,"content":text}).to_string();
+        let tool = "read_file";
+        append_tool(db.clone(), "deep-path", tool, &output);
+        let sources = ForegroundToolSources::new(db, "s".into(), Some("r".into()), false);
+        let projection = sources
+            .project("deep-path", tool, &ToolResult::success(tool, &output), &[])
+            .unwrap()
+            .unwrap();
+        assert!(projection.len() <= tool_context::MAX_VIEW_BYTES);
+        let preview: Value = serde_json::from_str(&projection).unwrap();
+        assert_eq!(preview["omitted_paths"], json!(["/resolvedPath"]));
+        assert!(preview.get("resolvedPath").is_none());
+        assert!(preview["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("heading\n"));
+        assert!(preview["tail_preview"]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("end of file"));
+        assert!(sources.read(&preview["read_tool_result_args"]).is_ok());
+
+        let reference = preview["source_ref"].as_str().unwrap();
+        let restored_path: Value = serde_json::from_str(
+            &sources
+                .read(&json!({"source_ref":reference,"path":"/resolvedPath","limit":2000}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            restored_path["text"],
+            path.chars().take(2000).collect::<String>()
+        );
+        assert_eq!(restored_path["has_more"], true);
+
+        // The gap metadata would put a nearly complete preview over budget.
+        // Returning the entire body removes the need for that metadata.
+        let text = "m".repeat(4800);
+        let output = json!({"resolvedPath":path,"content":text}).to_string();
+        let complete = file_projection(reference, &output).unwrap();
+        assert!(complete.len() <= tool_context::MAX_VIEW_BYTES);
+        let complete: Value = serde_json::from_str(&complete).unwrap();
+        assert_eq!(complete["complete"], true);
+        assert_eq!(complete["content"], text);
+        assert!(complete.get("read_tool_result_args").is_none());
+        assert_eq!(complete["omitted_paths"], json!(["/resolvedPath"]));
+    }
+
+    #[test]
+    fn file_projection_only_replaces_ordinary_receipts_at_the_context_boundary() {
+        let tool = "read_file";
+        assert!(!projectable_output(tool, &"a".repeat(5992)));
+        assert!(projectable_output(tool, &"a".repeat(5993)));
+        assert!(!projectable_output(tool, &"中".repeat(2000)));
+        assert!(projectable_output(tool, &"中".repeat(2001)));
     }
 
     #[test]

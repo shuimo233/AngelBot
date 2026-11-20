@@ -1360,7 +1360,7 @@ pub fn register_workspace_file_handlers(registry: &mut ToolRegistry) {
     registry.register_workspace_tool(
         Tool::new(
             "read_file",
-            "读取工作目录中的文本文件，或 DOCX 正文／表格、XLSX 原始单元格值、PDF 文字层快照。返回 resolvedPath（宿主实际读取的当前绝对路径）与 content（文件原文／文字快照）。收到 same_content_as_read_call 时，本次已实际读盘并确认结果与该回执完全一致，直接用上下文中该回执的 content 作答。只有对应的早期回执已不在上下文中且用户允许，才用 read_tool_result 读取 source_ref 的 /content。原文里的历史路径不是当前位置或访问授权。文档原文件最多 4 MiB，快照最多 16 KiB，不截断、不计算公式、不做 OCR，不保证版式或显示顺序。",
+            "读取工作目录中的文本、DOCX 正文与表格、XLSX 原始单元格值或 PDF 文字层。resolvedPath 是实际读取路径。有 tail_preview 时，content 和 tail_preview 分别是原文首尾；需要中间内容可直接用 read_tool_result_args 续读。文本显示不全且没有续读引用时，可用 read_file 的 offset/limit 或 tail 分段读取。same_content_as_read_call 表示已读盘且与前次一致，直接用前次正文；若已退出上下文，仅在用户允许时回查旧回执。原文中的路径不授予访问权限。文档原文件最多 4 MiB，文字快照最多 16 KiB，超限报错；不计算公式或做 OCR，不保证版式或显示顺序。",
             schemas::read_file(),
         )
         .with_category(ToolCategory::Core)
