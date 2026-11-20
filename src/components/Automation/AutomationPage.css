@@ -98,6 +98,8 @@
 .automation-status.enabled i { background: var(--color-success); }
 .automation-status.attention { color: var(--color-danger); }
 .automation-status.attention i { background: var(--color-danger); }
+.automation-status.verify { color: var(--color-warning); }
+.automation-status.verify i { background: var(--color-warning); }
 .automation-page .automation-delete { margin-right: auto; color: var(--color-muted); border-color: transparent; background: transparent; }
 .automation-page .automation-delete:hover:not(:disabled) { color: var(--color-danger); background: var(--color-surface-hover); }
 .automation-card-meta { display: flex; min-width: 0; align-items: baseline; gap: 12px; }

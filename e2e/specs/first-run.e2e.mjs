@@ -512,7 +512,9 @@ describe('first-run desktop experience', () => {
     assert.equal('output' in recalledAutomation.latestRun, false, 'recall must not expose raw process output');
     await browser.tauri.execute(() => window.dispatchEvent(new Event('focus')));
     const automationResultRecall = await openAutomationRecall();
-    await browser.waitUntil(async () => /主 Agent 已结束/.test(await automationResultRecall.getText()), {
+    const recalledDailyResult = await automationResultRecall.$('.//ul[contains(@class,"workspace-reminders-results")]/li[.//span[text()="每日邮件行动清单"]]');
+    await recalledDailyResult.waitForDisplayed({ timeout: 5_000 });
+    await browser.waitUntil(async () => /^已完成 ·/.test(await recalledDailyResult.$('.workspace-reminders-result-detail').getText()), {
       timeout: 5_000, timeoutMsg: 'automation result did not reach the existing Main conversation recall',
     });
     await browser.saveScreenshot(join(screenshotDir, 'daily-automation-result.png'));
@@ -537,7 +539,11 @@ describe('first-run desktop experience', () => {
     assert.match(await dailyAutomationCard.$('.automation-status').getText(), /已完成/);
     assert.match(await dailyAutomationCard.getText(), /下次执行/);
     assert.doesNotMatch(await dailyAutomationCard.getText(), /已暂停/);
-    await dailyAutomationCard.$('button*=查看结果').click();
+    const dailyAutomationDetails = await dailyAutomationCard.$('details.automation-card-details');
+    if (await dailyAutomationDetails.getAttribute('open') === null) await dailyAutomationDetails.$('summary').click();
+    const viewDailyResult = await dailyAutomationDetails.$('button=查看结果');
+    await viewDailyResult.waitForDisplayed({ timeout: 5_000 });
+    await viewDailyResult.click();
     await browser.$('.chat-area').waitForDisplayed({ timeout: 10_000 });
     await browser.waitUntil(async () =>
       (await browser.$('.messages').getText()).includes('自动化已执行：已整理今日待处理邮件，未发送任何邮件。'), {
@@ -1301,10 +1307,11 @@ describe('first-run desktop experience', () => {
     }, { timeout: 10_000, timeoutMsg: 'owned stop did not finalize after process cleanup' });
     assert.throws(() => process.kill(ownedStopPid, 0), 'owned process must have exited before final receipt');
     const recall = await openAutomationRecall();
-    await browser.waitUntil(async () => (await recall.getText()).includes('本次已停止'), {
+    const stoppedRecall = await recall.$('.//ul[contains(@class,"workspace-reminders-results")]/li[.//span[text()="停止本次执行检查"]]');
+    await stoppedRecall.waitForDisplayed({ timeout: 5_000 });
+    await browser.waitUntil(async () => /^已停止 ·/.test(await stoppedRecall.$('.workspace-reminders-result-detail').getText()), {
       timeout: 5_000, timeoutMsg: 'Main conversation did not recall the final stop result',
     });
-    const stoppedRecall = await recall.$('.//ul[contains(@class,"workspace-reminders-results")]/li[.//span[text()="停止本次执行检查"]]');
     assert.doesNotMatch(await stoppedRecall.getText(), /退出码/, 'an intentional stop must not look like a failed exit');
     await browser.waitUntil(async () => (await browser.$('.messages')).getText().then(text => text.includes('停止请求已接受')), {
       timeout: 10_000, timeoutMsg: 'Main did not explain the accepted stop request',

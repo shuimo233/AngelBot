@@ -514,9 +514,9 @@ describe('RightPanel file workbench', () => {
 
     const user = userEvent.setup();
     await user.click(await screen.findByText('事项回看'));
-    expect(screen.getByText('历史结果仍可回看')).toBeVisible();
+    expect(screen.getByText(/已完成 ·/)).toBeVisible();
     expect(getWorkspaceAutomationOverview).toHaveBeenCalledWith('workspace-1');
-    await user.click(screen.getByRole('button', { name: '查看 旧自动化记录 的运行记录' }));
+    await user.click(screen.getByRole('button', { name: '查看 旧自动化记录 的任务详情' }));
     expect(useNavigationStore.getState().automationTarget).toMatchObject({ automationId: 'ended-automation', workspaceId: 'workspace-1' });
     await user.click(await screen.findByRole('button', { name: '回到对话' }));
     expect(onClose).toHaveBeenCalledTimes(1);

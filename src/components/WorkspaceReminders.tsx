@@ -1,4 +1,5 @@
 import { useId } from 'react';
+import { automationExitCode, automationOutcome } from '$lib/automation-outcome';
 import type { WorkspaceAutomationStatus } from '$lib/commands/automation';
 import { useNavigationStore } from '$stores/navigation';
 import { useWorkspaceAutomationOverview } from '$stores/workspaceAutomationOverview';
@@ -66,36 +67,18 @@ function executorLabel(item: WorkspaceAutomationStatus): string {
   return '自动任务';
 }
 
-function needsAttention(item: WorkspaceAutomationStatus): boolean {
-  return !!item.latestRun && ['attention_required', 'needs_attention', 'failed', 'timed_out', 'interrupted'].includes(item.latestRun.status);
+function resultPriority(outcome: ReturnType<typeof automationOutcome> | null): number {
+  return outcome?.state === 'attention' ? 0 : outcome?.state === 'pending' ? 1 : 2;
 }
 
-function resultLabel(item: WorkspaceAutomationStatus): string {
+function resultFor(item: WorkspaceAutomationStatus) {
   const run = item.latestRun;
-  if (!run) return '';
-  if (run.status === 'attention_required' || run.status === 'needs_attention') return '需要处理';
-  if (run.status === 'running') return run.stopControl === 'requested' ? '正在停止，等待清理结果' : '已登记开始，等待结果';
-  if (run.status === 'queued') return '已排队，等待执行';
-  if (run.status === 'cancelled') return item.executorKind === 'script' || item.executorKind === 'maa' ? '本次已停止' : '本次已取消';
-  if (run.status === 'completed') {
-    if (item.executorKind === 'maa') return 'MAA 队列已结束';
-    if (item.executorKind === 'script') return '脚本已退出';
-    if (item.executorKind === 'notification') return '提醒已触发';
-    return '主 Agent 已结束';
-  }
-  if (run.status === 'failed') return '执行有失败';
-  if (run.status === 'timed_out') return '本次已超时';
-  if (run.status === 'interrupted') return '本次已中断';
-  if (run.status === 'skipped') return item.executorKind === 'notification' ? '本次未发送' : '本次未启动';
-  return '查看自动化记录';
-}
-
-function resultPriority(item: WorkspaceAutomationStatus): number {
-  return needsAttention(item) ? 0 : item.latestRun?.status === 'running' ? 1 : 2;
-}
-
-function resultTimestamp(item: WorkspaceAutomationStatus): number {
-  return Math.max(item.latestRun?.startedAt ?? 0, item.lastSkippedAt ?? 0);
+  const skippedAt = isValidTimestamp(item.lastSkippedAt) && run?.status !== 'skipped'
+    && (!run || item.lastSkippedAt >= run.startedAt) ? item.lastSkippedAt : null;
+  return {
+    item, run, skippedAt, timestamp: Math.max(run?.startedAt ?? 0, skippedAt ?? 0),
+    outcome: run ? automationOutcome(item.executorKind, run) : null,
+  };
 }
 
 function displayTime(timestamp: number, now: Date): string {
@@ -125,23 +108,26 @@ export function WorkspaceReminders({ workspaceId, defaultOpen = false, compact =
   const items = scopedAutomations(currentSnapshot?.items ?? [], workspaceId);
   const pending = pendingAutomations(items, workspaceId);
   const triggered = pickTodayTriggeredAutomations(items, now, workspaceId);
-  const results = items.filter((item) => item.latestRun || isValidTimestamp(item.lastSkippedAt))
-    .sort((a, b) => resultPriority(a) - resultPriority(b)
-      || resultTimestamp(b) - resultTimestamp(a) || a.id.localeCompare(b.id));
-  const attentionCount = results.filter(needsAttention).length;
-  const runningCount = results.filter(item => item.latestRun?.status === 'running').length;
-  const endedCount = results.filter(item => item.latestRun && ['completed', 'cancelled'].includes(item.latestRun.status)).length;
+  const results = items.map(resultFor).filter(({ run, skippedAt }) => run || skippedAt)
+    .sort((a, b) => resultPriority(a.outcome) - resultPriority(b.outcome)
+      || b.timestamp - a.timestamp || a.item.id.localeCompare(b.item.id));
+  const confirmationCount = results.filter(({ run }) => run?.status === 'awaiting_confirmation').length;
+  const attentionCount = results.filter(({ outcome, run }) => outcome?.state === 'attention' && run?.status !== 'awaiting_confirmation').length;
+  const runningCount = results.filter(({ run }) => run?.status === 'running').length;
+  const queuedCount = results.filter(({ run }) => run?.status === 'queued').length;
+  const completedCount = results.filter(({ outcome }) => outcome?.state === 'completed').length;
+  const verifyCount = results.filter(({ outcome }) => outcome?.state === 'verify').length;
   if (compact) {
-    const queuedCount = results.filter(item => item.latestRun?.status === 'queued').length;
-    // Historical schedules/results live in the workbench. Only actionable
-    // automation state earns space beside the conversation's header controls.
-    if (!runningCount && !queuedCount && !attentionCount && !refreshFailed) return null;
+    const active = results.filter(({ outcome }) => outcome?.state === 'attention' || outcome?.state === 'pending');
+    if (!active.length && !refreshFailed) return null;
     const summary = refreshFailed ? '自动化 · 暂未更新' : [
-      '自动化', attentionCount > 0 && `${attentionCount} 项需处理`,
+      '自动化', confirmationCount > 0 && `${confirmationCount} 项待确认`, attentionCount > 0 && `${attentionCount} 项需处理`,
       runningCount > 0 && `${runningCount} 项进行中`, queuedCount > 0 && `${queuedCount} 项排队中`,
     ].filter(Boolean).join(' · ');
-    return <button type="button" className="workspace-automation-indicator" onClick={() => setPage('tasks')}
-      title={`${summary}；打开自动化查看当前工作区的运行记录`}>
+    const result = !refreshFailed && active.length === 1 ? active[0] : null;
+    return <button type="button" className="workspace-automation-indicator"
+      onClick={() => result ? openAutomation({ automationId: result.item.id, workspaceId }) : setPage('tasks')}
+      title={result ? `${summary} · ${result.item.title}` : summary}>
       {summary}
     </button>;
   }
@@ -153,9 +139,11 @@ export function WorkspaceReminders({ workspaceId, defaultOpen = false, compact =
         <span id={headingId} className="workspace-reminders-title">事项回看</span>
         <span className="workspace-reminders-counts">
           {currentSnapshot ? <>待执行 {pending.length} · 今日已触发 {triggered.length}
+            {confirmationCount > 0 && <> · 待确认 {confirmationCount}</>}
             {attentionCount > 0 && <> · 需要处理 {attentionCount}</>}
             {runningCount > 0 && <> · 等待结果 {runningCount}</>}
-            {endedCount > 0 && <> · 已结束 {endedCount}</>}
+            {verifyCount > 0 && <> · 待核对 {verifyCount}</>}
+            {completedCount > 0 && <> · 已完成 {completedCount}</>}
             {refreshFailed && <> · 暂未更新</>}
           </> : '暂时无法读取'}
         </span>
@@ -168,22 +156,26 @@ export function WorkspaceReminders({ workspaceId, defaultOpen = false, compact =
           <section className="workspace-reminders-section" aria-label="运行结果">
             <h3 className="messages-empty-section-title">运行结果</h3>
             <ul className="messages-empty-list workspace-reminders-list workspace-reminders-results">
-              {results.slice(0, MAX_REMINDERS).map((item) => (
+              {results.slice(0, MAX_REMINDERS).map(({ item, run, outcome, skippedAt }) => (
                 <li key={item.id}>
                   <span className="messages-empty-item-name" title={item.title}>{item.title}</span>
                   <div className="workspace-reminders-result-detail">
-                    {item.latestRun && <>
-                      <span className={needsAttention(item) ? 'workspace-reminders-attention' : 'messages-empty-item-meta'}>
-                        {resultLabel(item)}{item.executorKind === 'script' && ['completed', 'failed'].includes(item.latestRun.status) && item.latestRun.exitCode != null ? ` · 退出码 ${item.latestRun.exitCode}` : ''}
-                        {isValidTimestamp(item.latestRun.startedAt) && ` · ${displayTime(item.latestRun.startedAt, now)}`}
+                    {run && outcome && <>
+                      <span className={outcome.state === 'attention' ? 'workspace-reminders-attention' : 'messages-empty-item-meta'}>
+                        {outcome.label}{item.executorKind === 'script' && ['completed', 'failed'].includes(run.status) && run.exitCode != null ? ` · ${automationExitCode(run)}` : ''}
+                        {isValidTimestamp(run.startedAt) && ` · ${displayTime(run.startedAt, now)}`}
                       </span>
-                      {item.latestRun.summary && <p className="workspace-reminders-note">{item.latestRun.summary}</p>}
+                      {outcome.guidance && <p className="workspace-reminders-note">{outcome.guidance}</p>}
                     </>}
-                    {isValidTimestamp(item.lastSkippedAt) && <p className="workspace-reminders-note">
-                      本次未启动 · {displayTime(item.lastSkippedAt, now)}；查看自动化记录了解原因。
+                    {skippedAt && <p className="workspace-reminders-note">
+                      {run ? '另有一次未启动' : '未启动'} · {displayTime(skippedAt, now)}
                     </p>}
                   </div>
-                  <button type="button" onClick={() => openAutomation({ automationId: item.id, workspaceId: item.workspaceId })} aria-label={`查看 ${item.title} 的运行记录`}>查看记录</button>
+                  <button type="button" onClick={() => openAutomation({
+                    automationId: item.id, workspaceId: item.workspaceId, showHistory: !outcome?.workspaceAction,
+                  })} aria-label={`查看 ${item.title} 的${outcome?.workspaceAction ? '任务详情' : '运行记录'}`}>
+                    {outcome?.workspaceAction ? '查看任务' : '查看记录'}
+                  </button>
                 </li>
               ))}
             </ul>

@@ -8,6 +8,7 @@ import { useNavigationStore } from '$stores/navigation';
 import { useMessagesStore } from '$stores/messages';
 import { useWorkspacesStore } from '$stores/workspaces';
 import { subscribeAutomationUpdates } from '$lib/automation-events';
+import { automationExitCode, automationOutcome } from '$lib/automation-outcome';
 import { createProjectionRefresh } from '$lib/projection-refresh';
 import { normalizeDailySchedule, previewNextDailyRun } from './dailySchedule';
 import { AutomationHistory } from './AutomationHistory';
@@ -67,98 +68,37 @@ type AutomationStatusPresentation = {
   scheduleLabel: string;
   scheduleValue: string;
   completed?: boolean;
-  workspaceAction?: '确认' | '继续处理' | '查看结果' | '查看进度';
+  workspaceAction?: ReturnType<typeof automationOutcome>['workspaceAction'];
   notice?: string;
   attention?: boolean;
+  verify?: boolean;
 };
 
 function statusPresentation(item: Automation, latestRun?: AutomationRunSummary | null): AutomationStatusPresentation {
-  const isMaa = item.executorKind === 'maa';
-  if ((item.executorKind === 'script' || isMaa) && latestRun) {
-    if (latestRun.status === 'running') {
-      return {
-        label: latestRun.stopControl === 'requested' ? '正在停止' : '已启动，等待结果',
-        scheduleLabel: '本次回执', scheduleValue: '尚无结束结果',
-        notice: latestRun.stopControl === 'requested'
-          ? '正在清理本次受控运行并等待结束回执。停止针对本次执行，已发生的操作不会撤回；需人工处理的异常会暂停后续计划。'
-          : latestRun.stopControl === 'available'
-            ? '停止仅针对 AngelBot 持有的本次运行，已发生的操作不会撤回。暂停只影响后续调度；需人工处理的异常会暂停后续计划。'
-            : `已登记本次启动回执，尚未收到结束结果；重启后不能仅凭此回执确认${isMaa ? 'MAA 队列' : '脚本'}仍在运行。暂停只影响后续调度，不会停止这次${isMaa ? '队列' : '脚本'}。`,
-      };
-    }
-    if (latestRun.status === 'attention_required') {
-      return {
-        label: '结果未知', scheduleLabel: '后续定时', scheduleValue: '已暂停，不会自动重试', attention: true,
-        notice: `先核对${isMaa ? ' MAA ' : '脚本'}的实际状态，确认本次已结束且不会重复操作后再运行。`,
-      };
-    }
-    if (latestRun.status === 'cancelled') {
-      return {
-        label: '已停止', scheduleLabel: '下次执行',
-        scheduleValue: nextTrigger(item),
-        notice: '本次受控运行已停止，已发生的操作不会撤回。后续计划请以下次执行状态为准。',
-      };
-    }
-    if (latestRun.status === 'failed' || latestRun.status === 'timed_out') {
-      return {
-        label: latestRun.status === 'failed' ? (isMaa ? '队列有失败' : '执行失败') : '已超时', attention: true,
-        scheduleLabel: '下次执行', scheduleValue: nextTrigger(item),
-        notice: isMaa ? '先查看运行记录，再到 MAA 核对失败项。' : undefined,
-      };
-    }
-    if (latestRun.status === 'completed') {
-      return {
-        label: isMaa ? '队列已结束' : '脚本已结束', scheduleLabel: '下次执行',
-        scheduleValue: nextTrigger(item), completed: true,
-        notice: isMaa ? '记录的是 MAA 队列执行结果，不代表游戏业务目标全部完成。' : '记录的是脚本结束结果，不代表外部应用的业务目标全部完成。',
-      };
-    }
-  }
-  if (item.executorKind === 'agent' && latestRun) {
-    const schedule = (currentState: string) => item.triggerKind === 'once'
-      ? { scheduleLabel: '本次状态', scheduleValue: currentState }
-      : { scheduleLabel: '下次执行', scheduleValue: nextTrigger(item) };
-    switch (latestRun.status) {
-      case 'queued':
-        return { label: '排队中', ...schedule('等待主 Agent 处理') };
-      case 'running':
-        return { label: '执行中', ...schedule('主 Agent 正在处理'), workspaceAction: '查看进度' };
-      case 'awaiting_confirmation':
-        return { label: '等待确认', ...schedule('等待你的确认'), workspaceAction: '确认' };
-      case 'needs_attention':
-        return { label: '需要处理', ...schedule('请在归属工作区继续处理'), workspaceAction: '继续处理', attention: true };
-      case 'failed':
-        return { label: '执行失败', ...schedule('请在归属工作区继续处理'), workspaceAction: '继续处理', attention: true };
-      case 'interrupted':
-        return { label: '已中断', ...schedule('请在归属工作区继续处理'), workspaceAction: '继续处理', attention: true };
-      case 'completed':
-        return { label: '已完成', ...schedule('已完成'), workspaceAction: '查看结果', completed: true };
-      default:
-        break;
-    }
-  }
-
   const isReminder = item.executorKind === 'notification';
-  if (isReminder && latestRun?.status === 'skipped') {
+  if (latestRun) {
+    const outcome = automationOutcome(item.executorKind, latestRun);
+    const local = item.executorKind === 'script' || item.executorKind === 'maa';
+    let schedule = { scheduleLabel: '下次执行', scheduleValue: nextTrigger(item) };
+    if (local && latestRun.status === 'attention_required' && !item.enabled) {
+      schedule = { scheduleLabel: '后续定时', scheduleValue: '已暂停，不会自动重试' };
+    } else if (isReminder && latestRun.status === 'completed') {
+      schedule = { scheduleLabel: '提醒触发时间', scheduleValue: formatTime(latestRun.startedAt) };
+    } else if (isReminder || item.triggerKind === 'once') {
+      schedule = { scheduleLabel: '本次状态', scheduleValue: outcome.workspaceAction ? `前往工作区${outcome.workspaceAction}` : outcome.label };
+    }
     return {
-      label: '本次未发送', scheduleLabel: '本次状态', scheduleValue: '未发送',
-      notice: '本次触发已记录，通知关闭时不会发送，也不会自动补发。需要时可检查通知设置后选择立即提醒。',
+      label: outcome.label, ...schedule, notice: outcome.guidance, workspaceAction: outcome.workspaceAction,
+      completed: outcome.state === 'completed', attention: outcome.state === 'attention', verify: outcome.state === 'verify',
     };
   }
-  if (isReminder && latestRun?.status === 'needs_attention') {
-    return {
-      label: '需要处理', scheduleLabel: '本次状态', scheduleValue: '通知未确认', attention: true,
-      notice: '本次提醒未取得正常结束回执，不会自动补发。请检查最近结果及 Windows 通知设置；如仍需要提醒，可明确选择立即提醒。',
-    };
-  }
-  const reminderCompleted = isReminder && !item.enabled && item.lastRunAt !== undefined;
-  const reminderCancelled = isReminder && !item.enabled && item.lastRunAt === undefined;
+  const reminderTriggered = isReminder && !item.enabled && item.lastRunAt != null;
+  const reminderCancelled = isReminder && !item.enabled && item.lastRunAt == null;
   return {
-    label: item.enabled ? (isReminder ? '待提醒' : '已启用') : reminderCompleted ? '提醒已触发' : reminderCancelled ? '已取消' : '已暂停',
+    label: item.enabled ? (isReminder ? '待提醒' : '已启用') : reminderTriggered ? '提醒已触发' : reminderCancelled ? '已取消' : '已暂停',
     scheduleLabel: isReminder ? '提醒时间' : '下次执行',
-    scheduleValue: item.enabled ? nextTrigger(item) : reminderCompleted ? '已完成' : reminderCancelled ? '已取消' : '已暂停',
-    completed: item.enabled || reminderCompleted,
-    notice: reminderCompleted ? '已处理本次提醒触发，不代表 Windows 通知已送达或已被查看。' : undefined,
+    scheduleValue: reminderTriggered ? formatTime(item.lastRunAt) : item.enabled ? nextTrigger(item) : reminderCancelled ? '已取消' : '已暂停',
+    notice: reminderTriggered ? 'Windows 通知送达情况未知。' : undefined,
   };
 }
 
@@ -225,8 +165,12 @@ export function AutomationPage() {
       return;
     }
     if (!targetCard.current) return;
-    const details = targetCard.current?.querySelector('details');
+    const details = targetCard.current.querySelector<HTMLDetailsElement>('.automation-card-details');
     if (details) details.open = true;
+    if (target.showHistory) {
+      const history = details?.querySelector<HTMLDetailsElement>('.automation-output');
+      if (history) history.open = true;
+    }
     targetCard.current?.scrollIntoView?.({ block: 'nearest', behavior: 'auto' });
     targetCard.current?.focus({ preventScroll: true });
     focusedTarget.current = target;
@@ -431,8 +375,9 @@ export function AutomationPage() {
     updatePendingRuns([...pending, request]);
     try {
       const result = await runAutomationNow(id, request.runId);
-      const remaining = getPendingRuns().filter(candidate => !sameRequest(request, candidate));
-      updatePendingRuns(remaining);
+      if (result.status === 'rejected') {
+        updatePendingRuns(getPendingRuns().filter(candidate => !sameRequest(request, candidate)));
+      }
       await load();
       if (result.status === 'rejected') setError(result.error);
     } catch (cause) {
@@ -600,23 +545,26 @@ export function AutomationPage() {
           const activeLocalRun = localAutomation && latestRun?.status === 'running' ? latestRun : undefined;
           const activeAgentReceipt = item.executorKind === 'agent' && latestRun && ['running', 'queued', 'awaiting_confirmation'].includes(latestRun.status) ? latestRun : undefined;
           const pendingRun = pendingRunIds.includes(item.id);
-          const unconfirmedRun = !pendingRun && unconfirmedRequests.some(request => request.automationId === item.id);
+          const awaitingManualReceipt = unconfirmedRequests.some(request => request.automationId === item.id);
+          const unconfirmedRun = !pendingRun && awaitingManualReceipt;
           const localBusy = localAutomation && (!!activeLocalRun || pendingRun);
           const activeAgentRun = !!activeAgentReceipt;
           const unresolvedLocalRun = localAutomation && latestRun?.status === 'attention_required';
           const workspace = workspaces.find(candidate => candidate.id === item.workspaceId);
           const pausedAgent = item.executorKind === 'agent' && !item.enabled;
           const isReminder = item.executorKind === 'notification';
-          const reminderCompleted = isReminder && !item.enabled && item.lastRunAt !== undefined;
-          const reminderCancelled = isReminder && !item.enabled && item.lastRunAt === undefined;
+          const reminderTriggered = isReminder && !item.enabled
+            && (latestRun ? latestRun.status === 'completed' : item.lastRunAt != null);
+          const reminderCancelled = isReminder && !item.enabled && item.lastRunAt == null && !latestRun;
           const reminderNeedsAttention = isReminder && latestRun?.status === 'needs_attention';
           const reminderSuppressed = isReminder && latestRun?.status === 'skipped';
-          const presentation: AutomationStatusPresentation = unconfirmedRun ? {
-            ...statusPresentation(item, latestRun), completed: false,
-            label: '结果未确认', attention: true, scheduleLabel: '手动执行请求', scheduleValue: '尚未确认是否执行',
-            notice: '运行记录不能证明这次手动执行的结果。请核对实际状态；不会自动重试。',
+          const presentation: AutomationStatusPresentation = awaitingManualReceipt ? {
+            label: pendingRun ? '正在核对本次回执' : '结果未确认', attention: unconfirmedRun,
+            scheduleLabel: '手动执行请求', scheduleValue: '未收到本次回执',
+            notice: unconfirmedRun ? '请先刷新记录并核对实际状态。系统不会自动重试。' : undefined,
           } : statusPresentation(item, latestRun);
-          const localIssue = localAutomation && !unconfirmedRun && presentation.attention;
+          const localIssue = localAutomation && !awaitingManualReceipt && presentation.attention;
+          const showHistoryAction = localIssue || presentation.verify;
           const sourceLabel = item.executorKind === 'agent'
             ? workspace?.name || '已删除工作区'
             : isReminder
@@ -626,45 +574,53 @@ export function AutomationPage() {
                 : item.scriptPath?.split(/[\\/]/).pop() || '未配置脚本';
           const targeted = targetItem?.id === item.id;
           const summaryFactsId = `automation-summary-${item.id}`;
-          const resultLabel = unconfirmedRun ? '运行记录（未关联本次请求）' : activeAgentReceipt ? '当前任务' : localIssue ? '本次记录' : '最近结果';
-          const resultText = latestRun?.summary || '尚无运行记录';
+          const resultLabel = awaitingManualReceipt ? '运行记录（未关联本次请求）' : activeAgentReceipt ? '当前任务' : localIssue ? '本次记录' : '最近结果';
+          const skipped = item.lastSkippedAt != null && latestRun?.status !== 'skipped'
+            && (!latestRun || item.lastSkippedAt >= latestRun.startedAt)
+            ? `未启动 · ${formatTime(item.lastSkippedAt)}` : null;
+          const resultText = latestRun
+            ? latestRun.status === 'completed' && !awaitingManualReceipt
+              ? [formatTime(latestRun.startedAt), automationExitCode(latestRun)].filter(Boolean).join(' · ')
+              : latestRun.summary || formatTime(latestRun.startedAt)
+            : skipped ?? '尚无运行记录';
+          const skippedNotice = skipped && latestRun ? `另有一次${skipped}` : null;
+          const guidanceId = `${summaryFactsId}-guidance`;
           return <article key={item.id} ref={targeted ? targetCard : undefined} tabIndex={targeted ? -1 : undefined} aria-label={item.title} className={`automation-card${targeted ? ' automation-card-target' : ''}`}>
-            <details className="automation-card-details" onToggle={localIssue ? event => {
+            <details className="automation-card-details" onToggle={showHistoryAction ? event => {
               const card = event.currentTarget;
               if (event.target !== card || !card.open) return;
               const history = card.querySelector<HTMLDetailsElement>('.automation-output');
               if (history) history.open = true;
             } : undefined}>
-              <summary className="automation-card-summary" aria-label={`${item.title} ${localIssue ? '查看运行记录' : '详情'}`} aria-describedby={localIssue ? `${summaryFactsId} ${summaryFactsId}-guidance` : summaryFactsId}>
+              <summary className="automation-card-summary" aria-label={`${item.title} ${showHistoryAction ? '查看运行记录' : '详情'}`} aria-describedby={presentation.notice || skippedNotice ? `${summaryFactsId} ${guidanceId}` : summaryFactsId}>
                 <h3 className="automation-card-title">{item.title}</h3>
                 <div className="automation-card-meta">
                   <p className="automation-trigger">{item.triggerValue}</p>
                   <p className={`automation-path${item.executorKind === 'script' ? ' is-file' : ''}`} title={item.scriptPath}>{sourceLabel}</p>
                 </div>
                 <span className="automation-card-status">
-                  <span className={`automation-status ${presentation.completed ? 'enabled' : presentation.attention ? 'attention' : ''}`}><i />{presentation.label}</span>
+                  <span className={`automation-status ${presentation.completed ? 'enabled' : presentation.attention ? 'attention' : presentation.verify ? 'verify' : ''}`}><i />{presentation.label}</span>
                   <span className="automation-card-chevron" aria-hidden="true">›</span>
                 </span>
                 <dl className="automation-summary-facts" id={summaryFactsId}>
                   <div><dt>{presentation.scheduleLabel}</dt><dd>{presentation.scheduleValue}</dd></div>
                   <div><dt>{resultLabel}</dt><dd>{resultText}</dd></div>
                 </dl>
-                {localIssue && <span className="automation-issue-guidance" id={`${summaryFactsId}-guidance`}>
+                {(presentation.notice || skippedNotice || showHistoryAction) && <span className="automation-issue-guidance" id={guidanceId}>
                   {presentation.notice && <span>{presentation.notice}</span>}
-                  <span className="automation-issue-action" aria-hidden="true">查看运行记录</span>
+                  {skippedNotice && <span>{skippedNotice}</span>}
+                  {showHistoryAction && <span className="automation-issue-action" aria-hidden="true">查看运行记录</span>}
                 </span>}
               </summary>
               <div className="automation-card-body">
                 {item.executorKind === 'script' && item.scriptPath && <dl><div className="automation-execution-path"><dt>脚本副本</dt><dd><code>{item.scriptPath}</code></dd></div></dl>}
-                {!localIssue && presentation.notice && <p className="automation-state-note">{presentation.notice}</p>}
-                {item.lastSkippedAt != null && <p className="automation-state-note">本次未启动 · {formatTime(item.lastSkippedAt)}；展开运行记录查看原因。</p>}
-                <AutomationHistory automationId={item.id} revision={`${latestRun?.id}:${latestRun?.status}:${item.lastSkippedAt}:${unconfirmedRun}`} />
+                <AutomationHistory automationId={item.id} executorKind={item.executorKind} revision={`${latestRun?.id}:${latestRun?.status}:${latestRun?.stopControl}:${latestRun?.notificationStatus}:${item.lastSkippedAt}:${unconfirmedRun}`} />
                 <div className="automation-actions">
                   <button className="secondary automation-delete" type="button" disabled={isBusy || localBusy || pendingRun || unconfirmedRun} aria-label={`删除 ${item.title}`} onClick={() => void perform(item.id, () => deleteAutomation(item.id))}>删除任务</button>
                   {presentation.workspaceAction && workspace && item.workspaceId && <button type="button" className="secondary automation-open-result" aria-label={`前往 ${workspace.kind === 'personal' ? 'AngelBot 日常' : workspace.name} ${presentation.workspaceAction}`} onClick={() => void openOwningWorkspace(item.workspaceId!)}>{presentation.workspaceAction}</button>}
                   {(activeLocalRun?.stopControl === 'available' || activeLocalRun?.stopControl === 'requested') && <button type="button" className="secondary" disabled={isBusy || activeLocalRun.stopControl === 'requested'} onClick={() => void perform(item.id, () => stopAutomationRun(item.id, activeLocalRun.id))}>{activeLocalRun.stopControl === 'requested' ? '正在停止' : '停止本次执行'}</button>}
-                  <button type="button" className="secondary" disabled={isBusy || reminderCompleted || reminderNeedsAttention || reminderSuppressed || (!item.enabled && (unresolvedLocalRun || unconfirmedRun))} onClick={() => void perform(item.id, () => setAutomationEnabled(item.id, !item.enabled))}>{unconfirmedRun && !item.enabled ? '暂不能启用' : reminderNeedsAttention ? '需检查通知' : reminderSuppressed ? '本次未发送' : reminderCompleted ? '已完成' : item.enabled ? '暂停' : reminderCancelled ? '恢复' : '启用'}</button>
-                  <button type="button" className={localIssue ? 'secondary' : 'automation-run-button'} disabled={isBusy || pendingRun || unconfirmedRun || !!activeLocalRun || !!activeAgentRun || pausedAgent} onClick={() => void runNow(item.id)}>{unconfirmedRun ? '结果未确认' : activeAgentRun ? presentation.label : activeLocalRun ? '等待结果' : pendingRun || isBusy ? '处理中…' : pausedAgent ? '先启用再执行' : unresolvedLocalRun ? '核对后重新运行' : item.executorKind === 'agent' ? '立即执行' : isReminder ? '立即提醒' : '立即运行'}</button>
+                  <button type="button" className="secondary" disabled={isBusy || reminderTriggered || reminderNeedsAttention || reminderSuppressed || (!item.enabled && (unresolvedLocalRun || awaitingManualReceipt))} onClick={() => void perform(item.id, () => setAutomationEnabled(item.id, !item.enabled))}>{awaitingManualReceipt && !item.enabled ? '暂不能启用' : reminderNeedsAttention ? '需检查通知' : reminderSuppressed ? '本次未发送' : reminderTriggered ? '已触发' : item.enabled ? '暂停' : reminderCancelled ? '恢复' : '启用'}</button>
+                  <button type="button" className={showHistoryAction || presentation.workspaceAction ? 'secondary' : 'automation-run-button'} disabled={isBusy || pendingRun || unconfirmedRun || !!activeLocalRun || !!activeAgentRun || pausedAgent} onClick={() => void runNow(item.id)}>{unconfirmedRun ? '结果未确认' : activeAgentRun ? presentation.label : activeLocalRun ? '等待结果' : pendingRun || isBusy ? '处理中…' : pausedAgent ? '先启用再执行' : unresolvedLocalRun ? '核对后重新运行' : item.executorKind === 'agent' ? '立即执行' : isReminder ? '立即提醒' : '立即运行'}</button>
                 </div>
               </div>
             </details>

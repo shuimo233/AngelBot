@@ -133,6 +133,25 @@ describe('WorkspaceReminders', () => {
     expect(await screen.findByRole('button',{name:'自动化 · 暂未更新'})).toBeVisible();
   });
 
+  it('shows a pending Agent confirmation in chat and targets only the owning task', async () => {
+    const confirmation = automation({ id: 'approval', title: '待确认的整理', executorKind: 'agent', latestRun: run('awaiting_confirmation') });
+    getOverviewMock.mockResolvedValue(overview([
+      confirmation,
+      automation({ id: 'private', workspaceId: 'project', executorKind: 'agent', latestRun: run('awaiting_confirmation') }),
+    ]));
+    const view = render(<WorkspaceReminders workspaceId="personal" compact />);
+    const indicator = await screen.findByRole('button', { name: '自动化 · 1 项待确认' });
+    await userEvent.click(indicator);
+    expect(useNavigationStore.getState().automationTarget).toEqual({ automationId: 'approval', workspaceId: 'personal' });
+
+    view.rerender(<WorkspaceReminders workspaceId="personal" defaultOpen />);
+    const results = screen.getByRole('region', { name: '运行结果' });
+    expect(within(results).getByText(/等待确认 ·/)).toBeVisible();
+    expect(within(results).getAllByRole('listitem')).toHaveLength(1);
+    await userEvent.click(within(results).getByRole('button', { name: '查看 待确认的整理 的任务详情' }));
+    expect(useNavigationStore.getState().automationTarget).toMatchObject({ automationId: 'approval', workspaceId: 'personal' });
+  });
+
   it('通知关闭时保留未发送回执，不称为完成或需要重试', async () => {
     getOverviewMock.mockResolvedValue(overview([
       automation({ enabled: false, nextRunAt: null, lastRunAt: todayAt(14),
@@ -141,7 +160,7 @@ describe('WorkspaceReminders', () => {
     render(<WorkspaceReminders workspaceId="personal" defaultOpen />);
     const results = await screen.findByRole('region', { name: '运行结果' });
     expect(within(results).getByText(/本次未发送 ·/)).toBeVisible();
-    expect(within(results).getByText('通知已关闭，本次提醒未发送；不会自动补发')).toBeVisible();
+    expect(within(results).getByText('通知已关闭，需要时可手动提醒。')).toBeVisible();
     expect(screen.queryByText('已完成')).not.toBeInTheDocument();
     expect(screen.queryByText(/需要处理/)).not.toBeInTheDocument();
   });
@@ -215,8 +234,8 @@ describe('WorkspaceReminders', () => {
   });
 
   it.each([
-    ['completed', 'MAA 队列已结束', '脚本已退出', '主 Agent 已结束'],
-    ['cancelled', '本次已停止', '本次已停止', '本次已取消'],
+    ['completed', '队列已结束', '脚本已结束', '已完成'],
+    ['cancelled', '已停止', '已停止', '已取消'],
   ])('真实 %s 结果保留自身日期，今日未启动不会变成今日成功，并可进入自动化页', async (status, maaLabel, scriptLabel, agentLabel) => {
     const yesterday = todayAt(18) - 86400;
     getOverviewMock.mockResolvedValue(overview([
@@ -233,11 +252,16 @@ describe('WorkspaceReminders', () => {
     const maaRow = within(results).getByText('MAA 日常队列').closest('li')!;
     const resultDate = new Date(yesterday * 1000).toLocaleDateString([], { month: 'numeric', day: 'numeric' });
     expect(within(maaRow).getByText(new RegExp(`${maaLabel} ·`))).toHaveTextContent(resultDate);
-    expect(within(maaRow).getByText(/本次未启动 · 今天/)).toBeVisible();
-    expect(within(maaRow).getByText(`${maaLabel}；不代表游戏业务目标全部完成。`)).toBeVisible();
-    if (status === 'completed') expect(within(results).getByText(new RegExp(`${scriptLabel} · 退出码 0`))).toBeVisible();
-    else expect(within(results).queryByText(/退出码/)).not.toBeInTheDocument();
-    expect(within(results).getByText(/不代表外部应用的业务目标完成/)).toBeVisible();
+    expect(within(maaRow).getByText(/另有一次未启动 · 今天/)).toBeVisible();
+    if (status === 'completed') {
+      expect(within(results).getByText(new RegExp(`${scriptLabel} · 退出码 0`))).toBeVisible();
+      expect(within(maaRow).getByText('请到 MAA 核对游戏结果。')).toBeVisible();
+      expect(within(results).getByText('业务结果待核对。')).toBeVisible();
+      expect(screen.getByText(/待核对 2 · 已完成 1/)).toBeVisible();
+    } else {
+      expect(within(results).queryByText(/退出码/)).not.toBeInTheDocument();
+      expect(within(maaRow).getByText('已发生的操作不会撤回。')).toBeVisible();
+    }
     expect(within(results).getByText(new RegExp(`${agentLabel} ·`))).toBeVisible();
     await userEvent.setup().click(screen.getByRole('button', { name: '查看自动化页' }));
     expect(useNavigationStore.getState().currentPage).toBe('tasks');
@@ -250,14 +274,15 @@ describe('WorkspaceReminders', () => {
       { ...item, latestRun: run('cancelled', todayAt(14)) },
     ]));
     render(<WorkspaceReminders workspaceId="personal" defaultOpen />);
-    expect(await screen.findByText(/正在停止，等待清理结果/)).toBeVisible();
-    expect(screen.queryByText(/本次已停止/)).not.toBeInTheDocument();
+    expect(await screen.findByText(/正在停止 ·/)).toBeVisible();
+    expect(screen.getByText('正在清理本次运行，等待结束回执。')).toBeVisible();
+    expect(screen.queryByText(/已停止 ·/)).not.toBeInTheDocument();
     await act(async () => { fireEvent(window, new Event(AUTOMATIONS_UPDATED_EVENT)); });
-    expect(await screen.findByText(/本次已停止/)).toBeVisible();
-    expect(screen.queryByText(/正在停止，等待清理结果/)).not.toBeInTheDocument();
+    expect(await screen.findByText(/已停止 ·/)).toBeVisible();
+    expect(screen.queryByText(/正在停止 ·/)).not.toBeInTheDocument();
   });
 
-  it('队列失败和脚本非零退出使用脱敏失败摘要，单独跳过不推断原因', async () => {
+  it('队列失败和脚本非零退出提示实际核对，单独跳过保留日期和记录入口', async () => {
     getOverviewMock.mockResolvedValue(overview([
       automation({ id: 'maa', title: '队列部分失败', executorKind: 'maa', enabled: false, nextRunAt: null,
         latestRun: run('failed', todayAt(14), 'MAA 执行存在失败；部分操作可能已生效，请核对实际结果。') }),
@@ -269,10 +294,11 @@ describe('WorkspaceReminders', () => {
     render(<WorkspaceReminders workspaceId="personal" defaultOpen />);
 
     const results = await screen.findByRole('region', { name: '运行结果' });
-    expect(within(results).getByText(/MAA 执行存在失败；部分操作可能已生效/)).toBeVisible();
-    expect(within(results).getByText(/执行有失败 · 退出码 2/)).toBeVisible();
-    expect(within(results).getByText(/本次未启动 · 今天/)).toHaveTextContent('查看自动化记录了解原因');
-    expect(within(results).queryByText(/MAA 队列已结束/)).not.toBeInTheDocument();
+    expect(within(results).getByText('请在 MAA 核对失败项。')).toBeVisible();
+    expect(within(results).getByText(/执行失败 · 退出码 2/)).toBeVisible();
+    expect(within(results).getByText(/未启动 · 今天/)).toBeVisible();
+    expect(within(results).getByRole('button', { name: '查看 本次未运行的队列 的运行记录' })).toBeEnabled();
+    expect(within(results).queryByText(/队列已结束/)).not.toBeInTheDocument();
     expect(within(results).queryByText(/重叠/)).not.toBeInTheDocument();
   });
 
@@ -294,18 +320,18 @@ describe('WorkspaceReminders', () => {
     render(<WorkspaceReminders workspaceId="personal" defaultOpen />);
 
     const results = await screen.findByRole('region', { name: '运行结果' });
-    expect(screen.getByText('待执行 0 · 今日已触发 0 · 需要处理 2 · 等待结果 1 · 已结束 1')).toBeVisible();
+    expect(screen.getByText('待执行 0 · 今日已触发 0 · 需要处理 2 · 等待结果 1 · 待核对 1')).toBeVisible();
     expect(within(results).getAllByRole('listitem')).toHaveLength(3);
-    expect(within(results).getByText(/本次结果未知，不可自动重放/)).toBeVisible();
-    expect(within(results).getByText(/已登记开始，等待结果/)).toBeVisible();
-    expect(within(results).getByText(/此回执不能证明进程仍然存活/)).toBeVisible();
+    expect(within(results).getByText(/结果未知 ·/)).toBeVisible();
+    expect(within(results).getByText(/已登记，等待结果/)).toBeVisible();
+    expect(within(results).getByText('只有开始回执，运行状态待确认。')).toBeVisible();
     expect(screen.queryByText('已有明确结果')).not.toBeInTheDocument();
     expect(screen.queryByText('另一空间的结果')).not.toBeInTheDocument();
     expect(screen.getByText(/当前仅显示部分事项/)).toBeVisible();
     await act(async () => { fireEvent(window, new Event(AUTOMATIONS_UPDATED_EVENT)); });
     expect(await screen.findByRole('status')).toHaveTextContent('保留上次读取的结果');
     expect(screen.getByText('结果未知的脚本')).toBeVisible();
-    expect(screen.getByText(/需要处理 2 · 等待结果 1 · 已结束 1 · 暂未更新/)).toBeVisible();
+    expect(screen.getByText(/需要处理 2 · 等待结果 1 · 待核对 1 · 暂未更新/)).toBeVisible();
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '刷新' })); });
     expect(screen.getByText('已有明确结果')).toBeVisible();
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
@@ -414,7 +440,7 @@ describe('WorkspaceReminders', () => {
     const link = await screen.findByRole('button', { name: '查看 记得喝水 的运行记录' });
     fireEvent.click(link);
     expect(useNavigationStore.getState().currentPage).toBe('tasks');
-    expect(useNavigationStore.getState().automationTarget).toEqual({ automationId: 'reminder-1', workspaceId: 'personal' });
+    expect(useNavigationStore.getState().automationTarget).toEqual({ automationId: 'reminder-1', workspaceId: 'personal', showHistory: true });
     useNavigationStore.getState().setPage('chat');
     expect(useNavigationStore.getState().automationTarget).toBeNull();
   });
