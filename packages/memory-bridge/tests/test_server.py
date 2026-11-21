@@ -34,11 +34,19 @@ async def test_tool_schemas_bind_namespace_and_preserve_evidence(tmp_path: Path)
         assert {tool.name for tool in tools} == {
             "memory_append", "memory_read_event", "memory_write", "memory_get",
             "memory_revoke", "memory_search", "memory_list", "memory_context", "memory_save_communication_preference",
+            "memory_shape_request",
         }
         for tool in tools:
             assert "workspace" not in tool.input_schema.get("properties", {})
             assert tool.annotations is not None
             assert tool.annotations.open_world_hint is False
+        by_name = {tool.name: tool for tool in tools}
+        shape = by_name["memory_shape_request"]
+        assert shape.input_schema["required"] == ["wish"]
+        assert set(shape.input_schema["properties"]) == {"wish", "task_id", "clarification", "lookup_terms"}
+        assert shape.annotations is not None and shape.annotations.read_only_hint is True
+        assert shape.annotations.destructive_hint is False and shape.annotations.idempotent_hint is True
+        assert "memory_shape_request" in (by_name["memory_context"].description or "")
 
         original = {"speaker": "user", "text": "Keep raw evidence; 压缩视图可以重建。"}
         appended = await client.call_tool("memory_append", {
@@ -78,6 +86,77 @@ async def test_tool_schemas_bind_namespace_and_preserve_evidence(tmp_path: Path)
         unchanged = await client.call_tool("memory_list", {})
         assert unchanged.structured_content is not None
         assert unchanged.structured_content["total"] == 1
+
+
+@pytest.mark.anyio
+async def test_shape_request_uses_current_scoped_memory_without_saving_the_conversation(tmp_path: Path) -> None:
+    async with Client(create_server(tmp_path / "synthetic.sqlite3", "settings")) as client:
+        async def call(name: str, **arguments: Any) -> dict[str, Any]:
+            result = await client.call_tool(name, arguments)
+            assert not result.is_error and result.structured_content is not None
+            return result.structured_content
+
+        source = await call("memory_append", kind="user_statement", content="The editor and settings have different defaults.",
+                            idempotency_key="existing-evidence")
+        evidence_ids = [source["event_id"]]
+        decisions = [
+            ("editor-scroll", "Restore scroll position after save.", "task", "editor"),
+            ("project-scroll", "Reset scroll position on navigation.", "project", None),
+            ("sidebar-scroll", "Scroll to the new sidebar row.", "task", "sidebar"),
+        ]
+        for key, content, scope, scope_id in decisions:
+            await call("memory_write", key=key, kind="decision", content=content, scope=scope, scope_id=scope_id,
+                       evidence_ids=evidence_ids, idempotency_key=key)
+        habits = [
+            ("project-style", "Use a short paragraph.", "project", None),
+            ("editor-style", "Show a before-and-after example.", "task", "editor"),
+            ("sidebar-style", "List every toggle.", "task", "sidebar"),
+        ]
+        for key, preference, scope, scope_id in habits:
+            await call("memory_save_communication_preference", key=key, preference=preference, scope=scope,
+                       scope_id=scope_id, evidence_ids=evidence_ids, idempotency_key=key)
+        before = await call("memory_list")
+
+        wish = "I keep getting lost after I change something here."
+        shaped = await call("memory_shape_request", wish=wish, task_id="editor")
+        assert [item["key"] for item in shaped["records"]] == ["editor-scroll", "project-scroll"]
+        assert [item["key"] for item in shaped["communication_preferences"]] == ["editor-style", "project-style"]
+        assert "current request" in shaped["guidance"] and "one easy question" in shaped["guidance"]
+
+        clarification = "Only this time, jump to the edited section to show the result."
+        follow_up = await call("memory_shape_request", wish=wish, task_id="editor", clarification=clarification,
+                               lookup_terms="scroll position")
+        assert {item["key"] for item in follow_up["records"]} == {"editor-scroll", "project-scroll"}
+        assert follow_up["task_id"] == "editor"
+        assert follow_up["advisory"] is True and follow_up["authority"] == "memory_is_not_execution_permission"
+        assert wish not in str(follow_up) and clarification not in str(follow_up)
+        assert await call("memory_list") == before
+
+
+@pytest.mark.anyio
+async def test_shape_request_accepts_punctuation_and_multiline_text_beyond_search_limit(tmp_path: Path) -> None:
+    async with Client(create_server(tmp_path / "synthetic.sqlite3", "photos")) as client:
+        source = await client.call_tool("memory_append", {
+            "kind": "user_statement", "content": "Keep the lightbox open after saving a crop.",
+            "idempotency_key": "lightbox-evidence",
+        })
+        assert source.structured_content is not None
+        saved = await client.call_tool("memory_write", {
+            "key": "lightbox-save", "kind": "decision", "content": "Keep the lightbox open after saving a crop.",
+            "evidence_ids": [source.structured_content["event_id"]], "idempotency_key": "lightbox-save",
+        })
+        assert not saved.is_error
+
+        wish = "I wish browsing were easier.\n" + "Photo editor feedback.\r\n" * 100
+        shaped = await client.call_tool("memory_shape_request", {
+            "wish": wish, "clarification": "The lightbox!\nSpecifically after I crop something.",
+        })
+        assert not shaped.is_error and shaped.structured_content is not None
+        assert [item["key"] for item in shaped.structured_content["records"]] == ["lightbox-save"]
+        punctuation = await client.call_tool("memory_shape_request", {"wish": "！？\n🙂", "lookup_terms": "..."})
+        assert not punctuation.is_error
+        for invalid in ({}, {"wish": ""}, {"wish": " \r\n\t"}, {"wish": "x" * 8001}):
+            assert (await client.call_tool("memory_shape_request", invalid)).is_error
 
 
 @pytest.mark.anyio

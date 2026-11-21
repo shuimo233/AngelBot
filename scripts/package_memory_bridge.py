@@ -17,6 +17,7 @@ FILES = (
     "mcp.json",
     ".codex-plugin/plugin.json",
     ".mcp.json",
+    "skills/shape-coding-request/SKILL.md",
     "src/angelbot_memory_bridge/__init__.py",
     "src/angelbot_memory_bridge/__main__.py",
     "src/angelbot_memory_bridge/server.py",

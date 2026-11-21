@@ -5,6 +5,21 @@ and task state. It keeps original events in SQLite and builds recall from
 versioned records that cite those events. Codex, Claude, and other stdio MCP
 clients can use it without running AngelBot or configuring a model on the server.
 
+## Start with what feels difficult
+
+Tell your coding assistant what you were trying to do. For example, “I keep losing
+my place in settings. Can you fix it?” The assistant can inspect the project, use
+relevant decisions, and ask an everyday question if the answer changes the fix.
+“It happens when I hit Save” can be enough to try a change and check that the same
+setting stays visible after saving. If you already know the outcome you want, say
+it directly. You can also ask for a suggestion or let the assistant choose a first draft.
+
+The Codex marketplace plugin includes the `shape-coding-request` skill. For a
+stdio client, the same workflow is available as the read-only `memory_shape_request`
+tool. If your assistant misses it, ask it to use that tool with your original
+description. The host model guides the conversation and uses its own project
+tools to implement a change. Shaping a request does not save a memory.
+
 ## Install and connect
 
 Use Python 3.11 or newer and [uv](https://docs.astral.sh/uv/). Set the project path

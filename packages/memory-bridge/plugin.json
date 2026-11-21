@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "angelbot-memory-bridge",
-  "version": "0.3.1",
-  "description": "Remember project decisions, task state, and how the user prefers to communicate. Trace each record to its source.",
+  "version": "0.4.0",
+  "description": "Turn rough software ideas into testable changes using the user's words and source-backed project memory.",
   "license": "MIT",
   "keywords": ["memory", "mcp"],
   "extensions": {
@@ -10,9 +10,9 @@
       "requires_local_executor": true,
       "interface": {
         "displayName": "Memory Bridge",
-        "shortDescription": "Local memory with source evidence and version history",
+        "shortDescription": "Shape software requests and recall project decisions",
         "category": "Developer Tools",
-        "capabilities": ["Recall source-backed records", "Correct and revoke remembered records"]
+        "capabilities": ["Shape a coding request", "Recall source-backed records", "Correct and revoke remembered records"]
       }
     }
   }

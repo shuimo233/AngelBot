@@ -1,9 +1,19 @@
+import json
 import os
 import subprocess
 
 import pytest
 
 from scripts import package_memory_bridge as builder
+
+
+def test_marketplace_packages_the_discoverable_coding_request_skill(tmp_path):
+    marketplace = builder.package(tmp_path / "marketplace")
+    catalog = json.loads((marketplace / ".agents/plugins/marketplace.json").read_text(encoding="utf-8"))
+    plugin = marketplace / catalog["plugins"][0]["source"]["path"]
+    manifest = json.loads((plugin / ".codex-plugin/plugin.json").read_text(encoding="utf-8"))
+    skill = plugin / manifest["skills"] / "shape-coding-request" / "SKILL.md"
+    assert skill.read_bytes() == (builder.PACKAGE / skill.relative_to(plugin)).read_bytes()
 
 
 def test_package_omits_runtime_data_and_preserves_existing_destination(tmp_path, monkeypatch):

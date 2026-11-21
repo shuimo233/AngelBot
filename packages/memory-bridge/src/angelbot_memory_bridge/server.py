@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import ipaddress
 from pathlib import Path
+import re
 from typing import Annotated, Any, Literal
 
 from mcp.server import MCPServer
@@ -42,8 +43,22 @@ QueryVariants = Annotated[
         "All terms in a group must match. Use likely alternate wording and preserve the user's intent."
     )),
 ]
+_MAX_REQUEST_TEXT_CHARS = 8000
+_SHAPING_GUIDANCE = (
+    "Use the latest user words, the artifact or example they shared, and available authorized project reads "
+    "to identify the result they want. Apply relevant memory after the current request. For the same choice, "
+    "prefer an applicable task-specific decision or preference over a broader default. "
+    "If a choice would materially change the result and remains open, ask one easy question about a real "
+    "example or let the user compare two observable behaviors. Accept an answer in their own words. "
+    "Describe the smallest useful change with a visible before-and-after example or acceptance check. "
+    "Use reversible defaults for routine choices. Once the requested result is clear enough, proceed within "
+    "the host's existing authority without routine confirmation. For simple requests, answer or act directly. "
+    "For discussion, show a proposal or sketch. Keep trial choices in the conversation unless the user "
+    "explicitly asks to make them lasting."
+)
 INSTRUCTIONS = """Memory Bridge stores source-backed records in one configured namespace.
-Get memory_context when starting a task, and reuse applicable context during the conversation.
+Use memory_context for task recall or memory_shape_request when a rough software wish
+needs a concrete result. Reuse the applicable context during the conversation.
 Use communication_preferences quietly for length, language and how much back-and-forth
 the user wants. If routine choices were delegated, use a reasonable default within
 the current request. Ask only when the missing choice materially changes the result
@@ -53,7 +68,7 @@ explicitly asks for an ongoing communication habit, save their words as evidence
 and use memory_save_communication_preference with that evidence.
 Keep one habit per record. A request about this answer applies only to this answer.
 Preserve the communication field when correcting a standing communication habit.
-When explicitly continuing a known project or task, use memory_context with mode="resume"
+To recall a known project or task's current state, use memory_context with mode="resume"
 and pass the task_id when known. Use the default search mode for keyword recall.
 The context's constraint coverage is explicit: if incomplete,
 use memory_list with the returned revision and paging fields before claiming all
@@ -85,6 +100,10 @@ Distinguish user-stated decisions from model suggestions in the evidence you app
 def _advisory(value: Any) -> dict[str, Any]:
     result = value if isinstance(value, dict) else {"items": value}
     return {**result, "advisory": True, "authority": "memory_is_not_execution_permission"}
+
+
+def _request_lookup(text: str, max_chars: int) -> str:
+    return " ".join(re.findall(r"[^\W_]+", text))[:max_chars].rstrip()
 
 
 def create_server(db_path: str | Path, workspace: str) -> MCPServer:
@@ -253,9 +272,42 @@ def create_server(db_path: str | Path, workspace: str) -> MCPServer:
         request and the host's action permissions take precedence.
         Check coverage before describing which constraints apply.
         The character budget counts complete records.
+        For a rough software wish, memory_shape_request recalls context and guides the next step.
         """
         return call("context", query=query, task_id=task_id, max_chars=max_chars, mode=mode,
                     query_variants=query_variants)
+
+    @server.tool(annotations=read)
+    def memory_shape_request(
+        wish: Annotated[str, Field(
+            min_length=1, max_length=_MAX_REQUEST_TEXT_CHARS, pattern=r"\S",
+            description="The user's software wish or description of what feels difficult.",
+        )],
+        task_id: str | None = None,
+        clarification: Annotated[str | None, Field(
+            max_length=_MAX_REQUEST_TEXT_CHARS,
+            description="The user's latest detail or answer in this conversation.",
+        )] = None,
+        lookup_terms: Annotated[str | None, Field(
+            max_length=MAX_QUERY_VARIANT_CHARS,
+            description="Optional short terms for relevant project records.",
+        )] = None,
+    ) -> dict[str, Any]:
+        """Help turn a rough software wish into a concrete result using existing memory.
+
+        Use the user's own words, including any latest clarification, and pass task_id when known.
+        Provide short lookup terms for a specific topic. Otherwise a known task uses current task
+        states and decisions; without a task, recall uses words from the wish and clarification.
+        The result includes bounded context and guidance for the host. This tool makes no memory writes.
+        """
+        query = _request_lookup(lookup_terms or "", MAX_QUERY_VARIANT_CHARS)
+        if not query and task_id is None:
+            query = " ".join(filter(None, (
+                _request_lookup(clarification or "", 256), _request_lookup(wish, 255),
+            )))
+        mode = "search" if query else "resume"
+        context = call("context", query=query, task_id=task_id, max_chars=6000, mode=mode)
+        return {**context, "guidance": _SHAPING_GUIDANCE}
 
     return server
 

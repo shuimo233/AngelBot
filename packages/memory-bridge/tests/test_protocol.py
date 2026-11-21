@@ -45,7 +45,7 @@ def parameters(tmp_path: Path, workspace: str | None = None) -> StdioServerParam
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode, expected_protocol, workspace", [
-    ("2026-07-28", "2026-07-28", None),
+    ("auto", "2026-07-28", None),
     ("legacy", "2025-11-25", "angelbot"),
 ])
 async def test_real_stdio_roundtrip_and_process_restart(
@@ -54,7 +54,8 @@ async def test_real_stdio_roundtrip_and_process_restart(
     options = parameters(tmp_path, workspace)
     async with Client(options, mode=mode, read_timeout_seconds=15) as client:
         assert client.protocol_version == expected_protocol
-        assert "memory_context" in {tool.name for tool in (await client.list_tools()).tools}
+        assert "memory_shape_request" in (client.instructions or "")
+        assert {"memory_context", "memory_shape_request"} <= {tool.name for tool in (await client.list_tools()).tools}
         source = await client.call_tool("memory_append", {
             "kind": "user_request", "content": {"text": "本轮验证不得联网调用模型"},
             "idempotency_key": "same-source",
@@ -82,6 +83,10 @@ async def test_real_stdio_roundtrip_and_process_restart(
         assert recalled.structured_content["workspace"] == (workspace or "default")
         assert recalled.structured_content["coverage"]["complete_constraints"] is True
         assert recalled.structured_content["constraints"][0]["record_id"] == record_id
+        shaped = await restarted.call_tool("memory_shape_request", {"wish": "我想让这段流程更省事。\n每次都要重复操作。"})
+        assert not shaped.is_error and shaped.structured_content is not None
+        assert shaped.structured_content["constraints"] == recalled.structured_content["constraints"]
+        assert shaped.structured_content["coverage"]["revision"] == recalled.structured_content["coverage"]["revision"]
         source = await restarted.call_tool("memory_read_event", {"event_id": event_id})
         assert source.structured_content is not None
         assert source.structured_content["content"] == {"text": "本轮验证不得联网调用模型"}
