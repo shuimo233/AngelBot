@@ -137,6 +137,6 @@ jobs:
 
   installer-candidate:
     name: Deliver verified installer
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     needs: [full, desktop-e2e]
     uses: ./.github/workflows/installer-candidate.yml

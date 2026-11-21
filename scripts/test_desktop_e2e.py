@@ -2302,10 +2302,17 @@ console.log('bounded synthetic diagnostics checked');
         self.assertEqual(len(native_checks), 1)
         self.assertEqual(native_checks[0].minimum_rust_tests, 1)
         contracts = [check for check in verify.PROFILES['full'] if '--features' in check.command]
-        self.assertEqual(len(contracts), 1)
+        self.assertEqual(len(contracts), 2 if os.name == 'nt' else 1)
         self.assertIn('desktop-e2e', contracts[0].command)
         self.assertIn('commands::foreground_model_factory::desktop_e2e::desktop_e2e_tests::', contracts[0].command)
         self.assertEqual(contracts[0].minimum_rust_tests, 1)
+        if os.name == 'nt':
+            delegated = contracts[1]
+            self.assertIn('commands::foreground_model_factory::desktop_e2e::coding_wish_codex::rough_coding_wish_codex_review_apply_and_reopen',
+                          delegated.command)
+            self.assertIn('--exact', delegated.command)
+            self.assertIn('--ignored', delegated.command)
+            self.assertEqual(delegated.minimum_rust_tests, 1)
         self.assertIn('--exact', native_checks[0].command)
         self.assertIn('--ignored', native_checks[0].command)
         self.assertIn('llm::chatgpt_auth::tests::native_profile_cutover_keeps_windows_vault_binding',

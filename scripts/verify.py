@@ -70,6 +70,17 @@ CHECKS = {
     ),
 }
 
+if os.name == "nt":
+    CHECKS["backend"] += (
+        Check(
+            "Windows delegated change, approval and reopen",
+            ("cargo", "test", "--manifest-path", TAURI_MANIFEST, "--features", "desktop-e2e", "--lib",
+             "commands::foreground_model_factory::desktop_e2e::coding_wish_codex::rough_coding_wish_codex_review_apply_and_reopen",
+             "--", "--exact", "--ignored", "--test-threads=1"),
+            minimum_rust_tests=1,
+        ),
+    )
+
 PROFILES = {
     "quick": CHECKS["workspace"]
     + CHECKS["frontend"][1:]
