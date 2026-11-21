@@ -22,6 +22,20 @@ it('opens the existing project Main without granting or creating a directory', a
   expect(useNavigationStore.getState().currentPage).toBe('chat');
 });
 
+it('uses the project entry to locate an unread reply after opening its Main', async () => {
+  const project = useWorkspacesStore.getState().workspaces[0];
+  useWorkspacesStore.setState({ workspaces: [{ ...project, directoryConfirmed: true }] });
+  const onWorkspaceOpened = vi.fn();
+  const user = userEvent.setup();
+  render(<ProjectsPage unreadWorkspaceIds={new Set([project.id])} onWorkspaceOpened={onWorkspaceOpened} />);
+  const projectEntry = screen.getByRole('button', { name: /旅行计划.*查看新回复/ });
+  expect(projectEntry).toHaveAccessibleDescription('有新回复');
+  expect(projectEntry).not.toHaveAttribute('aria-busy');
+  await user.click(projectEntry);
+  expect(onWorkspaceOpened).toHaveBeenCalledWith(project.id);
+  expect(useNavigationStore.getState().currentPage).toBe('chat');
+});
+
 it('filters the full catalog and restores a short list when the search is cleared', async () => {
   const user = userEvent.setup();
   const workspace = useWorkspacesStore.getState().workspaces[0];

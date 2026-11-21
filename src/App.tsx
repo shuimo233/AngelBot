@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useLayoutEffect, useState, type DragEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { DESKTOP_PET_OPEN_CHAT } from '$lib/commands/desktop-pet';
 import { isTauriRuntime } from '$lib/invoke';
-import { listenForChatReplyActivation, reportVisibleChatSession, type ChatReplyTarget } from '$lib/chat-reply-notification';
+import { listenForChatReplyActivation, reportVisibleChatSession, useUnreadChatReplies, type ChatReplyTarget } from '$lib/chat-reply-notification';
 import { Sidebar } from './components/Sidebar';
 import { SidebarToggleIcon } from './components/SidebarToggleIcon';
 import { ChatArea } from './components/ChatArea';
@@ -59,6 +59,15 @@ export default function App() {
   const [workbenchRequest, setWorkbenchRequest] = useState<{ view: WorkspaceView; revision: number } | null>(null);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [replyTarget, setReplyTarget] = useState<ChatReplyTarget | null>(null);
+  const { targets: unreadReplies, markRead: markChatReplyRead } = useUnreadChatReplies();
+  const unreadByWorkspace = useMemo(() => new Map(unreadReplies.map(target => [target.workspaceId, target])), [unreadReplies]);
+  const unreadWorkspaceIds = useMemo(() => new Set(unreadByWorkspace.keys()), [unreadByWorkspace]);
+  const unreadRef = useRef(unreadByWorkspace);
+  useLayoutEffect(() => { unreadRef.current = unreadByWorkspace; }, [unreadByWorkspace]);
+  const locateUnreadReply = useCallback((workspaceId: string) => {
+    const reply = unreadRef.current.get(workspaceId);
+    if (reply && useSessionsStore.getState().activeSessionId === reply.sessionId) setReplyTarget(reply);
+  }, []);
   const [fileLocator, setFileLocator] = useState<{
     path: string;
     revision: number;
@@ -115,17 +124,23 @@ export default function App() {
 
   useEffect(() => initializeTheme(), []);
   useEffect(() => initializeAppearance(), []);
-  const visibleChatSession = currentPage === 'chat' && !settingsOpen && !commandPaletteOpen ? activeSessionId : null;
+  const visibleChatSession = currentPage === 'chat' && !settingsOpen && !commandPaletteOpen && !sidebarOpen ? activeSessionId : null;
+  const activeUnread = activeWorkspaceId && visibleChatSession ? unreadByWorkspace.get(activeWorkspaceId) : undefined;
   useLayoutEffect(() => {
     if (!isTauriRuntime()) return;
     const report = () => {
-      const sessionId = document.visibilityState === 'hidden' ? null : visibleChatSession;
+      const workbenchCoversChat = workbenchOpen && window.innerWidth <= 1050;
+      const sessionId = document.visibilityState === 'hidden' || workbenchCoversChat ? null : visibleChatSession;
       void reportVisibleChatSession(sessionId).catch(() => {});
     };
     report();
     document.addEventListener('visibilitychange', report);
-    return () => document.removeEventListener('visibilitychange', report);
-  }, [visibleChatSession]);
+    window.addEventListener('resize', report);
+    return () => {
+      document.removeEventListener('visibilitychange', report);
+      window.removeEventListener('resize', report);
+    };
+  }, [visibleChatSession, workbenchOpen]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -277,6 +292,8 @@ export default function App() {
           type="button"
           className="mobile-menu-btn"
           aria-label="打开菜单"
+          aria-description={unreadWorkspaceIds.size ? '有新回复' : undefined}
+          data-unread-reply={unreadWorkspaceIds.size > 0 || undefined}
           title="展开侧栏"
           onClick={() => setSidebarOpen(true)}
         >
@@ -293,6 +310,8 @@ export default function App() {
         onOpenQuickSwitch={() => setCommandPaletteOpen(true)}
         open={sidebarOpen}
         onClose={() => setSidebarOpen(false)}
+        unreadWorkspaceIds={unreadWorkspaceIds}
+        onWorkspaceOpened={locateUnreadReply}
       />
       {sidebarOpen && (
         <button type="button" className="sidebar-scrim" aria-label="关闭菜单" onClick={() => setSidebarOpen(false)} />
@@ -301,13 +320,15 @@ export default function App() {
         <ChatArea workbenchOpen={workbenchOpen} onToggleWorkbench={workbenchAvailable ? toggleWorkbench : undefined}
           onOpenWorkbenchView={workbenchAvailable ? openWorkbenchView : undefined}
           replyTarget={replyTarget?.workspaceId === activeWorkspaceId && replyTarget.sessionId === activeSessionId ? replyTarget : null}
+          unreadReply={activeUnread?.sessionId === visibleChatSession ? activeUnread : undefined}
+          onUnreadReplyVisible={markChatReplyRead}
           onReplyNavigationFinished={finishReplyNavigation} />
       ) : (
         <div className="main-with-nav">
           <RuntimeHealthNotice />
           {currentPage === 'tasks' && <AutomationPage />}
           {currentPage === 'knowledge' && <LibraryPage />}
-          {currentPage === 'projects' && <ProjectsPage />}
+          {currentPage === 'projects' && <ProjectsPage unreadWorkspaceIds={unreadWorkspaceIds} onWorkspaceOpened={locateUnreadReply} />}
         </div>
       )}
       {workbenchOpen && workbenchAvailable && currentPage === 'chat' && (
@@ -326,6 +347,7 @@ export default function App() {
       <CommandPalette
         isOpen={commandPaletteOpen}
         onClose={() => setCommandPaletteOpen(false)}
+        onWorkspaceOpened={locateUnreadReply}
       />
     </div>
   );

@@ -34,6 +34,8 @@ vi.mock('./components/ChatArea', () => ({ ChatArea: ({ replyTarget }: { replyTar
 vi.mock('./lib/chat-reply-notification', () => ({
   listenForChatReplyActivation: appMocks.listenForReply,
   reportVisibleChatSession: appMocks.reportVisibleChat,
+  useUnreadChatReplies: () => ({ targets: [], markRead: vi.fn() }),
+  announceDevChatRepliesUpdate: () => {},
 }));
 vi.mock('./components/WorkspaceActivityCapsule', () => ({ WorkspaceActivityCapsule: () => null }));
 vi.mock('./lib/commands/file', () => ({

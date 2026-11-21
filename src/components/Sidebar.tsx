@@ -8,7 +8,16 @@ import { useWorkspacesStore } from '$stores/workspaces';
 import { SidebarToggleIcon } from './SidebarToggleIcon';
 import './Sidebar.css';
 
-interface SidebarProps { onToggleTheme?: () => void; dark?: boolean; onOpenSettings?: () => void; onOpenQuickSwitch?: () => void; open?: boolean; onClose?: () => void; }
+interface SidebarProps {
+  onToggleTheme?: () => void;
+  dark?: boolean;
+  onOpenSettings?: () => void;
+  onOpenQuickSwitch?: () => void;
+  open?: boolean;
+  onClose?: () => void;
+  unreadWorkspaceIds?: ReadonlySet<string>;
+  onWorkspaceOpened?: (workspaceId: string) => void;
+}
 const NAVIGATION: { id: AppPage; label: string }[] = [
   { id: 'chat', label: '日常' }, { id: 'projects', label: '项目' }, { id: 'tasks', label: '自动化' }, { id: 'knowledge', label: '资料库' },
 ];
@@ -24,7 +33,7 @@ const NavIcon = ({ page }: { page: AppPage }) => <svg width="17" height="17" vie
     : <><path d="M4 5h6l2 2h8v13H4zM8 11h8M8 15h5" /></>}
 </svg>;
 
-export function Sidebar({ onToggleTheme, dark, onOpenSettings, onOpenQuickSwitch, open, onClose }: SidebarProps) {
+export function Sidebar({ onToggleTheme, dark, onOpenSettings, onOpenQuickSwitch, open, onClose, unreadWorkspaceIds, onWorkspaceOpened }: SidebarProps) {
   const layout = useThemeStore((state) => state.layout);
   const setLayout = useThemeStore((state) => state.setLayout);
   const profile = useSettingsStore((state) => state.activeProfile);
@@ -72,6 +81,8 @@ export function Sidebar({ onToggleTheme, dark, onOpenSettings, onOpenQuickSwitch
     : projects.slice(0, PROJECT_SHORTCUT_LIMIT);
   const unconfirmedDirectoryCount = projects.filter((workspace) => workspace.directoryConfirmed === false).length;
   const currentNav = currentPage === 'chat' && activeWorkspace?.kind === 'project' ? 'projects' : currentPage;
+  const hasUnreadPersonal = personal && unreadWorkspaceIds?.has(personal.id);
+  const hasUnreadProject = workspaces.some(workspace => workspace.kind === 'project' && unreadWorkspaceIds?.has(workspace.id));
   const choose = useCallback(async (id: string) => {
     if (openingWorkspaceId) return;
     setOpeningWorkspaceId(id);
@@ -82,22 +93,29 @@ export function Sidebar({ onToggleTheme, dark, onOpenSettings, onOpenQuickSwitch
       if (!accepted || navigation !== useNavigationStore.getState()) return;
       setPage('chat');
       onClose?.();
+      onWorkspaceOpened?.(id);
     } catch (reason) {
       setProjectError(reason instanceof Error ? reason.message : '无法打开此工作区');
     } finally {
       setOpeningWorkspaceId(null);
     }
-  }, [onClose, openWorkspace, openingWorkspaceId, setPage]);
+  }, [onClose, onWorkspaceOpened, openWorkspace, openingWorkspaceId, setPage]);
   return <aside className={`sidebar${open ? ' open' : ''}`}>
     <div className="sidebar-identity">
       <span className="sidebar-profile-name">{profile.name.trim() || 'AngelBot'}</span>
       <button type="button" className="sidebar-layout-toggle" aria-label="切换界面布局" aria-pressed={layout === 'B'} title={layout === 'A' ? '收起文字侧栏，切换到 B 生活视图' : '展开文字侧栏，切换到 A 安静工作区'} onClick={() => setLayout(layout === 'A' ? 'B' : 'A')}><SidebarToggleIcon /></button>
     </div>
     {onOpenQuickSwitch && <button type="button" className="sidebar-quick-switch" title="快速切换 (Ctrl+K)" aria-label="快速切换" onClick={onOpenQuickSwitch}><SearchIcon /><span>查找与切换</span><kbd>Ctrl K</kbd></button>}
-    <nav className="sidebar-primary-nav" aria-label="主导航">{NAVIGATION.map((item) => <button key={item.id} type="button" disabled={item.id === 'chat' && (!personal || Boolean(openingWorkspaceId))} aria-current={currentNav === item.id ? 'page' : undefined} aria-label={item.label} title={item.label} className={`sidebar-primary-nav-item ${currentNav === item.id ? 'active' : ''}`} onClick={() => {
-      if (item.id === 'chat' && personal) { void choose(personal.id); return; }
-      setPage(item.id); onClose?.();
-    }}><NavIcon page={item.id} /><span>{item.label}</span></button>)}</nav>
+    <nav className="sidebar-primary-nav" aria-label="主导航">{NAVIGATION.map((item) => {
+      const unread = item.id === 'chat' ? hasUnreadPersonal : item.id === 'projects' && hasUnreadProject;
+      return <button key={item.id} type="button" disabled={item.id === 'chat' && (!personal || Boolean(openingWorkspaceId))}
+        aria-current={currentNav === item.id ? 'page' : undefined} aria-label={item.label}
+        aria-description={unread ? '有新回复' : undefined} data-unread-reply={unread || undefined}
+        title={item.label} className={`sidebar-primary-nav-item ${currentNav === item.id ? 'active' : ''}`} onClick={() => {
+          if (item.id === 'chat' && personal) { void choose(personal.id); return; }
+          setPage(item.id); onClose?.();
+        }}><NavIcon page={item.id} /><span>{item.label}</span></button>;
+    })}</nav>
     <div className="sidebar-feedback">
       {projectError && <p className="sidebar-project-error" role="alert">{projectError}</p>}
       {workspaceError && !projectError && <div className="sidebar-project-error" role="alert">{workspaceError}<button type="button" disabled={loadingWorkspaces} onClick={() => void loadWorkspaces()}>重新加载</button></div>}
@@ -109,7 +127,11 @@ export function Sidebar({ onToggleTheme, dark, onOpenSettings, onOpenQuickSwitch
         {unconfirmedDirectoryCount > 0 && <button type="button" className="sidebar-restore-directories" onClick={() => window.dispatchEvent(new CustomEvent('open-settings', { detail: 'data' }))}>确认恢复目录（{unconfirmedDirectoryCount}）</button>}
         {projectShortcuts.map((workspace) => {
           const active = activeWorkspaceId === workspace.id && currentPage === 'chat';
-          return <button key={workspace.id} type="button" className={`session-item-select ${active ? 'active' : ''}`} onClick={() => void choose(workspace.id)} title={workspace.rootPath} disabled={Boolean(openingWorkspaceId)} aria-current={active || undefined} aria-busy={openingWorkspaceId === workspace.id || undefined}><FolderIcon /><span className="session-item-title">{workspace.name}</span></button>;
+          const unread = unreadWorkspaceIds?.has(workspace.id);
+          return <button key={workspace.id} type="button" className={`session-item-select ${active ? 'active' : ''}`}
+            onClick={() => void choose(workspace.id)} title={workspace.rootPath} disabled={Boolean(openingWorkspaceId)}
+            aria-current={active || undefined} aria-busy={openingWorkspaceId === workspace.id || undefined}
+            aria-description={unread ? '有新回复' : undefined} data-unread-reply={unread || undefined}><FolderIcon /><span className="session-item-title">{workspace.name}</span></button>;
         })}
         {projects.length > projectShortcuts.length && currentPage !== 'projects' && <button type="button" className="sidebar-browse-projects" onClick={() => { setPage('projects'); onClose?.(); }}>全部项目</button>}
         {projects.length === 0 && !loadingWorkspaces && !workspaceError && <div className="session-empty"><div className="session-empty-hint">暂无项目</div></div>}

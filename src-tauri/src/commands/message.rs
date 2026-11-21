@@ -2527,7 +2527,9 @@ async fn send_message_after_run_admission(
     cancellation: ToolCancellation,
 ) -> Result<ForegroundMessageDispatch, String> {
     let now = Utc::now().timestamp();
-    let notify_chat_reply = req.role == "user" && user_turn != ForegroundUserTurn::Preserve;
+    let is_task_continuation = continuation_goal.is_some();
+    let notify_chat_reply =
+        req.role == "user" && (user_turn != ForegroundUserTurn::Preserve || is_task_continuation);
     // Normal send: caller (send_message) supplies `user_message_id`, which becomes
     // both the persisted user message id and the assistant reply's parent_id.
     // Continuations / edit-and-resend also supply it from outside. If absent
@@ -2558,6 +2560,11 @@ async fn send_message_after_run_admission(
         reply_id.clone(),
     ));
     let run_store = ForegroundRunStore::new(state.db.clone());
+    let run_store = if notify_chat_reply {
+        run_store.track_chat_reply(cancellation.clone())
+    } else {
+        run_store
+    };
     let admission = admission
         .unwrap_or_else(|| Box::new(always_admit_foreground_run) as ForegroundRunAdmissionGuard);
     let model_factory = ForegroundModelFactory::new(app, state);
@@ -2585,7 +2592,6 @@ async fn send_message_after_run_admission(
     } else {
         (None, admission)
     };
-    let is_task_continuation = continuation_goal.is_some();
     let goal = continuation_goal.unwrap_or_else(|| req.content.clone());
     let foreground_run = match run_store.begin_with_admission(
         BeginForegroundTurn {
@@ -3042,7 +3048,9 @@ pub fn delete_message(
     app: AppHandle,
     message_id: String,
 ) -> Result<(), String> {
-    delete_message_impl(&state, Some(&app), &message_id)
+    delete_message_impl(&state, Some(&app), &message_id)?;
+    super::chat_reply_notification::announce_chat_replies_update(&app);
+    Ok(())
 }
 
 // UI disabling is only a convenience. Hold the existing session slot across
@@ -3522,22 +3530,27 @@ mod tests {
         const TEST: &str = "commands::message::tests::explicit_continuation_keeps_confirmed_work_available_until_model_is_ready";
         const PROBE: &str = "ANGELBOT_PRIVATE_EXPLICIT_CONTINUATION_PROBE";
         if std::env::var_os(PROBE).is_none() {
-            let directory = tempfile::tempdir().unwrap();
-            let result = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([TEST, "--exact", "--nocapture"])
-                .env("ANGELBOT_PRIVATE_VERIFY_CONFIG_DIR", directory.path())
-                .env(PROBE, "1")
-                .output()
-                .unwrap();
-            assert!(
-                result.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&result.stdout),
-                String::from_utf8_lossy(&result.stderr)
-            );
+            for mode in ["automation", "interactive", "approved"] {
+                let directory = tempfile::tempdir().unwrap();
+                let result = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([TEST, "--exact", "--nocapture"])
+                    .env("ANGELBOT_PRIVATE_VERIFY_CONFIG_DIR", directory.path())
+                    .env(PROBE, mode)
+                    .output()
+                    .unwrap();
+                assert!(
+                    result.status.success(),
+                    "{mode}\n{}\n{}",
+                    String::from_utf8_lossy(&result.stdout),
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            }
             return;
         }
 
+        let mode = std::env::var(PROBE).unwrap();
+        let automation_linked = mode == "automation";
+        let bound_run_id = if automation_linked { "a2" } else { "a1" };
         let work = tempfile::tempdir().unwrap();
         let receipt_path = work.path().join("receipt.txt");
         std::fs::write(&receipt_path, "one confirmed write").unwrap();
@@ -3554,6 +3567,16 @@ mod tests {
              VALUES('automation-input','personal','user_task','Write and report the receipt',0,'completed',30,31);
              INSERT INTO automation_runs(id,automation_id,status,summary,started_at,finished_at,foreground_run_id,supervisor_input_id)
              VALUES('automation-receipt','auto','needs_attention','one confirmed write',30,31,'a2','automation-input');",
+        )
+        .unwrap();
+        conn.execute_batch(
+            "UPDATE sessions SET project_id='personal' WHERE id='s';
+             UPDATE projects SET active_session_id='s' WHERE id='personal';",
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE automation_runs SET foreground_run_id=?1 WHERE id='automation-receipt'",
+            [bound_run_id],
         )
         .unwrap();
         conn.execute(
@@ -3601,7 +3624,7 @@ mod tests {
                     "needs_attention".into(),
                     1,
                     4,
-                    "a2".into(),
+                    bound_run_id.into(),
                     "needs_attention".into()
                 )
             );
@@ -3643,9 +3666,62 @@ data: [DONE]
                 ))
                 .unwrap();
         });
-        let reply = continue_agent_task_impl(&state, None, request())
+        let reply = if mode == "approved" {
+            // The confirmation's actual side effect and receipt precede this
+            // seam. Reuse the successful durable receipt seeded above.
+            state
+                .db
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE task_runs SET status='continue_suggested' WHERE id='a2'",
+                    [],
+                )
+                .unwrap();
+            let (permit, cancellation) = state.steering.try_start_running_run("s").unwrap();
+            let execution = ConfirmationExecution {
+                receipt: ToolResultInfo {
+                    call_id: "write-once".into(),
+                    tool_name: "write_file".into(),
+                    success: true,
+                    output: "one confirmed write".into(),
+                    error: None,
+                    confirmation_required: false,
+                    confirmation_status: Some("approved".into()),
+                },
+                output: None,
+                cancellation,
+                permit: ConfirmationRunPermit {
+                    permit: Some(permit),
+                    on_release: None,
+                },
+            };
+            let receipt = complete_confirmation_execution(
+                &state,
+                None,
+                ResolveAgentConfirmationRequest {
+                    session_id: "s".into(),
+                    message_id: "a2".into(),
+                    call_id: "write-once".into(),
+                    decision: "approved".into(),
+                    preview_id: None,
+                },
+                execution,
+                ForegroundInteractionPayload::default(),
+            )
             .await
             .unwrap();
+            assert!(receipt.success);
+            ForegroundRunStore::new(state.db.clone())
+                .project_session("s")
+                .unwrap()
+                .pop()
+                .unwrap()
+        } else {
+            continue_agent_task_impl(&state, None, request())
+                .await
+                .unwrap()
+        };
         model.join().unwrap();
         assert_eq!(reply.parent_id.as_deref(), Some("a2"));
         assert!(reply.content.contains("Receipt already written."));
@@ -3653,6 +3729,19 @@ data: [DONE]
             std::fs::read_to_string(receipt_path).unwrap(),
             "one confirmed write"
         );
+        let unread =
+            super::super::chat_reply_notification::get_unread_chat_replies_impl(&state).unwrap();
+        let unread = serde_json::to_value(unread).unwrap();
+        if automation_linked {
+            assert_eq!(unread, serde_json::json!([]));
+        } else {
+            assert_eq!(
+                unread,
+                serde_json::json!([{
+                    "workspaceId": "personal", "sessionId": "s", "messageId": reply.id
+                }])
+            );
+        }
         let conn = state.db.lock().unwrap();
         let settlement: (i64, String, String) = conn
             .query_row(
@@ -3662,7 +3751,14 @@ data: [DONE]
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();
-        assert_eq!(settlement, (1, reply.id, "completed".into()));
+        assert_eq!(
+            settlement,
+            if automation_linked {
+                (1, reply.id, "completed".into())
+            } else {
+                (1, bound_run_id.into(), "needs_attention".into())
+            }
+        );
     }
 
     #[test]

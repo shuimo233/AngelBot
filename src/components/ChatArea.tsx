@@ -12,7 +12,7 @@ import { AUTOMATIONS_UPDATED_EVENT } from '$lib/automation-events';
 import type { ChatReplyTarget } from '$lib/chat-reply-notification';
 import { ChatHeader } from './ChatHeader';
 import { ConversationNavigation } from './ConversationNavigation';
-import { messagePageBounds, TRANSCRIPT_PAGE_SIZE, useTranscriptWindow } from './ChatArea/useTranscriptWindow';
+import { findTranscriptRow, messagePageBounds, TRANSCRIPT_PAGE_SIZE, useTranscriptWindow } from './ChatArea/useTranscriptWindow';
 import { latestResultToReview, unknownResultCalls } from './ChatArea/pendingResultReview';
 import type { WorkspaceView } from './RightPanel';
 import { useThinkingEffortStore } from '$stores/thinkingEffort';
@@ -987,11 +987,13 @@ type PauseAction = {
   error?: string;
 };
 
-export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen = false, replyTarget, onReplyNavigationFinished }: {
+export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen = false, replyTarget, unreadReply, onUnreadReplyVisible, onReplyNavigationFinished }: {
   onToggleWorkbench?: () => void;
   onOpenWorkbenchView?: (view: WorkspaceView) => void;
   workbenchOpen?: boolean;
   replyTarget?: ChatReplyTarget | null;
+  unreadReply?: ChatReplyTarget;
+  onUnreadReplyVisible?: (target: ChatReplyTarget) => void;
   onReplyNavigationFinished?: (target: ChatReplyTarget) => void;
 }) {
   const session = useSessionsStore((state) => state.activeSession);
@@ -1309,8 +1311,9 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
   const [streamingMsgId, setStreamingMsgId] = useState<string | null>(null);
   const isVisibleMessage = useCallback((message: Message) => message.sessionId === session?.id && (
     (isStreaming && message.id === streamingMsgId) || message.id === recoveryMessage?.id || message.id === resultToReview?.id
+    || message.id === replyTarget?.messageId || message.id === unreadReply?.messageId
     || olderTimelineIds.has(message.id) || !isEmptySuccessfulToolTurn(message)
-  ), [session?.id, isStreaming, streamingMsgId, recoveryMessage?.id, resultToReview?.id, olderTimelineIds]);
+  ), [session?.id, isStreaming, streamingMsgId, recoveryMessage?.id, resultToReview?.id, olderTimelineIds, replyTarget?.messageId, unreadReply?.messageId]);
   const { containerRef, windowMessages, renderedMessages, hasOlder, hasNewer, hasMoreNewer, paging, pagingError, loadAdjacent, jumpToMessage, returnToLatest, preserveReadingWindow,
     updateHistoricalMessage, updateFollowLatest, scrollToLatestIfFollowing } = useTranscriptWindow({ sessionId: session?.id, messages, tail: transcriptTail,
       visible: isVisibleMessage,
@@ -1335,6 +1338,38 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
       onReplyNavigationFinished?.(replyTarget);
     });
   }, [replyTarget, session?.id, historyAction, paging, jumpToMessage, onReplyNavigationFinished]);
+  useLayoutEffect(() => {
+    const container = containerRef.current;
+    if (!container || !unreadReply || !onUnreadReplyVisible || unreadReply.sessionId !== session?.id
+      || unreadReply.workspaceId !== activeWorkspaceId || historyAction?.pending
+      || !renderedMessages.some(message => message.id === unreadReply.messageId && message.role === 'assistant')
+      || typeof IntersectionObserver === 'undefined') return;
+    const row = findTranscriptRow(container, unreadReply.messageId);
+    if (!row) return;
+    let intersecting = false;
+    let disposed = false;
+    const acknowledge = () => {
+      if (!disposed && intersecting && row.isConnected && document.visibilityState === 'visible'
+        && getComputedStyle(row).visibility === 'visible'
+        && document.hasFocus() && useSessionsStore.getState().activeSessionId === unreadReply.sessionId
+        && useWorkspacesStore.getState().activeWorkspaceId === unreadReply.workspaceId) onUnreadReplyVisible(unreadReply);
+    };
+    const observer = new IntersectionObserver(entries => {
+      intersecting = entries.some(entry => entry.target === row && entry.isIntersecting && entry.intersectionRatio > 0);
+      acknowledge();
+    }, { root: container });
+    observer.observe(row);
+    window.addEventListener('focus', acknowledge);
+    window.addEventListener('resize', acknowledge);
+    document.addEventListener('visibilitychange', acknowledge);
+    return () => {
+      disposed = true;
+      observer.disconnect();
+      window.removeEventListener('focus', acknowledge);
+      window.removeEventListener('resize', acknowledge);
+      document.removeEventListener('visibilitychange', acknowledge);
+    };
+  }, [activeWorkspaceId, containerRef, historyAction?.pending, onUnreadReplyVisible, renderedMessages, session?.id, unreadReply, workbenchOpen]);
   useLayoutEffect(() => {
     preserveReadingWindowRef.current = preserveReadingWindow;
     return () => { preserveReadingWindowRef.current = null; };

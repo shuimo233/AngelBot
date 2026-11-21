@@ -158,13 +158,36 @@ describe('ChatArea', () => {
     vi.spyOn(messageCommands, 'getMessages').mockResolvedValue(rows);
     const target = { workspaceId: 'project', sessionId: session.id, messageId: 'saved-2' };
     const located = vi.fn();
-    const { container } = render(<ChatArea replyTarget={target} onReplyNavigationFinished={located} />);
+    const seen = vi.fn();
+    const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+    const observe = vi.fn();
+    const viewChanged = vi.fn<(entries: Partial<IntersectionObserverEntry>[]) => void>();
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: typeof viewChanged) { viewChanged.mockImplementation(callback); }
+      observe = observe;
+      disconnect() {}
+    });
+    useWorkspacesStore.setState({ activeWorkspaceId: target.workspaceId });
+    try {
+      const { container } = render(<ChatArea replyTarget={target} unreadReply={target}
+        onReplyNavigationFinished={located} onUnreadReplyVisible={seen} />);
 
-    await waitFor(() => expect(located).toHaveBeenCalledOnce());
-    expect(located).toHaveBeenCalledWith(target);
-    expect(messageCommands.getMessagePage).toHaveBeenNthCalledWith(1, session.id, undefined);
-    expect(messageCommands.getMessagePage).toHaveBeenNthCalledWith(2, session.id, { aroundId: 'saved-2' });
-    expect(container.querySelector('[data-conversation-message-id="saved-2"]')).toBeInTheDocument();
+      await waitFor(() => expect(located).toHaveBeenCalledOnce());
+      expect(located).toHaveBeenCalledWith(target);
+      expect(messageCommands.getMessagePage).toHaveBeenNthCalledWith(1, session.id, undefined);
+      expect(messageCommands.getMessagePage).toHaveBeenNthCalledWith(2, session.id, { aroundId: 'saved-2' });
+      const row = container.querySelector('[data-conversation-message-id="saved-2"]')!;
+      expect(row).toBeInTheDocument();
+      expect(observe).toHaveBeenCalledWith(row);
+      expect(seen).not.toHaveBeenCalled();
+      viewChanged([{ target: row, isIntersecting: true, intersectionRatio: 1 }]);
+      expect(seen).not.toHaveBeenCalled();
+      focus.mockReturnValue(true);
+      fireEvent.focus(window);
+      expect(seen).toHaveBeenCalledWith(target);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('keeps a locally failed live confirmation retryable instead of marking the action complete', () => {

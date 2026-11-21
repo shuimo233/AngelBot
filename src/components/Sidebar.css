@@ -16,6 +16,15 @@
 .session-item-select:hover { background: var(--ui-hover); color: var(--color-text); }
 .session-item-select.active { color: var(--color-text); background: var(--ui-surface); border-color: var(--color-border-muted); }
 .session-item-select.active svg { color: var(--color-accent); }
+.sidebar-primary-nav-item[data-unread-reply], .session-item-select[data-unread-reply], .mobile-menu-btn[data-unread-reply] { position: relative; }
+.session-item-select[data-unread-reply] { padding-inline-end: 27px; }
+.sidebar-primary-nav-item[data-unread-reply]::after, .session-item-select[data-unread-reply]::after, .mobile-menu-btn[data-unread-reply]::after {
+  content: ''; position: absolute; inset-inline-end: 12px; top: calc(50% - 3px);
+  width: 6px; height: 6px; border-radius: 50%; background: var(--color-accent);
+}
+.app-shell[data-layout='B'] .sidebar-primary-nav-item[data-unread-reply]::after, .mobile-menu-btn[data-unread-reply]::after {
+  inset-inline-end: 5px; top: 5px;
+}
 .session-item-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sidebar-project-heading { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; padding: 12px 8px 7px; background: var(--ui-subtle); }
 .sidebar-section-label { color: var(--color-muted); font-size: 12px; font-weight: 500; }

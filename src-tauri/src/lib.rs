@@ -1200,6 +1200,18 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
         "set_visible_chat_session" | "send_notification_channel" => {
             serde_json::json!({"ok": false, "error": "桌面通知需要桌面窗口。"})
         }
+        "get_unread_chat_replies" => {
+            commands::chat_reply_notification::get_unread_chat_replies_impl(state)
+                .map(|targets| serde_json::json!({"ok": true, "data": targets}))
+                .unwrap_or_else(|error| serde_json::json!({"ok": false, "error": error}))
+        }
+        "mark_chat_reply_read" => serde_json::from_value(args["target"].clone())
+            .map_err(|error| error.to_string())
+            .and_then(|target| {
+                commands::chat_reply_notification::mark_chat_reply_read_impl(state, &target)
+            })
+            .map(|marked| serde_json::json!({"ok": true, "data": marked}))
+            .unwrap_or_else(|error| serde_json::json!({"ok": false, "error": error})),
         "get_workspaces" => commands::workspace::get_workspaces_impl(state)
             .map(|v| serde_json::json!({"ok":true,"data":v}))
             .unwrap_or_else(|e| serde_json::json!({"ok":false,"error":e})),
@@ -2790,6 +2802,8 @@ pub fn run() {
             commands::settings::save_notification_settings,
             commands::settings::send_notification_channel,
             commands::chat_reply_notification::set_visible_chat_session,
+            commands::chat_reply_notification::get_unread_chat_replies,
+            commands::chat_reply_notification::mark_chat_reply_read,
             commands::settings::get_autostart,
             commands::settings::set_autostart,
             commands::settings::start_file_watcher,

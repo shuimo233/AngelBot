@@ -29,6 +29,7 @@ pub(crate) mod message_page;
 #[derive(Clone)]
 pub(crate) struct ForegroundRunStore {
     db: Arc<Mutex<Connection>>,
+    chat_reply_cancellation: Option<crate::agent::ToolCancellation>,
 }
 
 #[derive(Debug, Clone)]
@@ -92,7 +93,15 @@ pub(crate) enum ForegroundRunBeginResult {
 
 impl ForegroundRunStore {
     pub(crate) fn new(db: Arc<Mutex<Connection>>) -> Self {
-        Self { db }
+        Self {
+            db,
+            chat_reply_cancellation: None,
+        }
+    }
+
+    pub(crate) fn track_chat_reply(mut self, cancellation: crate::agent::ToolCancellation) -> Self {
+        self.chat_reply_cancellation = Some(cancellation);
+        self
     }
 
     /// Atomically reserve the hidden assistant parent/run before any internal
@@ -553,6 +562,15 @@ impl ForegroundRunStore {
                 &run.reply_id,
                 diagnostic,
             )?;
+        }
+        if !model_unavailable
+            && outcome.private_diagnostic.is_none()
+            && self
+                .chat_reply_cancellation
+                .as_ref()
+                .is_some_and(|token| !token.is_cancelled())
+        {
+            super::chat_reply_notification::record_completed_main_reply(&tx, &reply)?;
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(reply)

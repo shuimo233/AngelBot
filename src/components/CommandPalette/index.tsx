@@ -17,6 +17,7 @@ interface Command {
 interface CommandPaletteProps {
   isOpen: boolean;
   onClose: () => void;
+  onWorkspaceOpened?: (workspaceId: string) => void;
 }
 
 const CATEGORY_ORDER: CommandCategory[] = ['workspace', 'navigate', 'action', 'settings'];
@@ -35,7 +36,7 @@ const SearchIcon = () => (
   </svg>
 );
 
-export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
+export function CommandPalette({ isOpen, onClose, onWorkspaceOpened }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [runningCommandId, setRunningCommandId] = useState<string | null>(null);
@@ -64,6 +65,7 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
         const accepted = await openWorkspace(workspace.id);
         if (!accepted || navigation !== useNavigationStore.getState() || generation !== generationRef.current) return false;
         setPage('chat');
+        onWorkspaceOpened?.(workspace.id);
         return true;
       },
     })),
@@ -116,7 +118,7 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
       category: 'settings',
       action: () => { window.dispatchEvent(new CustomEvent('open-settings', { detail: 'mcp' })); },
     },
-  ], [openWorkspace, recentProjectIds, setPage, workspaces]);
+  ], [onWorkspaceOpened, openWorkspace, recentProjectIds, setPage, workspaces]);
 
   const filteredCommands = useMemo(() => {
     const search = normalizeProjectSearch(query);
