@@ -60,9 +60,16 @@ export function automationOutcome(executorKind: string, run: AutomationRunSummar
       return { label: local ? '已停止' : '已取消', state: 'neutral', guidance: local ? '已发生的操作不会撤回。' : undefined };
     case 'skipped':
       return { label: reminder ? '本次未发送' : '未启动', state: 'neutral', guidance: reminder ? '通知已关闭，需要时可手动提醒。' : undefined };
+    case 'missed':
+      return { label: '已错过', state: 'neutral' };
     default:
       return { label: '状态待核对', state: 'verify' };
   }
+}
+
+export function delayedReminderPlannedAt(executorKind: string, run: AutomationRunSummary): number | undefined {
+  return executorKind === 'notification' && run.scheduledAt != null && run.startedAt - run.scheduledAt >= 60
+    ? run.scheduledAt : undefined;
 }
 
 export function automationExitCode(run: AutomationRunSummary): string | undefined {

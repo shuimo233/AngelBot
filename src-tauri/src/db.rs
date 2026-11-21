@@ -262,6 +262,10 @@ const MIGRATIONS: &[(i32, &str)] = &[
         88,
         include_str!("migrations/088_automation_owner_review.sql"),
     ),
+    (
+        89,
+        include_str!("migrations/089_automation_scheduled_at.sql"),
+    ),
 ];
 
 /// Short human-readable description for each migration version, used in
@@ -356,6 +360,7 @@ const MIGRATION_DESCRIPTIONS: &[&str] = &[
     "executor selection for delegated tasks",
     "local text drafts for conversation composers",
     "owner review of unknown automation outcomes",
+    "planned automation occurrence on run receipts",
 ];
 
 /// Read an integer setting, returning `default` if the key is missing or unparseable.
@@ -900,6 +905,8 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
             String::new()
         } else if *version == 88 && automation_runs_has_column(conn, "owner_reviewed_at") {
             // Repairing the journal must preserve acknowledgement evidence.
+            String::new()
+        } else if *version == 89 && automation_runs_has_column(conn, "scheduled_at") {
             String::new()
         } else {
             (*sql).to_owned()

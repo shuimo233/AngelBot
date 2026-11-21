@@ -2175,6 +2175,25 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
                 .map(|_| serde_json::json!({"ok": true, "data": null}))
                 .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
         }
+        "update_automation_daily_time" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+            let expected_trigger_value = args
+                .get("expectedTriggerValue")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let time = args
+                .get("time")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            commands::automation::update_automation_daily_time_impl(
+                state,
+                id,
+                expected_trigger_value,
+                time,
+            )
+            .map(|_| serde_json::json!({"ok": true, "data": null}))
+            .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
+        }
         "create_maa_automation" => {
             let timeout_seconds = match args.get("timeoutSeconds") {
                 None | Some(serde_json::Value::Null) => Ok(None),
@@ -2835,6 +2854,7 @@ pub fn run() {
             commands::automation::create_automation,
             commands::automation::create_maa_automation,
             commands::automation::set_automation_enabled,
+            commands::automation::update_automation_daily_time,
             commands::automation::delete_automation,
             commands::automation::run_automation_now,
             commands::automation::stop_automation_run,

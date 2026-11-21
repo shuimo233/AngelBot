@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { automationExitCode, automationOutcome } from '$lib/automation-outcome';
+import { automationExitCode, automationOutcome, delayedReminderPlannedAt } from '$lib/automation-outcome';
 import { getAutomationRuns, type AutomationRun } from '$lib/commands/automation';
 
 interface HistoryProps {
@@ -33,9 +33,12 @@ function HistoryEntries({ automationId, executorKind, scheduleRecovery }: Histor
     {result.map(run => {
       const outcome = automationOutcome(executorKind, run);
       const startedAt = new Date(run.startedAt * 1000);
+      const startedDateTime = Number.isFinite(startedAt.getTime()) ? startedAt.toISOString() : undefined;
+      const plannedAt = run.status === 'missed' ? run.scheduledAt : delayedReminderPlannedAt(executorKind, run);
       const exitCode = automationExitCode(run);
       return <div className="automation-history-entry" key={run.id}>
-        <p><strong>{outcome.label}</strong> · <time>{startedAt.toLocaleString()}</time>{exitCode && ` · ${exitCode}`}</p>
+        <p><strong>{outcome.label}</strong> · {run.status === 'missed' && '记录于 '}<time dateTime={startedDateTime}>{startedAt.toLocaleString()}</time>{exitCode && ` · ${exitCode}`}</p>
+        {plannedAt != null && <p>原定 <time>{new Date(plannedAt * 1000).toLocaleString()}</time></p>}
         {run.summary && <p>{run.summary}</p>}
         {run.ownerReviewedAt != null && <p>已核对实际状态并恢复后续计划 · <time>{new Date(run.ownerReviewedAt * 1000).toLocaleString()}</time></p>}
         {run.output && <pre>{run.output}</pre>}

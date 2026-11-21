@@ -120,7 +120,7 @@ impl Drop for LiveOwner {
 pub(super) enum Origin<'a> {
     Manual,
     ManualRequest(&'a str),
-    Scheduled,
+    Scheduled(i64),
 }
 
 pub(super) fn requires_attention(conn: &Connection, id: &str) -> Result<bool, String> {
@@ -149,7 +149,7 @@ pub(super) fn schedule_recovery_trigger(
                AND run.status='attention_required' AND run.finished_at IS NOT NULL
                AND run.owner_reviewed_at IS NULL
                AND NOT EXISTS(SELECT 1 FROM automation_runs other WHERE other.automation_id=a.id
-                              AND (other.status='running' OR (other.rowid>run.rowid AND other.status!='skipped')))",
+                              AND (other.status='running' OR (other.rowid>run.rowid AND other.status NOT IN ('skipped','missed'))))",
             params![id, run_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -285,21 +285,39 @@ fn execution_is_busy(conn: &Connection, id: &str) -> Result<bool, String> {
     .map_err(|error| error.to_string())
 }
 
-/// Consume overlap at scan time, not after earlier batch items finish. The same
-/// check at execution admission also covers a manual run starting after a scan.
-pub(super) fn skip_busy_due_in_tx(
+/// Consume a stale occurrence or overlap during scanning, and recheck just
+/// before admission in case another task or a manual run intervened.
+pub(super) fn consume_unrunnable_due_in_tx(
     transaction: &Transaction<'_>,
     automation: &Automation,
     now: i64,
 ) -> Result<bool, String> {
-    if !execution_is_busy(transaction, &automation.id)? {
+    if requires_attention(transaction, &automation.id)? {
         return Ok(false);
     }
+    let missed = automation.trigger_kind == "schedule"
+        && automation
+            .next_run_at
+            .is_some_and(|due| now.saturating_sub(due) > DAILY_OWNED_GRACE_SECONDS)
+        && next_run_at(&automation.trigger_kind, &automation.trigger_value, now).is_some();
+    let (status, summary) = if missed {
+        (
+            "missed",
+            "超过计划时间 15 分钟，本次已错过；将在下一个计划时间运行",
+        )
+    } else if execution_is_busy(transaction, &automation.id)? {
+        (
+            "skipped",
+            "已有受控进程正在执行，本次定时已跳过；不会稍后补跑",
+        )
+    } else {
+        return Ok(false);
+    };
     transaction
         .execute(
-            "INSERT INTO automation_runs(id,automation_id,status,summary,started_at,finished_at)
-             VALUES(?1,?2,'skipped','已有受控进程正在执行，本次定时已跳过；不会稍后补跑',?3,?3)",
-            params![Uuid::new_v4().to_string(), automation.id, now],
+            "INSERT INTO automation_runs(id,automation_id,status,summary,started_at,finished_at,scheduled_at)
+             VALUES(?1,?2,?3,?4,?5,?5,?6)",
+            params![Uuid::new_v4().to_string(), automation.id, status, summary, now, automation.next_run_at],
         )
         .map_err(|error| error.to_string())?;
     consume_occurrence(transaction, automation, now)?;
@@ -327,6 +345,10 @@ pub(super) fn admit(
     now: i64,
     on_update: &dyn Fn(),
 ) -> Result<Admission, String> {
+    let scheduled_at = match origin {
+        Origin::Scheduled(at) => Some(at),
+        Origin::Manual | Origin::ManualRequest(_) => None,
+    };
     let (automation, run_id, live_owner) = {
         let mut conn = state.db.lock().map_err(|error| error.to_string())?;
         let database = database_identity(&conn);
@@ -349,7 +371,7 @@ pub(super) fn admit(
             .optional()
             .map_err(|error| error.to_string())?;
         let Some(automation) = automation else {
-            return if origin == Origin::Scheduled {
+            return if scheduled_at.is_some() {
                 Ok(Admission::NotDue)
             } else {
                 Err("未找到自动化任务".to_string())
@@ -362,23 +384,25 @@ pub(super) fn admit(
             transaction.commit().map_err(|error| error.to_string())?;
             drop(conn);
             on_update();
-            return if origin == Origin::Scheduled {
+            return if scheduled_at.is_some() {
                 Ok(Admission::NotDue)
             } else {
                 Err("上次受控执行结果无法确认；已暂停后续计划，请先核对实际状态".to_string())
             };
         }
-        if origin == Origin::Scheduled
-            && (!automation.enabled
+        if let Some(at) = scheduled_at {
+            if !automation.enabled
                 || !matches!(
                     automation.trigger_kind.as_str(),
                     "schedule" | "once" | "startup"
                 )
-                || !automation.next_run_at.is_some_and(|due| due <= now))
-        {
-            return Ok(Admission::NotDue);
+                || automation.next_run_at != Some(at)
+                || at > now
+            {
+                return Ok(Admission::NotDue);
+            }
         }
-        if origin == Origin::Scheduled && requires_attention(&transaction, id)? {
+        if scheduled_at.is_some() && requires_attention(&transaction, id)? {
             transaction
                 .execute(
                     "UPDATE automations SET enabled=0,next_run_at=NULL WHERE id=?1",
@@ -390,20 +414,20 @@ pub(super) fn admit(
             on_update();
             return Ok(Admission::NotDue);
         }
-        if origin == Origin::Scheduled && skip_busy_due_in_tx(&transaction, &automation, now)? {
+        if scheduled_at.is_some() && consume_unrunnable_due_in_tx(&transaction, &automation, now)? {
             transaction.commit().map_err(|error| error.to_string())?;
             drop(conn);
             on_update();
             return Ok(Admission::Consumed);
         }
-        if origin != Origin::Scheduled && execution_is_busy(&transaction, id)? {
+        if scheduled_at.is_none() && execution_is_busy(&transaction, id)? {
             return Err("该自动化已在执行，不会重复启动".to_string());
         }
         if pause_unsupported_schedule_in_tx(&transaction, &automation, now, None)? {
             transaction.commit().map_err(|error| error.to_string())?;
             drop(conn);
             on_update();
-            return if origin == Origin::Scheduled {
+            return if scheduled_at.is_some() {
                 Ok(Admission::Consumed)
             } else {
                 Err("自动化定时频率不受支持，已暂停".to_string())
@@ -411,14 +435,14 @@ pub(super) fn admit(
         }
         let run_id = match origin {
             Origin::ManualRequest(run_id) => run_id.to_owned(),
-            Origin::Manual | Origin::Scheduled => Uuid::new_v4().to_string(),
+            Origin::Manual | Origin::Scheduled(_) => Uuid::new_v4().to_string(),
         };
         let live_owner = LiveOwner::reserve(database, id, &run_id)?;
         transaction
             .execute(
-                "INSERT INTO automation_runs(id,automation_id,status,summary,started_at,finished_at)
-                 VALUES(?1,?2,'running','本次执行已登记；结束结果尚未确认',?3,NULL)",
-                params![run_id, id, now],
+                "INSERT INTO automation_runs(id,automation_id,status,summary,started_at,finished_at,scheduled_at)
+                 VALUES(?1,?2,'running','本次执行已登记；结束结果尚未确认',?3,NULL,?4)",
+                params![run_id, id, now, scheduled_at],
             )
             .map_err(|error| error.to_string())?;
         transaction
@@ -427,7 +451,7 @@ pub(super) fn admit(
                 params![id, run_id, now],
             )
             .map_err(|error| error.to_string())?;
-        if origin == Origin::Scheduled {
+        if scheduled_at.is_some() {
             consume_occurrence(&transaction, &automation, now)?;
         }
         transaction.commit().map_err(|error| error.to_string())?;

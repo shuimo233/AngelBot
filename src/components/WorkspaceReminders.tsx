@@ -1,5 +1,5 @@
 import { useId } from 'react';
-import { automationExitCode, automationOutcome } from '$lib/automation-outcome';
+import { automationExitCode, automationOutcome, delayedReminderPlannedAt } from '$lib/automation-outcome';
 import type { WorkspaceAutomationStatus } from '$lib/commands/automation';
 import { useNavigationStore } from '$stores/navigation';
 import { useWorkspaceAutomationOverview } from '$stores/workspaceAutomationOverview';
@@ -13,7 +13,7 @@ function isSameLocalDay(a: Date, b: Date): boolean {
     && a.getDate() === b.getDate();
 }
 
-function isValidTimestamp(value: number | null): value is number {
+function isValidTimestamp(value: number | null | undefined): value is number {
   return typeof value === 'number' && value > 0 && Number.isFinite(value)
     && Number.isFinite(new Date(value * 1000).getTime());
 }
@@ -75,8 +75,11 @@ function resultFor(item: WorkspaceAutomationStatus) {
   const run = item.latestRun;
   const skippedAt = isValidTimestamp(item.lastSkippedAt) && run?.status !== 'skipped'
     && (!run || item.lastSkippedAt >= run.startedAt) ? item.lastSkippedAt : null;
+  const missedAt = isValidTimestamp(item.lastMissedAt) ? item.lastMissedAt : null;
+  const plannedAt = run && delayedReminderPlannedAt(item.executorKind, run);
   return {
-    item, run, skippedAt, timestamp: Math.max(run?.startedAt ?? 0, skippedAt ?? 0),
+    item, run, skippedAt, missedAt, plannedAt,
+    timestamp: Math.max(run?.startedAt ?? 0, skippedAt ?? 0, missedAt ?? 0),
     outcome: run ? automationOutcome(item.executorKind, run) : null,
   };
 }
@@ -108,7 +111,7 @@ export function WorkspaceReminders({ workspaceId, defaultOpen = false, compact =
   const items = scopedAutomations(currentSnapshot?.items ?? [], workspaceId);
   const pending = pendingAutomations(items, workspaceId);
   const triggered = pickTodayTriggeredAutomations(items, now, workspaceId);
-  const results = items.map(resultFor).filter(({ run, skippedAt }) => run || skippedAt)
+  const results = items.map(resultFor).filter(({ run, skippedAt, missedAt }) => run || skippedAt || missedAt)
     .sort((a, b) => resultPriority(a.outcome) - resultPriority(b.outcome)
       || b.timestamp - a.timestamp || a.item.id.localeCompare(b.item.id));
   const confirmationCount = results.filter(({ run }) => run?.status === 'awaiting_confirmation').length;
@@ -117,6 +120,9 @@ export function WorkspaceReminders({ workspaceId, defaultOpen = false, compact =
   const queuedCount = results.filter(({ run }) => run?.status === 'queued').length;
   const completedCount = results.filter(({ outcome }) => outcome?.state === 'completed').length;
   const verifyCount = results.filter(({ outcome }) => outcome?.state === 'verify').length;
+  const missedTodayCount = items.filter(({ mostRecentMissAt }) =>
+    isValidTimestamp(mostRecentMissAt) && isSameLocalDay(new Date(mostRecentMissAt * 1000), now),
+  ).length;
   if (compact) {
     const active = results.filter(({ outcome }) => outcome?.state === 'attention' || outcome?.state === 'pending');
     if (!active.length && !refreshFailed) return null;
@@ -139,6 +145,7 @@ export function WorkspaceReminders({ workspaceId, defaultOpen = false, compact =
         <span id={headingId} className="workspace-reminders-title">事项回看</span>
         <span className="workspace-reminders-counts">
           {currentSnapshot ? <>待执行 {pending.length} · 今日已触发 {triggered.length}
+            {missedTodayCount > 0 && <> · 今日错过 {missedTodayCount} 项</>}
             {confirmationCount > 0 && <> · 待确认 {confirmationCount}</>}
             {attentionCount > 0 && <> · 需要处理 {attentionCount}</>}
             {runningCount > 0 && <> · 等待结果 {runningCount}</>}
@@ -156,7 +163,7 @@ export function WorkspaceReminders({ workspaceId, defaultOpen = false, compact =
           <section className="workspace-reminders-section" aria-label="运行结果">
             <h3 className="messages-empty-section-title">运行结果</h3>
             <ul className="messages-empty-list workspace-reminders-list workspace-reminders-results">
-              {results.slice(0, MAX_REMINDERS).map(({ item, run, outcome, skippedAt }) => (
+              {results.slice(0, MAX_REMINDERS).map(({ item, run, outcome, skippedAt, missedAt, plannedAt }) => (
                 <li key={item.id}>
                   <span className="messages-empty-item-name" title={item.title}>{item.title}</span>
                   <div className="workspace-reminders-result-detail">
@@ -165,11 +172,13 @@ export function WorkspaceReminders({ workspaceId, defaultOpen = false, compact =
                         {outcome.label}{item.executorKind === 'script' && ['completed', 'failed'].includes(run.status) && run.exitCode != null ? ` · ${automationExitCode(run)}` : ''}
                         {isValidTimestamp(run.startedAt) && ` · ${displayTime(run.startedAt, now)}`}
                       </span>
+                      {isValidTimestamp(plannedAt) && <p className="workspace-reminders-note">原定 {displayTime(plannedAt, now)}</p>}
                       {outcome.guidance && <p className="workspace-reminders-note">{outcome.guidance}</p>}
                     </>}
                     {skippedAt && <p className="workspace-reminders-note">
                       {run ? '另有一次未启动' : '未启动'} · {displayTime(skippedAt, now)}
                     </p>}
+                    {missedAt && <p className="workspace-reminders-note">已错过 · 原定 {displayTime(missedAt, now)}</p>}
                   </div>
                   <button type="button" onClick={() => openAutomation({
                     automationId: item.id, workspaceId: item.workspaceId, showHistory: !outcome?.workspaceAction,

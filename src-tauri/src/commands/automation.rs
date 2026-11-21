@@ -32,7 +32,9 @@ const RECEIPT_PRIORITY_SQL: &str =
     "CASE WHEN run.id=owner.schedule_claim_token AND run.status='attention_required' THEN 0
           WHEN run.status='running' THEN 1
           WHEN run.status IN ('queued','awaiting_confirmation') THEN 2 ELSE 3 END";
-const EFFECTIVE_RECEIPT_SQL: &str = "(run.status!='skipped' OR owner.executor_kind='notification')";
+const EFFECTIVE_RECEIPT_SQL: &str =
+    "(run.status NOT IN ('skipped','missed') OR owner.executor_kind='notification')";
+const DAILY_OWNED_GRACE_SECONDS: i64 = 15 * 60;
 const AUTOMATION_COLUMNS_SQL: &str = "a.id,a.title,a.prompt,a.trigger_kind,a.trigger_value,a.enabled,a.permission_summary,a.executor_kind,a.script_path,a.script_args,a.working_dir,a.timeout_seconds,a.next_run_at,a.last_run_at,a.workspace_id";
 
 #[path = "automation_maa.rs"]
@@ -94,7 +96,8 @@ pub fn get_workspace_automation_overview_impl(
 struct ScheduledAutomationClaim {
     id: String,
     token: String,
-    skipped: bool,
+    due_at: i64,
+    consumed: bool,
 }
 
 struct ScheduledAutomationExecution {
@@ -165,6 +168,8 @@ pub struct AutomationRun {
     pub output: String,
     #[serde(rename = "startedAt")]
     pub started_at: i64,
+    #[serde(rename = "scheduledAt", skip_serializing_if = "Option::is_none")]
+    pub scheduled_at: Option<i64>,
     #[serde(rename = "notificationStatus", skip_serializing_if = "Option::is_none")]
     pub notification_status: Option<String>,
     #[serde(rename = "stopControl", skip_serializing_if = "Option::is_none")]
@@ -246,20 +251,8 @@ fn next_run_at_in_timezone<T: TimeZone>(
     }
     // Frequency is part of the contract, not decoration around a time token.
     // Unsupported legacy values must never silently acquire a daily meaning.
-    let value = trigger_value.trim();
-    let token = value.strip_prefix("每天").unwrap_or(value).trim();
-    let (hour, minute) = token.split_once(':')?;
-    if !(1..=2).contains(&hour.len())
-        || minute.len() != 2
-        || !hour.bytes().all(|value| value.is_ascii_digit())
-        || !minute.bytes().all(|value| value.is_ascii_digit())
-    {
-        return None;
-    }
-    let hour = hour.parse::<u32>().ok()?;
-    let minute = minute.parse::<u32>().ok()?;
+    let time = daily_schedule_time(trigger_value)?;
     let current = chrono::DateTime::<Utc>::from_timestamp(now, 0)?.with_timezone(timezone);
-    let time = chrono::NaiveTime::from_hms_opt(hour, minute, 0)?;
     let mut date = current.date_naive();
     // A repeated wall-clock slot uses only its first occurrence (once per local
     // day); a nonexistent slot is skipped. Three civil dates cover today's
@@ -276,6 +269,20 @@ fn next_run_at_in_timezone<T: TimeZone>(
         date = date.succ_opt()?;
     }
     None
+}
+
+fn daily_schedule_time(value: &str) -> Option<chrono::NaiveTime> {
+    let value = value.trim();
+    let token = value.strip_prefix("每天").unwrap_or(value).trim();
+    let (hour, minute) = token.split_once(':')?;
+    if !(1..=2).contains(&hour.len())
+        || minute.len() != 2
+        || !hour.bytes().all(|value| value.is_ascii_digit())
+        || !minute.bytes().all(|value| value.is_ascii_digit())
+    {
+        return None;
+    }
+    chrono::NaiveTime::from_hms_opt(hour.parse().ok()?, minute.parse().ok()?, 0)
 }
 
 /// Reject unknown or unparsable triggers rather than persisting an enabled item
@@ -977,6 +984,83 @@ pub fn set_automation_enabled_impl(
 }
 
 #[tauri::command]
+pub fn update_automation_daily_time(
+    state: State<AppState>,
+    app_handle: AppHandle,
+    id: String,
+    expected_trigger_value: String,
+    time: String,
+) -> Result<(), String> {
+    update_automation_daily_time_impl(&state, &id, &expected_trigger_value, &time)?;
+    let _ = app_handle.emit("angelbot:automations-updated", ());
+    Ok(())
+}
+
+pub fn update_automation_daily_time_impl(
+    state: &AppState,
+    id: &str,
+    expected_trigger_value: &str,
+    time: &str,
+) -> Result<(), String> {
+    let mut conn = state.db.lock().map_err(|error| error.to_string())?;
+    update_automation_daily_time_in_conn(
+        &mut conn,
+        id,
+        expected_trigger_value,
+        time,
+        Utc::now().timestamp(),
+    )
+}
+
+fn update_automation_daily_time_in_conn(
+    conn: &mut Connection,
+    id: &str,
+    expected_trigger_value: &str,
+    time: &str,
+    now: i64,
+) -> Result<(), String> {
+    let new_time =
+        daily_schedule_time(time).ok_or_else(|| "请选择有效的每日执行时间".to_string())?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| error.to_string())?;
+    let (kind, saved_value, enabled, executor): (String, String, bool, String) = tx
+        .query_row(
+            "SELECT trigger_kind,trigger_value,enabled,executor_kind FROM automations WHERE id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "未找到自动化任务".to_string())?;
+    let previous_time = daily_schedule_time(&saved_value)
+        .filter(|_| kind == "schedule")
+        .ok_or_else(|| "此任务的触发方式不支持更改每日时间".to_string())?;
+    if previous_time == new_time {
+        return Ok(());
+    }
+    if saved_value != expected_trigger_value {
+        return Err("执行时间已变更，请刷新后再修改".into());
+    }
+    let value = format!("每天 {}", new_time.format("%H:%M"));
+    let next = if enabled {
+        Some(validated_next_run_at(&kind, &value, now)?)
+    } else {
+        None
+    };
+    // An owned token still binds the exact run for stop/finalize/recovery.
+    // Other tokens lease an unstarted occurrence, which this edit replaces.
+    tx.execute(
+        "UPDATE automations SET trigger_value=?2,next_run_at=?3,updated_at=?4,
+         schedule_claim_token=CASE WHEN ?5 THEN schedule_claim_token END,
+         schedule_claimed_at=CASE WHEN ?5 THEN schedule_claimed_at END WHERE id=?1",
+        params![id, value, next, now, is_owned_executor(&executor)],
+    )
+    .map_err(|error| error.to_string())?;
+    tx.commit().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 pub fn restore_automation_schedule(
     state: State<AppState>,
     app_handle: AppHandle,
@@ -1477,7 +1561,7 @@ fn run_automation_now_with_events_impl(
                 manual_run_id,
             )?;
             transaction.commit().map_err(|error| error.to_string())?;
-            return Ok(notification_for_automation(&automation, run_id));
+            return Ok(notification_for_automation(&automation, run_id, None));
         }
         Err(ManualRunError::NotStarted(
             "该执行方式必须通过受控的自动化派发路径运行".into(),
@@ -1576,12 +1660,26 @@ fn notification_run_result() -> ScriptRunResult {
 fn notification_for_automation(
     automation: &Automation,
     run_id: String,
+    scheduled_dispatch_at: Option<i64>,
 ) -> Option<ReminderNotification> {
+    let planned = scheduled_dispatch_at
+        .zip(automation.next_run_at)
+        .filter(|(now, due)| automation.trigger_kind == "once" && now.saturating_sub(*due) >= 60)
+        .and_then(|(_, due)| chrono::Local.timestamp_opt(due, 0).single());
     (automation.executor_kind == "notification").then(|| ReminderNotification {
         automation_id: automation.id.clone(),
         run_id,
         title: automation.title.clone(),
-        body: automation.prompt.clone(),
+        body: match planned {
+            Some(time) => format!(
+                "原定 {}\n{}",
+                time.format("%Y-%m-%d %H:%M"),
+                automation.prompt
+            )
+            .trim_end()
+            .to_owned(),
+            None => automation.prompt.clone(),
+        },
     })
 }
 
@@ -1599,8 +1697,8 @@ fn persist_automation_run_in_conn(
     conn.execute(
         "INSERT INTO automation_runs (
             id, automation_id, status, summary, exit_code, output, started_at,
-            finished_at, supervisor_input_id
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
+            finished_at, supervisor_input_id, scheduled_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9)",
         params![
             run_id,
             automation.id,
@@ -1610,6 +1708,7 @@ fn persist_automation_run_in_conn(
             result.output,
             now,
             result.supervisor_input_id,
+            claim_token.and(automation.next_run_at),
         ],
     )
     .map_err(|e| e.to_string())?;
@@ -1957,14 +2056,23 @@ fn claim_due_automations(
     };
     let mut claims = Vec::with_capacity(due_ids.len());
     for automation in due_ids {
+        let Some(due_at) = automation.next_run_at else {
+            continue;
+        };
         let id = automation.id.clone();
         let token = format!("automation_{}", Uuid::new_v4().simple());
         if is_owned_executor(&automation.executor_kind) {
-            let skipped = script_admission::skip_busy_due_in_tx(&transaction, &automation, now)?;
+            let consumed =
+                script_admission::consume_unrunnable_due_in_tx(&transaction, &automation, now)?;
             // A script batch candidate is not an execution lease. Its receipt
             // is reserved immediately before execution, not behind earlier
             // slow items. Already-running overlap is consumed during this scan.
-            claims.push(ScheduledAutomationClaim { id, token, skipped });
+            claims.push(ScheduledAutomationClaim {
+                id,
+                token,
+                due_at,
+                consumed,
+            });
             continue;
         }
         let changed = transaction
@@ -1981,7 +2089,8 @@ fn claim_due_automations(
             claims.push(ScheduledAutomationClaim {
                 id,
                 token,
-                skipped: false,
+                due_at,
+                consumed: false,
             });
         }
     }
@@ -2016,7 +2125,7 @@ fn dispatch_claimed_automation(
     on_update: &dyn Fn(),
     dispatch: &dyn Fn(script_admission::Ticket) -> Result<(), String>,
 ) -> Result<Option<ScheduledAutomationExecution>, String> {
-    if claim.skipped {
+    if claim.consumed {
         // This occurrence was consumed atomically by the scan. Its former
         // manual owner may now be finished; never reinterpret it as runnable.
         return Ok(Some(ScheduledAutomationExecution { notification: None }));
@@ -2036,7 +2145,7 @@ fn dispatch_claimed_automation(
         return match script_admission::admit(
             state,
             &claim.id,
-            script_admission::Origin::Scheduled,
+            script_admission::Origin::Scheduled(claim.due_at),
             now,
             on_update,
         )? {
@@ -2109,7 +2218,7 @@ fn dispatch_claimed_automation(
             )?;
             transaction.commit().map_err(|error| error.to_string())?;
             return Ok(Some(ScheduledAutomationExecution {
-                notification: notification_for_automation(&automation, run_id),
+                notification: notification_for_automation(&automation, run_id, Some(now)),
             }));
         }
         Err("该执行方式必须通过受控的自动化派发路径运行".to_string())
@@ -2858,8 +2967,8 @@ pub fn get_automation_runs_impl(
     // Keep important receipts even if more than 20 later outcomes exist, but
     // preserve the chronological history contract for the selected rows.
     let sql = format!(
-        "SELECT id,status,summary,exit_code,output,started_at,notification_status,owner_reviewed_at FROM (
-             SELECT run.id,run.status,run.summary,run.exit_code,run.output,run.started_at,run.notification_status,run.owner_reviewed_at,
+        "SELECT id,status,summary,exit_code,output,started_at,notification_status,owner_reviewed_at,scheduled_at FROM (
+             SELECT run.id,run.status,run.summary,run.exit_code,run.output,run.started_at,run.notification_status,run.owner_reviewed_at,run.scheduled_at,
                     run.rowid AS insertion_order
              FROM automation_runs run JOIN automations owner ON owner.id=run.automation_id
              WHERE run.automation_id=?1
@@ -2883,6 +2992,7 @@ pub fn get_automation_runs_impl(
                 exit_code: r.get(3)?,
                 output: r.get(4)?,
                 started_at: r.get(5)?,
+                scheduled_at: r.get(8)?,
                 notification_status,
                 stop_control: None,
                 owner_reviewed_at: r.get(7)?,
@@ -3661,7 +3771,16 @@ mod tests {
         let execution = run_claimed_automation_impl(&state, &recovered, recovered_at)
             .unwrap()
             .unwrap();
-        assert_eq!(execution.notification.unwrap().title, "Due");
+        let notification = execution.notification.unwrap();
+        assert_eq!(notification.title, "Due");
+        let planned = chrono::Local.timestamp_opt(10, 0).unwrap();
+        assert_eq!(
+            notification.body,
+            format!("原定 {}", planned.format("%Y-%m-%d %H:%M"))
+        );
+        let runs = get_automation_runs_impl(&state, "due").unwrap();
+        assert_eq!(runs[0].scheduled_at, Some(10));
+        assert_eq!(runs[0].started_at, recovered_at);
         assert!(
             run_claimed_automation_impl(&state, &recovered, recovered_at)
                 .unwrap()

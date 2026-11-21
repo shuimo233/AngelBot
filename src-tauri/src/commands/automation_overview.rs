@@ -27,6 +27,7 @@ pub struct AutomationDashboardItem {
     pub automation: Automation,
     pub latest_run: Option<WorkspaceAutomationRunStatus>,
     pub last_skipped_at: Option<i64>,
+    pub last_missed_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schedule_recovery_run_id: Option<String>,
 }
@@ -42,6 +43,10 @@ pub(super) fn automation_dashboard(
         "SELECT {AUTOMATION_COLUMNS_SQL},run.id,run.status,substr(run.summary,1,401),
                 run.exit_code,run.started_at,run.notification_status,run.owner_reviewed_at,
                 (SELECT CASE WHEN status='skipped' THEN started_at END
+                 FROM automation_runs WHERE automation_id=a.id
+                 ORDER BY started_at DESC,rowid DESC LIMIT 1),
+                run.scheduled_at,
+                (SELECT CASE WHEN status='missed' THEN scheduled_at END
                  FROM automation_runs WHERE automation_id=a.id
                  ORDER BY started_at DESC,rowid DESC LIMIT 1)
          FROM automations a
@@ -73,6 +78,7 @@ pub(super) fn automation_dashboard(
                             summary: bounded,
                             exit_code: row.get(18)?,
                             started_at: row.get(19)?,
+                            scheduled_at: row.get(23)?,
                             notification_status,
                             stop_control: None,
                             owner_reviewed_at: row.get(21)?,
@@ -83,6 +89,7 @@ pub(super) fn automation_dashboard(
                     automation: automation_from_row(row)?,
                     latest_run,
                     last_skipped_at: row.get(22)?,
+                    last_missed_at: row.get(24)?,
                     schedule_recovery_run_id: None,
                 })
             })
@@ -159,6 +166,8 @@ pub struct WorkspaceAutomationStatus {
     pub last_run_at: Option<i64>,
     pub latest_run: Option<WorkspaceAutomationRunStatus>,
     pub last_skipped_at: Option<i64>,
+    pub last_missed_at: Option<i64>,
+    pub most_recent_miss_at: Option<i64>,
     pub maa_config: Option<WorkspaceMaaAutomationConfig>,
 }
 
@@ -180,6 +189,8 @@ pub struct WorkspaceAutomationRunStatus {
     pub summary: String,
     pub exit_code: Option<i32>,
     pub started_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheduled_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notification_status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -289,7 +300,10 @@ pub(crate) fn workspace_automation_overview(
                  FROM automation_runs run JOIN automations owner ON owner.id=run.automation_id
                  WHERE run.automation_id=a.id AND {EFFECTIVE_RECEIPT_SQL}
                  ORDER BY {RECEIPT_PRIORITY_SQL},
-                          run.started_at DESC,run.rowid DESC LIMIT 1) AS effective_status
+                          run.started_at DESC,run.rowid DESC LIMIT 1) AS effective_status,
+                (SELECT missed.scheduled_at FROM automation_runs missed
+                 WHERE missed.automation_id=a.id AND missed.status='missed'
+                 ORDER BY missed.started_at DESC,missed.rowid DESC LIMIT 1)
              FROM automations a WHERE a.workspace_id=?1 AND (?2 IS NULL OR instr(lower(a.title),lower(?2))>0)
              ORDER BY CASE WHEN effective_status IN ('attention_required','needs_attention') THEN 0
                            WHEN effective_status IN ('running','queued','awaiting_confirmation') THEN 1 ELSE 2 END,
@@ -314,6 +328,8 @@ pub(crate) fn workspace_automation_overview(
                         last_run_at: row.get(7)?,
                         latest_run: None,
                         last_skipped_at: None,
+                        last_missed_at: None,
+                        most_recent_miss_at: row.get(9)?,
                         maa_config: None,
                     })
                 },
@@ -325,7 +341,7 @@ pub(crate) fn workspace_automation_overview(
     let truncated = definitions.len() > MAX_ITEMS;
     let mut items = Vec::with_capacity(definitions.len().min(MAX_ITEMS));
     let receipt_sql = format!(
-        "SELECT run.id,run.status,run.exit_code,run.started_at,run.notification_status,run.owner_reviewed_at FROM automation_runs run
+        "SELECT run.id,run.status,run.exit_code,run.started_at,run.notification_status,run.owner_reviewed_at,run.scheduled_at FROM automation_runs run
          JOIN automations owner ON owner.id=run.automation_id
          WHERE run.automation_id=?1 AND {EFFECTIVE_RECEIPT_SQL}
          ORDER BY {RECEIPT_PRIORITY_SQL},run.started_at DESC,run.rowid DESC LIMIT 1"
@@ -357,6 +373,7 @@ pub(crate) fn workspace_automation_overview(
                     status: bounded_text(status),
                     exit_code: row.get(2)?,
                     started_at: row.get(3)?,
+                    scheduled_at: row.get(6)?,
                     notification_status,
                     stop_control: None,
                     owner_reviewed_at,
@@ -376,16 +393,20 @@ pub(crate) fn workspace_automation_overview(
                 AutomationStopControl::Available
             });
         }
-        item.last_skipped_at = transaction
+        if let Some((skipped_at, missed_at)) = transaction
             .query_row(
-                "SELECT CASE WHEN status='skipped' THEN started_at END FROM automation_runs
+                "SELECT CASE WHEN status='skipped' THEN started_at END,
+                        CASE WHEN status='missed' THEN scheduled_at END FROM automation_runs
              WHERE automation_id=?1 AND ?2!='notification' ORDER BY started_at DESC,rowid DESC LIMIT 1",
                 params![item.id, item.executor_kind],
-                |row| row.get::<_, Option<i64>>(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(|error| error.to_string())?
-            .flatten();
+        {
+            item.last_skipped_at = skipped_at;
+            item.last_missed_at = missed_at;
+        }
         items.push(item);
     }
     transaction.commit().map_err(|error| error.to_string())?;

@@ -233,6 +233,37 @@ describe('WorkspaceReminders', () => {
     expect(screen.queryByText('触发-3')).not.toBeInTheDocument();
   });
 
+  it('counts a missed script separately from a late one-time reminder that still triggered', async () => {
+    getOverviewMock.mockResolvedValue(overview([
+      automation({ id: 'script', title: '脚本任务', executorKind: 'script', triggerKind: 'schedule',
+        nextRunAt: todayAt(13) + 86400, lastMissedAt: todayAt(13), mostRecentMissAt: todayAt(13) }),
+      automation({ id: 'reminder', title: '喝水提醒', enabled: false, nextRunAt: null,
+        lastRunAt: todayAt(14), latestRun: { ...run('completed', todayAt(14)), scheduledAt: todayAt(12) } }),
+    ]));
+    render(<WorkspaceReminders workspaceId="personal" defaultOpen />);
+    expect(await screen.findByText('待执行 1 · 今日已触发 1 · 今日错过 1 项')).toBeVisible();
+    const results = screen.getByRole('region', { name: '运行结果' });
+    expect(within(results).getByText(/^已错过 · 原定 今天/)).toBeVisible();
+    expect(within(results).getByText(/^原定 今天/)).toBeVisible();
+    expect(within(results).getByText(/^提醒已触发/)).toBeVisible();
+    const triggered = screen.getByRole('region', { name: '今日已触发' });
+    expect(within(triggered).getByText('喝水提醒')).toBeVisible();
+    expect(within(triggered).queryByText('脚本任务')).not.toBeInTheDocument();
+  });
+
+  it('keeps a planned miss in the daily count after a later manual run succeeds', async () => {
+    getOverviewMock.mockResolvedValue(overview([
+      automation({ id: 'script', title: '脚本任务', executorKind: 'script', triggerKind: 'schedule',
+        nextRunAt: todayAt(13) + 86400, mostRecentMissAt: todayAt(13),
+        lastRunAt: todayAt(14), latestRun: run('completed', todayAt(14)) }),
+    ]));
+    render(<WorkspaceReminders workspaceId="personal" defaultOpen />);
+    expect(await screen.findByText(/今日已触发 1 · 今日错过 1 项/)).toBeVisible();
+    const results = screen.getByRole('region', { name: '运行结果' });
+    expect(within(results).getByText(/^脚本已结束/)).toBeVisible();
+    expect(within(results).queryByText(/^已错过 · 原定/)).not.toBeInTheDocument();
+  });
+
   it.each([
     ['completed', '队列已结束', '脚本已结束', '已完成'],
     ['cancelled', '已停止', '已停止', '已取消'],

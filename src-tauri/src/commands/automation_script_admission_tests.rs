@@ -44,7 +44,7 @@ fn startup_uses_owned_execution_once_and_does_not_replay_on_manual_relaunch() {
         );
         super::super::prepare_startup_automations(&mut conn, false, 10).unwrap();
     }
-    assert!(!execute(&state, Origin::Scheduled, 10).unwrap());
+    assert!(!execute(&state, Origin::Scheduled(10), 10).unwrap());
     {
         let mut conn = state.db.lock().unwrap();
         super::super::prepare_startup_automations(&mut conn, true, 15).unwrap();
@@ -55,14 +55,14 @@ fn startup_uses_owned_execution_once_and_does_not_replay_on_manual_relaunch() {
             1
         );
     }
-    assert!(execute(&state, Origin::Scheduled, 15).unwrap());
+    assert!(execute(&state, Origin::Scheduled(15), 15).unwrap());
     assert_eq!(next(&state), None);
-    assert!(!execute(&state, Origin::Scheduled, 16).unwrap());
+    assert!(!execute(&state, Origin::Scheduled(15), 16).unwrap());
     {
         let mut conn = state.db.lock().unwrap();
         super::super::prepare_startup_automations(&mut conn, false, 20).unwrap();
     }
-    assert!(!execute(&state, Origin::Scheduled, 20).unwrap());
+    assert!(!execute(&state, Origin::Scheduled(20), 20).unwrap());
     {
         let mut conn = state.db.lock().unwrap();
         // A distinct login is a new event. Pause still prevents it.
@@ -72,7 +72,7 @@ fn startup_uses_owned_execution_once_and_does_not_replay_on_manual_relaunch() {
             .unwrap();
         super::super::prepare_startup_automations(&mut conn, true, 40).unwrap();
     }
-    assert!(!execute(&state, Origin::Scheduled, 40).unwrap());
+    assert!(!execute(&state, Origin::Scheduled(40), 40).unwrap());
     assert_eq!(
         state
             .db
@@ -116,12 +116,12 @@ fn restore_automation_schedule_leaves_startup_unarmed_until_next_login() {
         let mut conn = state.db.lock().unwrap();
         prepare_startup_automations(&mut conn, false, 20).unwrap();
     }
-    assert!(!execute(&state, Origin::Scheduled, 20).unwrap());
+    assert!(!execute(&state, Origin::Scheduled(20), 20).unwrap());
     {
         let mut conn = state.db.lock().unwrap();
         prepare_startup_automations(&mut conn, true, 25).unwrap();
     }
-    assert!(execute(&state, Origin::Scheduled, 25).unwrap());
+    assert!(execute(&state, Origin::Scheduled(25), 25).unwrap());
     let runs = get_automation_runs_impl(&state, "script").unwrap();
     assert_eq!(runs.len(), 2);
     assert_eq!(runs[0].status, "completed");
@@ -461,7 +461,7 @@ fn due_overlap_is_skipped_once_without_replacing_the_manual_owner() {
         claim_due_automations(&mut conn, 15).unwrap()
     };
     assert_eq!(claims.len(), 1);
-    assert!(!claims[0].skipped);
+    assert!(!claims[0].consumed);
     let (worker, release) = start_blocked(&state);
     let run_id = owner(&state);
     assert_eq!(
@@ -497,7 +497,7 @@ fn due_overlap_is_skipped_once_without_replacing_the_manual_owner() {
         claim_due_automations(&mut conn, 16).unwrap()
     };
     assert_eq!(claims.len(), 1);
-    assert!(claims[0].skipped);
+    assert!(claims[0].consumed);
     assert_eq!(owner(&state), run_id);
     let next_due = next(&state);
     assert!(next_due.unwrap() > 16);
@@ -569,7 +569,7 @@ fn manual_run_does_not_consume_future_schedule_and_scheduled_run_consumes_at_sta
     run(
         &state,
         "script",
-        Origin::Scheduled,
+        Origin::Scheduled(100),
         100,
         &|| {},
         &|state, automation| {
@@ -579,8 +579,169 @@ fn manual_run_does_not_consume_future_schedule_and_scheduled_run_consumes_at_sta
         },
     )
     .unwrap();
-    assert!(!execute(&state, Origin::Scheduled, 100).unwrap());
+    assert!(!execute(&state, Origin::Scheduled(100), 100).unwrap());
     assert_eq!(effects.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn daily_owned_grace_records_one_miss_without_dispatch_or_changing_the_last_run() {
+    for executor in ["script", "maa"] {
+        let state = setup();
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute(
+                "UPDATE automations SET executor_kind=?1,last_run_at=5 WHERE id='script'",
+                [executor],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO automation_runs(id,automation_id,status,summary,started_at,finished_at)
+                          VALUES('previous','script','completed','previous result',5,5)", []).unwrap();
+        }
+        let missed_at = 10 + DAILY_OWNED_GRACE_SECONDS + 1;
+        let batch = dispatch_due_automations(&state, missed_at, &|| {}, &|_| {
+            panic!("a missed occurrence must not dispatch")
+        })
+        .unwrap();
+        assert_eq!(batch.count, 1);
+        assert_eq!(
+            next(&state),
+            next_run_at("schedule", "每天 09:00", missed_at)
+        );
+        assert_eq!(run_due_automations_impl(&state, missed_at + 1).unwrap(), 0);
+        let runs = get_automation_runs_impl(&state, "script").unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].status, "missed");
+        assert_eq!(runs[0].started_at, missed_at);
+        assert_eq!(runs[0].scheduled_at, Some(10));
+        let item = get_automation_dashboard_impl(&state)
+            .unwrap()
+            .items
+            .pop()
+            .unwrap();
+        assert_eq!(item.last_missed_at, Some(10));
+        assert_eq!(item.last_skipped_at, None);
+        assert_eq!(item.automation.last_run_at, Some(5));
+        assert_eq!(item.latest_run.unwrap().id, "previous");
+    }
+}
+
+#[test]
+fn daily_owned_grace_rechecks_the_exact_occurrence_at_dispatch() {
+    let state = setup();
+    let claims = claim_due_automations(&mut state.db.lock().unwrap(), 10).unwrap();
+    let boundary = 10 + DAILY_OWNED_GRACE_SECONDS;
+    let Admission::Started(ticket) = admit(
+        &state,
+        "script",
+        Origin::Scheduled(claims[0].due_at),
+        boundary,
+        &|| {},
+    )
+    .unwrap() else {
+        panic!("the exact grace boundary is still admissible");
+    };
+    let run_id = ticket.run_id.clone();
+    execute_ticket(&state, ticket, &|| {}, &|state, automation, _, _| {
+        completed(state, automation)
+    })
+    .unwrap();
+    let run = get_automation_runs_impl(&state, "script")
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(run.id, run_id);
+    assert_eq!(run.status, "completed");
+    assert_eq!(run.scheduled_at, Some(10));
+
+    let state = setup();
+    let claims = claim_due_automations(&mut state.db.lock().unwrap(), 10).unwrap();
+    assert_eq!(
+        dispatch_claimed_automations(&state, &claims, boundary + 1, &|| {}, &|_| {
+            panic!("a scan candidate cannot dispatch after its grace period")
+        })
+        .unwrap()
+        .count,
+        1
+    );
+    assert_eq!(
+        get_automation_runs_impl(&state, "script").unwrap()[0].status,
+        "missed"
+    );
+}
+
+#[test]
+fn daily_time_edit_replaces_due_candidate_and_preserves_running_owner_and_pause() {
+    let state = setup();
+    let claims = claim_due_automations(&mut state.db.lock().unwrap(), 10).unwrap();
+    let (worker, release) = start_blocked(&state);
+    let run_id = owner(&state).unwrap();
+    {
+        let mut conn = state.db.lock().unwrap();
+        update_automation_daily_time_in_conn(&mut conn, "script", "每天 09:00", "07:50", 11)
+            .unwrap();
+        assert!(update_automation_daily_time_in_conn(
+            &mut conn,
+            "script",
+            "每天 09:00",
+            "11:50",
+            12
+        )
+        .is_err());
+        assert_eq!(stop_state(&conn, "script", &run_id).unwrap(), (true, false));
+    }
+    let changed_due = next(&state).unwrap();
+    assert_eq!(Some(changed_due), next_run_at("schedule", "每天 07:50", 11));
+    let batch = dispatch_claimed_automations(&state, &claims, changed_due, &|| {}, &|_| {
+        panic!("an old candidate cannot consume the edited occurrence")
+    })
+    .unwrap();
+    assert_eq!(batch.count, 0);
+    assert_eq!(next(&state), Some(changed_due));
+    {
+        let mut conn = state.db.lock().unwrap();
+        set_automation_enabled_in_conn(&mut conn, "script", false, 13).unwrap();
+        update_automation_daily_time_in_conn(&mut conn, "script", "每天 07:50", "08:05", 14)
+            .unwrap();
+    }
+    release.send(()).unwrap();
+    worker.join().unwrap().unwrap();
+    let item = get_automations_impl(&state).unwrap().pop().unwrap();
+    assert_eq!(item.trigger_value, "每天 08:05");
+    assert!(!item.enabled);
+    assert_eq!(item.next_run_at, None);
+    let runs = get_automation_runs_impl(&state, "script").unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].id, run_id);
+    assert_eq!(runs[0].status, "completed");
+}
+
+#[test]
+fn daily_time_edit_keeps_unknown_receipt_bound_until_confirmed() {
+    let state = setup();
+    let Admission::Started(ticket) = admit(&state, "script", Origin::Manual, 15, &|| {}).unwrap()
+    else {
+        panic!("expected an owned receipt");
+    };
+    let run_id = ticket.run_id.clone();
+    drop(ticket);
+    record_uncertain_owned_dispatch(&state, "script", &run_id, 16).unwrap();
+    {
+        let mut conn = state.db.lock().unwrap();
+        update_automation_daily_time_in_conn(&mut conn, "script", "每天 09:00", "13:27", 17)
+            .unwrap();
+        assert!(set_automation_enabled_in_conn(&mut conn, "script", true, 18).is_err());
+    }
+    assert_eq!(next(&state), None);
+    assert_eq!(owner(&state).as_deref(), Some(run_id.as_str()));
+    restore_automation_schedule_impl(&state, "script", &run_id).unwrap();
+    assert!(next(&state).unwrap() > Utc::now().timestamp());
+    let run = get_automation_runs_impl(&state, "script")
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(run.id, run_id);
+    assert_eq!(run.status, "attention_required");
+    assert!(run.owner_reviewed_at.is_some());
 }
 
 #[test]
@@ -599,7 +760,7 @@ fn admission_write_failure_rolls_back_without_any_external_effect() {
     assert!(run(
         &state,
         "script",
-        Origin::Scheduled,
+        Origin::Scheduled(10),
         15,
         &|| {},
         &|state, automation| {

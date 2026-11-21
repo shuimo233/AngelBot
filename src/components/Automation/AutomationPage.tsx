@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { createAutomation, createMaaAutomation, deleteAutomation, getAutomationDashboard, restoreAutomationSchedule, runAutomationNow, setAutomationEnabled, stopAutomationRun, type Automation, type AutomationDashboardItem, type AutomationRunRequest, type AutomationRunSummary } from '$lib/commands/automation';
+import { createAutomation, createMaaAutomation, deleteAutomation, getAutomationDashboard, restoreAutomationSchedule, runAutomationNow, setAutomationEnabled, stopAutomationRun, updateAutomationDailyTime, type Automation, type AutomationDashboardItem, type AutomationRunRequest, type AutomationRunSummary } from '$lib/commands/automation';
 import { getDesktopTrustedApps, type TrustedDesktopApp } from '$lib/commands/desktop';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { getAutostart, setAutostart } from '$lib/commands/settings';
@@ -8,15 +8,15 @@ import { useNavigationStore } from '$stores/navigation';
 import { useMessagesStore } from '$stores/messages';
 import { useWorkspacesStore } from '$stores/workspaces';
 import { subscribeAutomationUpdates } from '$lib/automation-events';
-import { automationExitCode, automationOutcome } from '$lib/automation-outcome';
+import { automationExitCode, automationOutcome, delayedReminderPlannedAt } from '$lib/automation-outcome';
 import { createProjectionRefresh } from '$lib/projection-refresh';
-import { normalizeDailySchedule, previewNextDailyRun } from './dailySchedule';
+import { formatScheduleTime, normalizeDailySchedule, previewNextDailyRun } from './dailySchedule';
 import { AutomationHistory } from './AutomationHistory';
 import { AutomationTimePicker } from './AutomationTimePicker';
 import { Button, Dialog, RadioChoices } from '../../ui';
 import './AutomationPage.css';
 
-const formatTime = (value?: number | null) => value ? new Date(value * 1000).toLocaleString() : '等待设置';
+const formatTime = formatScheduleTime;
 const nextTrigger = (item: Automation) => !item.enabled ? '已暂停' : item.triggerKind === 'startup' ? '下次 Windows 登录' : formatTime(item.nextRunAt);
 
 const SCRIPT_PERMISSION_SUMMARY = '仅执行已配置的本地脚本；输出和退出码会保存在运行记录中。';
@@ -432,7 +432,7 @@ export function AutomationPage() {
                   onChange={value => { setTriggerKind(value); invalidateReview(); }} />
               </div>}
               {isMaa || triggerKind === 'schedule'
-                ? <AutomationTimePicker value={triggerValue} onChange={value => { setTriggerValue(value); invalidateReview(); }} />
+                ? <AutomationTimePicker value={triggerValue} skipIfLate={executorKind === 'script' || executorKind === 'maa'} onChange={value => { setTriggerValue(value); invalidateReview(); }} />
                 : <div className="automation-startup-setting"><strong>AngelBot 开机启动</strong><p>不预先运行任务；暂停任务不关闭自启。</p><button type="button" className="secondary" disabled={autostart === null || changingAutostart} onClick={() => void changeAutostart(!autostart)}>{changingAutostart ? '正在设置…' : autostart ? '关闭 AngelBot 开机启动' : autostart === null ? '正在读取…' : '启用 AngelBot 开机启动'}</button>{autostart === null && <button type="button" className="secondary" onClick={() => setStartupRevision(value => value + 1)}>重新读取启动状态</button>}<small>{autostart ? '下次登录触发，手动重开不触发。' : '启用后即可保存开机任务。'}</small></div>}
             </div>
           </section>
@@ -565,7 +565,7 @@ export function AutomationPage() {
             notice: unconfirmedRun ? '请先刷新记录并核对实际状态。系统不会自动重试。' : undefined,
           } : statusPresentation(item, latestRun);
           const localIssue = localAutomation && !awaitingManualReceipt && presentation.attention;
-          const showHistoryAction = localIssue || presentation.verify;
+          const showHistoryAction = localIssue || presentation.verify || item.lastMissedAt != null;
           const sourceLabel = item.executorKind === 'agent'
             ? workspace?.name || '已删除工作区'
             : isReminder
@@ -579,26 +579,35 @@ export function AutomationPage() {
           const skipped = item.lastSkippedAt != null && latestRun?.status !== 'skipped'
             && (!latestRun || item.lastSkippedAt >= latestRun.startedAt)
             ? `未启动 · ${formatTime(item.lastSkippedAt)}` : null;
+          const missed = item.lastMissedAt != null ? `已错过 · 原定 ${formatTime(item.lastMissedAt)}` : null;
           const resultText = latestRun
             ? latestRun.status === 'completed' && !awaitingManualReceipt
               ? [formatTime(latestRun.startedAt), automationExitCode(latestRun)].filter(Boolean).join(' · ')
               : latestRun.summary || formatTime(latestRun.startedAt)
-            : skipped ?? '尚无运行记录';
-          const skippedNotice = skipped && latestRun ? `另有一次${skipped}` : null;
+            : missed ?? skipped ?? '尚无运行记录';
+          const occurrenceNotice = latestRun ? missed || (skipped && `另有一次${skipped}`) : null;
+          const plannedReminderAt = latestRun && delayedReminderPlannedAt(item.executorKind, latestRun);
+          const dailyTime = item.triggerKind === 'schedule' ? normalizeDailySchedule(item.triggerValue) : null;
           const guidanceId = `${summaryFactsId}-guidance`;
           return <article key={item.id} ref={targeted ? targetCard : undefined} tabIndex={targeted ? -1 : undefined} aria-label={item.title} className={`automation-card${targeted ? ' automation-card-target' : ''}`}>
+            <div className="automation-card-heading">
+              <div className="automation-card-identity">
+                <h3 className="automation-card-title">{item.title}</h3>
+                <p className={`automation-path${item.executorKind === 'script' ? ' is-file' : ''}`} title={item.scriptPath ?? sourceLabel}>{sourceLabel}</p>
+              </div>
+              {dailyTime ? <AutomationTimePicker value={item.triggerValue} taskTitle={item.title} disabled={isBusy} skipIfLate={item.executorKind === 'script' || item.executorKind === 'maa'}
+                onChange={async (time, expected) => {
+                  await updateAutomationDailyTime(item.id, expected, time);
+                  await load();
+                }} /> : item.triggerKind !== 'once' && <p className="automation-trigger">{item.triggerValue}</p>}
+            </div>
             <details className="automation-card-details" onToggle={showHistoryAction ? event => {
               const card = event.currentTarget;
               if (event.target !== card || !card.open) return;
               const history = card.querySelector<HTMLDetailsElement>('.automation-output');
               if (history) history.open = true;
             } : undefined}>
-              <summary className="automation-card-summary" aria-label={`${item.title} ${showHistoryAction ? '查看运行记录' : '详情'}`} aria-describedby={presentation.notice || skippedNotice ? `${summaryFactsId} ${guidanceId}` : summaryFactsId}>
-                <h3 className="automation-card-title">{item.title}</h3>
-                <div className="automation-card-meta">
-                  <p className="automation-trigger">{item.triggerValue}</p>
-                  <p className={`automation-path${item.executorKind === 'script' ? ' is-file' : ''}`} title={item.scriptPath}>{sourceLabel}</p>
-                </div>
+              <summary className="automation-card-summary" aria-label={`${item.title} ${showHistoryAction ? '查看运行记录' : '详情'}`} aria-describedby={presentation.notice || occurrenceNotice || plannedReminderAt ? `${summaryFactsId} ${guidanceId}` : summaryFactsId}>
                 <span className="automation-card-status">
                   <span className={`automation-status ${presentation.completed ? 'enabled' : presentation.attention ? 'attention' : presentation.verify ? 'verify' : ''}`}><i />{presentation.label}</span>
                   <span className="automation-card-chevron" aria-hidden="true">›</span>
@@ -607,9 +616,10 @@ export function AutomationPage() {
                   <div><dt>{presentation.scheduleLabel}</dt><dd>{presentation.scheduleValue}</dd></div>
                   <div><dt>{resultLabel}</dt><dd>{resultText}</dd></div>
                 </dl>
-                {(presentation.notice || skippedNotice || showHistoryAction) && <span className="automation-issue-guidance" id={guidanceId}>
+                {(presentation.notice || occurrenceNotice || plannedReminderAt || showHistoryAction) && <span className="automation-issue-guidance" id={guidanceId}>
                   {presentation.notice && <span>{presentation.notice}</span>}
-                  {skippedNotice && <span>{skippedNotice}</span>}
+                  {occurrenceNotice && <span>{occurrenceNotice}</span>}
+                  {plannedReminderAt && <span>原定 {formatTime(plannedReminderAt)}</span>}
                   {showHistoryAction && <span className="automation-issue-action" aria-hidden="true">查看运行记录</span>}
                 </span>}
               </summary>
@@ -618,7 +628,7 @@ export function AutomationPage() {
                 <AutomationHistory
                   automationId={item.id}
                   executorKind={item.executorKind}
-                  revision={`${latestRun?.id}:${latestRun?.status}:${latestRun?.stopControl}:${latestRun?.notificationStatus}:${latestRun?.ownerReviewedAt}:${item.lastSkippedAt}:${unconfirmedRun}`}
+                  revision={`${latestRun?.id}:${latestRun?.status}:${latestRun?.stopControl}:${latestRun?.notificationStatus}:${latestRun?.ownerReviewedAt}:${item.lastSkippedAt}:${item.lastMissedAt}:${unconfirmedRun}`}
                   scheduleRecovery={recoveryRunId ? {
                     runId: recoveryRunId,
                     disabled: isBusy || localBusy || awaitingManualReceipt,

@@ -117,6 +117,32 @@ fn notification_receipts_are_structured_scoped_and_not_delivery_or_business_proo
 }
 
 #[test]
+fn workspace_miss_remains_countable_after_a_newer_manual_success() {
+    let fixture = Fixture::new();
+    fixture.add("owned", "Owned", "script", Some(&fixture.workspace_id));
+    fixture
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO automation_runs(id,automation_id,status,started_at,finished_at,scheduled_at)
+             VALUES('missed','owned','missed',1000,1000,10)",
+            [],
+        )
+        .unwrap();
+    let first = fixture.overview().items.pop().unwrap();
+    assert_eq!(first.last_missed_at, Some(10));
+    assert_eq!(first.most_recent_miss_at, Some(10));
+    assert!(first.latest_run.is_none());
+    fixture.receipt("owned", "manual-success", "completed", 1001);
+    let next = fixture.overview().items.pop().unwrap();
+    assert_eq!(next.last_missed_at, None);
+    assert_eq!(next.most_recent_miss_at, Some(10));
+    assert_eq!(next.latest_run.unwrap().id, "manual-success");
+}
+
+#[test]
 fn overview_generates_bounded_business_summaries_instead_of_exposing_raw_data() {
     let fixture = Fixture::new();
     fixture.add(
