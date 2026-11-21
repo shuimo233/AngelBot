@@ -97,9 +97,10 @@ For a synthetic walkthrough, use a temporary database and set
 3. Call `memory_context` with `query: "recipe units"`. Use `memory_read_event` to
    verify the original evidence. `memory_search` looks up active records by
    keywords. `memory_get` reads the current record or a specified historical version.
-4. Append new evidence before correcting a record. Call `memory_write` with the
-   same record key, a new idempotency key, and the last observed
-   `expected_version`. `memory_revoke` also requires a current version, a reason,
+4. To correct a remembered decision, append the user's words with `kind: "user_correction"`.
+   Call `memory_write` with the recalled `record_id`, last observed `expected_version`,
+   replacement content, the new event ID in `evidence_ids`, and a fresh idempotency key.
+   The previous version and its source remain available. `memory_revoke` requires a current version, a reason,
    evidence, and its own idempotency key.
 
 Every write needs a stable idempotency key. Retry the same mutation with the same
@@ -124,6 +125,29 @@ page through `memory_list` using the returned kind, task, and revision, and
 check each item's status. Restart pagination when its revision guard reports a
 conflict. Memory responses are advisory. The client retains responsibility for
 permission and execution decisions.
+
+### Everyday conversation
+
+The host decides when to call MCP tools. For a client that skips memory on a new
+chat, add this reminder to its project or agent instructions.
+
+> At the start of a conversation, call `memory_context` for this workspace. Use
+> any returned communication preferences unless my current request says otherwise.
+
+- **“From now on, give me the conclusion first.”** Append the user's words as evidence
+  and call `memory_save_communication_preference` with the preference, a stable key,
+  the evidence ID, and an idempotency key.
+  On a new topic, call `memory_context`. Its `communication_preferences` includes
+  up to three applicable habits, with task-specific ones first. Constraints have first claim on
+  the character budget. Apply the habits quietly and follow the user's current request.
+- **“Just for this one, walk me through it.”** Give a detailed answer for this turn.
+  The saved preference still applies next time. If the user changes the standing preference,
+  correct the existing record. If “change that” could refer to two decisions, ask which one.
+- **“Where did we agree to send our write-up?”** The client can pass up to four short
+  alternative phrasings or keyword groups in `query_variants` alongside the user's query.
+  Search runs locally on words in stored records. The default broad mode also returns partial
+  matches. Use `memory_search` with `match_mode: "focused"` to require a whole group,
+  then check the source before answering. An empty result can also mean the wording differs.
 
 ## Local HTTP
 

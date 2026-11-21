@@ -33,7 +33,7 @@ async def test_tool_schemas_bind_namespace_and_preserve_evidence(tmp_path: Path)
         tools = (await client.list_tools()).tools
         assert {tool.name for tool in tools} == {
             "memory_append", "memory_read_event", "memory_write", "memory_get",
-            "memory_revoke", "memory_search", "memory_list", "memory_context",
+            "memory_revoke", "memory_search", "memory_list", "memory_context", "memory_save_communication_preference",
         }
         for tool in tools:
             assert "workspace" not in tool.input_schema.get("properties", {})

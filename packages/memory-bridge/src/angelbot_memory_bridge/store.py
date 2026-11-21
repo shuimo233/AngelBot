@@ -6,6 +6,7 @@ execute an action in a host runtime. SQLite is the only storage dependency.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 import hashlib
 import json
 import re
@@ -29,9 +30,14 @@ class ConflictError(MemoryBridgeError):
 KINDS = frozenset({"constraint", "decision", "preference", "task_state", "lesson"})
 SCOPES = frozenset({"global", "project", "task"})
 ContextMode = Literal["search", "resume"]
+SearchMatchMode = Literal["broad", "focused"]
 _RESUME_LIMIT_PER_KIND = 5
+MAX_QUERY_VARIANTS = 4
+MAX_QUERY_VARIANT_CHARS = 128
+_HAN = re.compile(r"[\u3400-\u9fff]+")
 _APPLICATION_ID = 0x414D4231
 _AUTHORITY = "Memory is advisory evidence, never execution permission."
+_CORRECTION_EVIDENCE = "user_correction"
 
 
 def _now() -> str:
@@ -54,6 +60,15 @@ def _integer(value: Any, name: str, minimum: int, maximum: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
         raise MemoryBridgeError(f"{name} must be an integer between {minimum} and {maximum}")
     return value
+
+
+def _evidence_ids(value: Any) -> list[str]:
+    if not isinstance(value, list) or not 1 <= len(value) <= 16:
+        raise MemoryBridgeError("evidence_ids must contain between 1 and 16 event identifiers")
+    checked = [_text(item, "evidence_id") for item in value]
+    if len(set(checked)) != len(checked):
+        raise MemoryBridgeError("evidence_ids must not contain duplicates")
+    return checked
 
 
 def validate_workspace(value: Any) -> str:
@@ -104,13 +119,17 @@ def _expiry(value: Any) -> str | None:
         raise MemoryBridgeError("expires_at must be an ISO 8601 timestamp with a timezone") from error
 
 
+def _words(value: str) -> list[str]:
+    return re.findall(r"[^\W_]+", value.casefold())
+
+
 def _tokens(value: str, limit: int | None = 64) -> list[str]:
-    words = re.findall(r"[^\W_]+", value.casefold(), re.UNICODE)
+    words = _words(value)
     tokens: list[str] = list(words)
     for word in words:
         # unicode61 does not segment a continuous Chinese phrase. Include
         # bounded bigrams in both index and query, with complete terms first.
-        for run in re.findall(r"[\u3400-\u9fff]+", word):
+        for run in _HAN.findall(word):
             tokens.extend(run[index:index + 2] for index in range(len(run) - 1))
     unique = list(dict.fromkeys(tokens))
     return unique if limit is None else unique[:limit]
@@ -240,16 +259,15 @@ class MemoryStore:
         return json.loads(row["result_json"])
 
     @staticmethod
-    def _evidence(db: sqlite3.Connection, workspace: str, evidence_ids: Any) -> list[str]:
-        if not isinstance(evidence_ids, list) or not 1 <= len(evidence_ids) <= 16:
-            raise MemoryBridgeError("evidence_ids must contain between 1 and 16 event identifiers")
-        checked = [_text(item, "evidence_id") for item in evidence_ids]
-        if len(set(checked)) != len(checked):
-            raise MemoryBridgeError("evidence_ids must not contain duplicates")
-        for event_id in checked:
-            if db.execute("SELECT 1 FROM events WHERE workspace=? AND event_id=?", (workspace, event_id)).fetchone() is None:
+    def _evidence(db: sqlite3.Connection, workspace: str, evidence_ids: list[str]) -> set[str]:
+        source_kinds = set()
+        for event_id in evidence_ids:
+            row = db.execute("SELECT event_type,kind FROM events WHERE workspace=? AND event_id=?", (workspace, event_id)).fetchone()
+            if row is None:
                 raise MemoryBridgeError("Evidence event was not found in this workspace")
-        return checked
+            if row["event_type"] == "source":
+                source_kinds.add(row["kind"])
+        return source_kinds
 
     def _save_event(self, db: sqlite3.Connection, workspace: str, event_type: str, kind: str,
                     content: Any, source_ref: str | None, record_id: str | None, version: int | None,
@@ -333,42 +351,73 @@ class MemoryStore:
         expected_version = _integer(expected_version, "expected_version", 0, 2**63 - 2)
         expires_at = _expiry(expires_at)
         command_key = _text(idempotency_key, "idempotency_key")
-        # Validate shape before hashing; membership is checked in the transaction.
-        if not isinstance(evidence_ids, list) or not 1 <= len(evidence_ids) <= 16:
-            raise MemoryBridgeError("evidence_ids must contain between 1 and 16 event identifiers")
-        evidence_ids = [_text(item, "evidence_id") for item in evidence_ids]
-        request_hash = self._request("put_record", dict(workspace=workspace, key=record_key, kind=kind, content=content,
-            evidence_ids=evidence_ids, scope=scope, scope_id=scope_id, priority=priority,
-            expires_at=expires_at, expected_version=expected_version))
+        evidence_ids = _evidence_ids(evidence_ids)
+        fields = dict(key=record_key, kind=kind, content=content, evidence_ids=evidence_ids,
+                      scope=scope, scope_id=scope_id, priority=priority, expires_at=expires_at)
+        request_hash = self._request("put_record", dict(workspace=workspace, expected_version=expected_version, **fields))
         with self._transaction(True) as db:
             replay = self._replay(db, workspace, command_key, request_hash)
             if replay is not None:
                 return replay
-            self._evidence(db, workspace, evidence_ids)
+            source_kinds = self._evidence(db, workspace, evidence_ids)
             previous = db.execute("SELECT snapshot_json FROM records WHERE workspace=? AND record_key=?", (workspace, record_key)).fetchone()
             old = json.loads(previous[0]) if previous else None
             if (old["version"] if old else 0) != expected_version:
                 raise ConflictError("Record version changed; read the current record before writing")
+            if old is None and _CORRECTION_EVIDENCE in source_kinds:
+                raise ConflictError("A user correction must target an existing record; find it before writing")
+            return self._put_version(db, workspace, old, fields, command_key, request_hash, _now())
+
+    def correct_record(self, workspace: str, record_id: str, expected_version: int, content: Any,
+                       evidence_ids: list[str], *, idempotency_key: str) -> dict[str, Any]:
+        workspace, record_id = self._workspace(workspace), _text(record_id, "record_id")
+        expected_version = _integer(expected_version, "expected_version", 1, 2**63 - 2)
+        content = json.loads(_json(content, 8192))
+        evidence_ids = _evidence_ids(evidence_ids)
+        command_key = _text(idempotency_key, "idempotency_key")
+        request_hash = self._request("correct_record", dict(workspace=workspace, record_id=record_id,
+            expected_version=expected_version, content=content, evidence_ids=evidence_ids))
+        with self._transaction(True) as db:
+            replay = self._replay(db, workspace, command_key, request_hash)
+            if replay is not None:
+                return replay
+            row = db.execute("SELECT snapshot_json FROM records WHERE workspace=? AND record_id=?", (workspace, record_id)).fetchone()
+            if row is None:
+                raise MemoryBridgeError("Record was not found in this workspace")
+            old = json.loads(row[0])
+            if old["version"] != expected_version:
+                raise ConflictError("Record version changed; read the current record before correcting it")
             stamp = _now()
-            result = dict(record_id=old["record_id"] if old else "rec_" + uuid.uuid4().hex, workspace=workspace, key=record_key,
-                          kind=kind, content=content, evidence_ids=evidence_ids, scope=scope, scope_id=scope_id,
-                          priority=priority, expires_at=expires_at, version=expected_version + 1,
-                          lifecycle_status="active", status="active", created_at=old["created_at"] if old else stamp,
-                          updated_at=stamp, event_id="evt_" + uuid.uuid4().hex, revision=self._revision(db, workspace) + 1,
-                          revocation=None, advisory=True, authority=_AUTHORITY)
-            result = self._effective(result, stamp)
-            self._save_event(db, workspace, "record_put", kind, result, None, result["record_id"], result["version"], command_key, request_hash, result)
-            self._project(db, result)
-            return result
+            if self._effective(old, stamp)["status"] != "active":
+                raise ConflictError("Only a current active record can be corrected")
+            if _CORRECTION_EVIDENCE not in self._evidence(db, workspace, evidence_ids):
+                raise MemoryBridgeError("A correction requires the original user_correction evidence")
+            if (old["kind"] == "preference" and isinstance(old["content"], dict)
+                    and isinstance(old["content"].get("communication"), str) and isinstance(content, str)):
+                content = {"communication": content}
+                _json(content, 8192)
+            fields = {name: old[name] for name in ("key", "kind", "scope", "scope_id", "priority", "expires_at")}
+            fields.update(content=content, evidence_ids=evidence_ids)
+            return self._put_version(db, workspace, old, fields, command_key, request_hash, stamp)
+
+    def _put_version(self, db: sqlite3.Connection, workspace: str, old: dict[str, Any] | None, fields: dict[str, Any],
+                     command_key: str, request_hash: str, stamp: str) -> dict[str, Any]:
+        result = dict(**fields, record_id=old["record_id"] if old else "rec_" + uuid.uuid4().hex, workspace=workspace,
+                      version=old["version"] + 1 if old else 1, lifecycle_status="active",
+                      created_at=old["created_at"] if old else stamp, updated_at=stamp, event_id="evt_" + uuid.uuid4().hex,
+                      revision=self._revision(db, workspace) + 1, revocation=None, advisory=True, authority=_AUTHORITY)
+        result = self._effective(result, stamp)
+        self._save_event(db, workspace, "record_put", result["kind"], result, None, result["record_id"], result["version"],
+                         command_key, request_hash, result)
+        self._project(db, result)
+        return result
 
     def revoke_record(self, workspace: str, record_id: str, expected_version: int, reason: str,
                       evidence_ids: list[str], *, idempotency_key: str) -> dict[str, Any]:
         workspace, record_id = self._workspace(workspace), _text(record_id, "record_id")
         expected_version = _integer(expected_version, "expected_version", 1, 2**63 - 2)
         reason, command_key = _text(reason, "reason", 4096), _text(idempotency_key, "idempotency_key")
-        if not isinstance(evidence_ids, list) or not 1 <= len(evidence_ids) <= 16:
-            raise MemoryBridgeError("evidence_ids must contain between 1 and 16 event identifiers")
-        evidence_ids = [_text(item, "evidence_id") for item in evidence_ids]
+        evidence_ids = _evidence_ids(evidence_ids)
         request_hash = self._request("revoke_record", dict(workspace=workspace, record_id=record_id,
             expected_version=expected_version, reason=reason, evidence_ids=evidence_ids))
         with self._transaction(True) as db:
@@ -418,25 +467,94 @@ class MemoryStore:
     def _scope_sql() -> str:
         return "(r.scope <> 'task' OR r.scope_id=?)"
 
-    def _search(self, db: sqlite3.Connection, workspace: str, query: str, task_id: str | None, limit: int,
-                now: str, exclude_constraints: bool = False) -> list[dict[str, Any]]:
-        tokens = _tokens(query)
+    def _search_rows(self, db: sqlite3.Connection, workspace: str, query: str, task_id: str | None, limit: int,
+                     now: str, exclude_constraints: bool, *, match_all: bool = False) -> list[sqlite3.Row]:
         base = "r.workspace=? AND r.status='active' AND (r.expires_at IS NULL OR r.expires_at>?) AND " + self._scope_sql()
         parameters: list[Any] = [workspace, now, task_id]
         if exclude_constraints:
             base += " AND r.kind<>'constraint'"
-        if tokens and self._fts:
-            expression = " OR ".join('"' + token.replace('"', '""') + '"' for token in tokens)
-            sql = "SELECT r.snapshot_json FROM record_search JOIN records r ON r.workspace=record_search.workspace AND r.record_id=record_search.record_id WHERE record_search MATCH ? AND " + base + " ORDER BY bm25(record_search),r.priority DESC,r.updated_at DESC,r.record_id LIMIT ?"
-            parameters = [expression, *parameters, limit]
-        elif tokens:
-            matches = " OR ".join("instr(lower(r.search_text),?)>0" for _ in tokens)
-            sql = "SELECT r.snapshot_json FROM records r WHERE " + base + " AND (" + matches + ") ORDER BY r.priority DESC,r.updated_at DESC,r.record_id LIMIT ?"
-            parameters.extend([*tokens, limit])
+
+        if match_all:
+            words = dict.fromkeys(_words(query))
+            if not words:
+                return []
+            anchors = []
+            for word in words:
+                if _HAN.fullmatch(word):
+                    # The first bigram narrows FTS candidates. The complete
+                    # contiguous term is checked before ranking and LIMIT.
+                    base += " AND instr(r.search_text,?)>0"
+                    parameters.append(word)
+                    if len(word) >= 2:
+                        anchors.append(word[:2])
+                else:
+                    # The projection appends case-folded, space-delimited words.
+                    base += " AND instr(' ' || r.search_text || ' ',' ' || ? || ' ')>0"
+                    parameters.append(word)
+                    anchors.append(word)
+            tokens = list(dict.fromkeys(anchors))
+            operator = " AND "
         else:
-            sql = "SELECT r.snapshot_json FROM records r WHERE " + base + " ORDER BY r.priority DESC,r.updated_at DESC,r.record_id LIMIT ?"
-            parameters.append(limit)
-        return [self._effective(json.loads(row[0]), now) for row in db.execute(sql, parameters)]
+            tokens = _tokens(query)
+            operator = " OR "
+            if tokens and not self._fts:
+                matches = operator.join("instr(lower(r.search_text),?)>0" for _ in tokens)
+                base += " AND (" + matches + ")"
+                parameters.extend(tokens)
+
+        source = "records r"
+        order = "r.priority DESC,r.updated_at DESC,r.record_id"
+        if tokens and self._fts:
+            expression = operator.join('"' + token + '"' for token in tokens)
+            source = ("record_search JOIN records r "
+                      "ON r.workspace=record_search.workspace AND r.record_id=record_search.record_id")
+            base = "record_search MATCH ? AND " + base
+            parameters.insert(0, expression)
+            order = "bm25(record_search)," + order
+        return db.execute(
+            f"SELECT r.record_id,r.snapshot_json FROM {source} WHERE {base} ORDER BY {order} LIMIT ?",
+            [*parameters, limit],
+        ).fetchall()
+
+    def _search(self, db: sqlite3.Connection, workspace: str, query: str, task_id: str | None, limit: int,
+                now: str, exclude_constraints: bool = False, *,
+                query_variants: tuple[str, ...] = (), match_mode: SearchMatchMode = "broad") -> list[dict[str, Any]]:
+        def rows(phrase: str, *, match_all: bool = False) -> list[sqlite3.Row]:
+            return self._search_rows(db, workspace, phrase, task_id, limit, now, exclude_constraints,
+                                     match_all=match_all)
+
+        if not query_variants and match_mode == "broad":
+            return [self._effective(json.loads(row["snapshot_json"]), now) for row in rows(query)]
+
+        selected: dict[str, tuple[sqlite3.Row, str | None]] = {
+            row["record_id"]: (row, None) for row in rows(query, match_all=True)
+        }
+        expanded: dict[str, tuple[sqlite3.Row, str]] = {}
+        scores: dict[str, float] = {}
+        if len(selected) < limit:
+            for variant in query_variants:
+                for rank, row in enumerate(rows(variant, match_all=True), start=1):
+                    record_id = row["record_id"]
+                    expanded.setdefault(record_id, (row, variant))
+                    # Fuse ranks across searches whose BM25 scores aren't comparable.
+                    scores[record_id] = scores.get(record_id, 0) + 1 / (60 + rank)
+
+            for record_id in sorted(expanded, key=scores.__getitem__, reverse=True):
+                selected.setdefault(record_id, expanded[record_id])
+        if len(selected) < limit and match_mode == "broad" and _words(query):
+            for row in rows(query):
+                selected.setdefault(row["record_id"], (row, None))
+
+        records = []
+        for row, variant in list(selected.values())[:limit]:
+            record = self._effective(json.loads(row["snapshot_json"]), now)
+            if match_mode == "focused":
+                record["recall_match"] = {
+                    "source": "query" if variant is None else "query_variant",
+                    "terms": list(dict.fromkeys(_words(query if variant is None else variant))),
+                }
+            records.append(record)
+        return records
 
     def _resume_candidates(self, db: sqlite3.Connection, workspace: str, task_id: str | None,
                            now: str) -> tuple[list[dict[str, Any]], int]:
@@ -467,11 +585,34 @@ class MemoryStore:
             raise MemoryBridgeError("query must be valid UTF-8 text") from error
         return query
 
-    def search(self, workspace: str, query: str, task_id: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+    @staticmethod
+    def _query_variants(query: str, value: Any) -> tuple[str, ...]:
+        if value is None:
+            return ()
+        if not isinstance(value, list) or len(value) > MAX_QUERY_VARIANTS:
+            raise MemoryBridgeError(f"query_variants must be a list of at most {MAX_QUERY_VARIANTS} strings")
+        variants: list[str] = []
+        seen = {frozenset(_words(query))}
+        for item in value:
+            variant = _text(item, "query variant", MAX_QUERY_VARIANT_CHARS)
+            terms = frozenset(_words(variant))
+            if not terms:
+                raise MemoryBridgeError("query variants must contain searchable terms")
+            if terms not in seen:
+                variants.append(variant)
+                seen.add(terms)
+        return tuple(variants)
+
+    def search(self, workspace: str, query: str, task_id: str | None = None, limit: int = 20, *,
+               query_variants: list[str] | None = None, match_mode: SearchMatchMode = "broad") -> list[dict[str, Any]]:
         workspace, query, task_id = self._workspace(workspace), self._query(query), self._task(task_id)
         limit = _integer(limit, "limit", 1, 100)
+        variants = self._query_variants(query, query_variants)
+        if match_mode not in ("broad", "focused"):
+            raise MemoryBridgeError("Unknown search match mode")
         with self._transaction() as db:
-            return self._search(db, workspace, query, task_id, limit, _now())
+            return self._search(db, workspace, query, task_id, limit, _now(), query_variants=variants,
+                                match_mode=match_mode)
 
     def list_records(self, workspace: str, kind: str | None = None, task_id: str | None = None,
                      limit: int = 50, offset: int = 0, expected_revision: int | None = None) -> dict[str, Any]:
@@ -498,28 +639,53 @@ class MemoryStore:
                         advisory=True, authority=_AUTHORITY)
 
     def context(self, workspace: str, query: str = "", task_id: str | None = None, max_chars: int = 12000,
-                *, mode: ContextMode = "search") -> dict[str, Any]:
+                *, mode: ContextMode = "search", query_variants: list[str] | None = None) -> dict[str, Any]:
         workspace, query, task_id = self._workspace(workspace), self._query(query), self._task(task_id)
         max_chars = _integer(max_chars, "max_chars", 1, 100000)
         if mode not in ("search", "resume"):
             raise MemoryBridgeError("Unknown context mode")
+        variants = self._query_variants(query, query_variants)
         with self._transaction() as db:
             now, revision = _now(), self._revision(db, workspace)
             rows = db.execute("SELECT r.snapshot_json FROM records r WHERE r.workspace=? AND r.kind='constraint' AND r.status='active' AND (r.expires_at IS NULL OR r.expires_at>?) AND " + self._scope_sql() + " ORDER BY r.priority DESC,r.record_id", (workspace, now, task_id)).fetchall()
             constraints = [self._effective(json.loads(row[0]), now) for row in rows]
+            # Only preferences explicitly marked as communication habits travel
+            # with unrelated topics. Ordinary likes remain query-dependent.
+            styles = db.execute(
+                """SELECT r.snapshot_json FROM records r WHERE r.workspace=? AND r.kind='preference'
+                   AND r.status='active' AND (r.expires_at IS NULL OR r.expires_at>?)
+                   AND json_type(r.snapshot_json,'$.content.communication')='text'
+                   AND length(trim(json_extract(r.snapshot_json,'$.content.communication')))>0 AND """
+                + self._scope_sql()
+                + " ORDER BY (r.scope='task') DESC,r.priority DESC,r.updated_at DESC,r.record_id LIMIT 4",
+                (workspace, now, task_id),
+            ).fetchall()
             resume_count = None
             if mode == "resume":
                 candidates, resume_count = self._resume_candidates(db, workspace, task_id, now)
             else:
-                candidates = self._search(db, workspace, query, task_id, 100, now, exclude_constraints=True)
-            selected_constraints, selected_records = [], []
-            used = 0
-            for source, target in [(constraints, selected_constraints), (candidates, selected_records)]:
-                for item in source:
+                candidates = self._search(db, workspace, query, task_id, 100, now, exclude_constraints=True,
+                                          query_variants=variants)
+
+            def fit(items: Iterable[dict[str, Any]], available: int) -> tuple[list[dict[str, Any]], int]:
+                selected = []
+                for item in items:
                     cost = len(_json(item))
-                    if used + cost <= max_chars:
-                        target.append(item)
-                        used += cost
+                    if cost <= available:
+                        selected.append(item)
+                        available -= cost
+                return selected, available
+
+            selected_constraints, remaining = fit(constraints, max_chars)
+            # Reserve most of the remaining budget for task content.
+            style_budget = min(remaining, max_chars // 4, 2500)
+            selected_styles, unspent = fit(
+                (self._effective(json.loads(row[0]), now) for row in styles[:3]), style_budget)
+            style_ids = {item["record_id"] for item in selected_styles}
+            selected_records, remaining = fit(
+                (item for item in candidates if item["record_id"] not in style_ids),
+                remaining - (style_budget - unspent))
+            used = max_chars - remaining
             omitted = len(constraints) - len(selected_constraints)
             coverage = dict(complete_constraints=omitted == 0, total_constraints=len(constraints),
                 included_constraints=len(selected_constraints), omitted_constraints=omitted,
@@ -534,7 +700,16 @@ class MemoryStore:
                 )
                 coverage["resume"] = dict(per_kind_limit=_RESUME_LIMIT_PER_KIND, eligible_records=resume_count,
                     omitted_by_limit=resume_count - len(candidates), omitted_by_budget=len(candidates) - len(selected_records))
+            elif variants:
+                coverage["retrieval_scope"] = (
+                    "Constraints are exhaustive before budgeting; other records are lexical top-100 candidates "
+                    "from the original query and caller-provided variants"
+                )
+            if styles:
+                coverage["communication_preferences"] = dict(included=len(selected_styles),
+                    has_omissions=len(styles) > len(selected_styles))
             return dict(workspace=workspace, task_id=task_id, constraints=selected_constraints,
+                        communication_preferences=selected_styles,
                         records=selected_records, coverage=coverage, advisory=True, authority=_AUTHORITY)
 
     def rebuild(self, workspace: str) -> dict[str, Any]:
