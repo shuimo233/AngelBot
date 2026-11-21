@@ -27,9 +27,12 @@ export function automationOutcome(executorKind: string, run: AutomationRunSummar
     case 'awaiting_confirmation':
       return { label: '等待确认', state: 'attention', workspaceAction: agent ? '确认' : undefined };
     case 'attention_required':
+      if (run.ownerReviewedAt != null) {
+        return { label: '结果未知 · 已核对', state: 'neutral' };
+      }
       return {
         label: '结果未知', state: 'attention',
-        guidance: `重新运行前，请核对${maa ? ' MAA 的队列' : local ? '脚本的执行' : '实际'}状态，确认本次已结束。`,
+        guidance: `请核对${maa ? ' MAA 的队列' : local ? '脚本的执行' : '实际'}状态，确认本次已结束。`,
       };
     case 'needs_attention':
       return {

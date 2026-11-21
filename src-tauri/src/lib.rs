@@ -411,6 +411,29 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[test]
+    fn dev_http_round_trips_notification_prefs_without_native_dispatch() {
+        let state = test_app_state();
+        db::migrate(&state.db.lock().unwrap()).unwrap();
+        let get =
+            || handle_dev_command("get_notification_settings", &serde_json::json!({}), &state);
+        assert_eq!(get()["data"]["chat_reply"], true);
+        let saved = handle_dev_command(
+            "save_notification_settings",
+            &serde_json::json!({"settings": {"chat_reply": false}}),
+            &state,
+        );
+        assert_eq!(saved["ok"], true);
+        assert_eq!(get()["data"]["chat_reply"], false);
+        for command in ["set_visible_chat_session", "send_notification_channel"] {
+            assert_eq!(
+                handle_dev_command(command, &serde_json::json!({}), &state)["ok"],
+                false
+            );
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
     fn dev_http_refuses_native_only_operations_without_side_effects() {
         let state = test_app_state();
         {
@@ -1163,6 +1186,19 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
                 Ok(data) => serde_json::json!({"ok":true,"data":data}),
                 Err(error) => serde_json::json!({"ok":false,"error":error}),
             }
+        }
+        "get_notification_settings" => commands::settings::get_notification_settings_impl(state)
+            .map(|settings| serde_json::json!({"ok": true, "data": settings}))
+            .unwrap_or_else(|error| serde_json::json!({"ok": false, "error": error})),
+        "save_notification_settings" => serde_json::from_value(args["settings"].clone())
+            .map_err(|error| error.to_string())
+            .and_then(|settings| {
+                commands::settings::save_notification_settings_impl(state, settings)
+            })
+            .map(|()| serde_json::json!({"ok": true, "data": null}))
+            .unwrap_or_else(|error| serde_json::json!({"ok": false, "error": error})),
+        "set_visible_chat_session" | "send_notification_channel" => {
+            serde_json::json!({"ok": false, "error": "桌面通知需要桌面窗口。"})
         }
         "get_workspaces" => commands::workspace::get_workspaces_impl(state)
             .map(|v| serde_json::json!({"ok":true,"data":v}))
@@ -2258,6 +2294,16 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
                 .map(|_| serde_json::json!({"ok": true, "data": null}))
                 .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
         }
+        "restore_automation_schedule" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+            let run_id = args
+                .get("runId")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            commands::automation::restore_automation_schedule_impl(state, id, run_id)
+                .map(|_| serde_json::json!({"ok": true, "data": null}))
+                .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
+        }
         "run_due_automations" | "run_automation_now" => {
             // Dev HTTP has no AppHandle/native notification host. Never consume
             // an occurrence through the test-only, non-delivering core seam.
@@ -2585,6 +2631,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_process::init())
+        .manage(commands::chat_reply_notification::ChatPresence::default())
         .plugin(
             tauri_plugin_keyring_store::Builder::new()
                 .service("com.angelbot.desktop")
@@ -2723,6 +2770,7 @@ pub fn run() {
             commands::settings::get_notification_settings,
             commands::settings::save_notification_settings,
             commands::settings::send_notification_channel,
+            commands::chat_reply_notification::set_visible_chat_session,
             commands::settings::get_autostart,
             commands::settings::set_autostart,
             commands::settings::start_file_watcher,
@@ -2790,6 +2838,7 @@ pub fn run() {
             commands::automation::delete_automation,
             commands::automation::run_automation_now,
             commands::automation::stop_automation_run,
+            commands::automation::restore_automation_schedule,
             commands::automation::run_due_automations,
             commands::automation::get_automation_runs,
             commands::channel::get_channel_connections,

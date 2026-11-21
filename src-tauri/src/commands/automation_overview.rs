@@ -27,6 +27,8 @@ pub struct AutomationDashboardItem {
     pub automation: Automation,
     pub latest_run: Option<WorkspaceAutomationRunStatus>,
     pub last_skipped_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule_recovery_run_id: Option<String>,
 }
 
 /// One snapshot and one joined receipt read, not a history/output fetch per card.
@@ -38,7 +40,7 @@ pub(super) fn automation_dashboard(
     let tx = conn.transaction().map_err(|error| error.to_string())?;
     let sql = format!(
         "SELECT {AUTOMATION_COLUMNS_SQL},run.id,run.status,substr(run.summary,1,401),
-                run.exit_code,run.started_at,run.notification_status,
+                run.exit_code,run.started_at,run.notification_status,run.owner_reviewed_at,
                 (SELECT CASE WHEN status='skipped' THEN started_at END
                  FROM automation_runs WHERE automation_id=a.id
                  ORDER BY started_at DESC,rowid DESC LIMIT 1)
@@ -73,13 +75,15 @@ pub(super) fn automation_dashboard(
                             started_at: row.get(19)?,
                             notification_status,
                             stop_control: None,
+                            owner_reviewed_at: row.get(21)?,
                         })
                     })
                     .transpose()?;
                 Ok(AutomationDashboardItem {
                     automation: automation_from_row(row)?,
                     latest_run,
-                    last_skipped_at: row.get(21)?,
+                    last_skipped_at: row.get(22)?,
+                    schedule_recovery_run_id: None,
                 })
             })
             .map_err(|error| error.to_string())?;
@@ -87,11 +91,10 @@ pub(super) fn automation_dashboard(
             .map_err(|error| error.to_string())?
     };
     for item in &mut items {
-        if let Some(run) = item
-            .latest_run
-            .as_mut()
-            .filter(|run| run.status == "running")
-        {
+        let Some(run) = item.latest_run.as_mut() else {
+            continue;
+        };
+        if run.status == "running" {
             let (owned, requested) =
                 script_admission::stop_state(&tx, &item.automation.id, &run.id)?;
             run.stop_control = owned.then_some(if requested {
@@ -99,6 +102,14 @@ pub(super) fn automation_dashboard(
             } else {
                 AutomationStopControl::Available
             });
+        } else if run.status == "attention_required"
+            && run.owner_reviewed_at.is_none()
+            && !item.automation.enabled
+            && is_owned_executor(&item.automation.executor_kind)
+            && script_admission::schedule_recovery_trigger(&tx, &item.automation.id, &run.id)?
+                .is_some()
+        {
+            item.schedule_recovery_run_id = Some(run.id.clone());
         }
     }
     let accepted_requests = {
@@ -173,6 +184,8 @@ pub struct WorkspaceAutomationRunStatus {
     pub notification_status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_control: Option<AutomationStopControl>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_reviewed_at: Option<i64>,
 }
 
 fn bounded_text(value: String) -> String {
@@ -272,7 +285,8 @@ pub(crate) fn workspace_automation_overview(
     let definitions = {
         let sql = format!(
             "SELECT a.id,a.title,a.executor_kind,a.trigger_kind,a.trigger_value,a.enabled,a.next_run_at,a.last_run_at,
-                (SELECT run.status FROM automation_runs run JOIN automations owner ON owner.id=run.automation_id
+                (SELECT CASE WHEN run.owner_reviewed_at IS NULL THEN run.status END
+                 FROM automation_runs run JOIN automations owner ON owner.id=run.automation_id
                  WHERE run.automation_id=a.id AND {EFFECTIVE_RECEIPT_SQL}
                  ORDER BY {RECEIPT_PRIORITY_SQL},
                           run.started_at DESC,run.rowid DESC LIMIT 1) AS effective_status
@@ -311,7 +325,7 @@ pub(crate) fn workspace_automation_overview(
     let truncated = definitions.len() > MAX_ITEMS;
     let mut items = Vec::with_capacity(definitions.len().min(MAX_ITEMS));
     let receipt_sql = format!(
-        "SELECT run.id,run.status,run.exit_code,run.started_at,run.notification_status FROM automation_runs run
+        "SELECT run.id,run.status,run.exit_code,run.started_at,run.notification_status,run.owner_reviewed_at FROM automation_runs run
          JOIN automations owner ON owner.id=run.automation_id
          WHERE run.automation_id=?1 AND {EFFECTIVE_RECEIPT_SQL}
          ORDER BY {RECEIPT_PRIORITY_SQL},run.started_at DESC,run.rowid DESC LIMIT 1"
@@ -327,11 +341,17 @@ pub(crate) fn workspace_automation_overview(
             .query_row(&receipt_sql, [&item.id], |row| {
                 let status: String = row.get(1)?;
                 let notification_status: Option<String> = row.get(4)?;
+                let owner_reviewed_at = row.get::<_, Option<i64>>(5)?;
+                let summary = if owner_reviewed_at.is_some() {
+                    "本次结果仍未知；你已核对实际状态并恢复后续计划。"
+                } else {
+                    receipt_summary(&item.executor_kind, &status)
+                };
                 Ok(WorkspaceAutomationRunStatus {
                     id: row.get(0)?,
                     summary: format!(
                         "{}{}",
-                        receipt_summary(&item.executor_kind, &status),
+                        summary,
                         notification_receipt_summary(notification_status.as_deref())
                     ),
                     status: bounded_text(status),
@@ -339,6 +359,7 @@ pub(crate) fn workspace_automation_overview(
                     started_at: row.get(3)?,
                     notification_status,
                     stop_control: None,
+                    owner_reviewed_at,
                 })
             })
             .optional()

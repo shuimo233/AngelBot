@@ -555,10 +555,7 @@ where
                         .heartbeat(heartbeat)
                         .map_err(|_| DelegationServiceError::Scheduler)?,
                     super::delegation_runtime::WorkerEvent::Delivery { delivery, .. } => {
-                        DeliveryInbox::submit(self.scheduler.runtime_mut(), &delivery, limits)
-                            .map(|_| ())
-                            .map_err(|_| DelegationServiceError::Inbox)?;
-                        self.queue_review_for_delivery(&delivery)?;
+                        self.receive_delivery_for_review(&delivery, limits)?;
                     }
                     super::delegation_runtime::WorkerEvent::Terminal { attempt_id, .. } => {
                         self.worker_terminated(&attempt_id)?;
@@ -578,6 +575,26 @@ where
             }
         };
         first_error.map_or(Ok(reviewed_delivery_follow_ups_queued), Err)
+    }
+
+    fn receive_delivery_for_review(
+        &mut self,
+        delivery: &DelegationDelivery,
+        limits: &ContractLimits,
+    ) -> Result<(), DelegationServiceError> {
+        DeliveryInbox::submit(self.scheduler.runtime_mut(), delivery, limits)
+            .map_err(|_| DelegationServiceError::Inbox)?;
+        if self.is_change_attempt(&delivery.identity.attempt_id)? {
+            // A fast reviewer can freeze the package before the next worker
+            // event arrives. Revoke the producer as soon as it delivers, so
+            // the scheduler cannot mistake the retained candidate for active
+            // work under a frozen package and discard it.
+            self.scheduler
+                .runtime_mut()
+                .producer_finished(&delivery.identity.attempt_id)
+                .map_err(|_| DelegationServiceError::Runtime)?;
+        }
+        self.queue_review_for_delivery(delivery)
     }
 
     fn worker_terminated(&mut self, attempt_id: &str) -> Result<(), DelegationServiceError> {
@@ -1699,10 +1716,7 @@ where
         limits: &ContractLimits,
     ) -> Result<(), DelegationServiceError> {
         self.ensure_running()?;
-        DeliveryInbox::submit(self.scheduler.runtime_mut(), &delivery, limits)
-            .map(|_| ())
-            .map_err(|_| DelegationServiceError::Inbox)?;
-        self.queue_review_for_delivery(&delivery)
+        self.receive_delivery_for_review(&delivery, limits)
     }
 
     fn decide_for_session(
@@ -2755,7 +2769,7 @@ mod tests {
             },
             delegated_runtime_factory::DelegatedRuntimeFactory,
             explorer_runtime_config::{ExplorerOptIn, ExplorerRuntimeDependencies},
-            tool::{ToolCall, ToolHandler},
+            tool::{ToolCall, ToolCancellation, ToolExecutionContext, ToolHandler},
             ToolRegistry,
         };
         use crate::llm::{
@@ -3155,13 +3169,15 @@ mod tests {
             ).unwrap();
             assert_eq!(states, ("awaiting_summary".into(), "submitted".into(), "sealed".into(), "revoked".into()), "the producer must lose access without discarding its pending result");
         }).unwrap();
-        let applied = main_tools.execute(
+        let applied = main_tools.execute_with_context(
             &ToolCall::new(
                 "materialize_delegated_change".into(),
                 json!({"delivery_id":delivery_id}),
             ),
             "confirmed-materialize",
             fixture.workspace.path(),
+            &ToolExecutionContext::new("confirmed-materialize", ToolCancellation::new())
+                .for_confirmation(None),
         );
         assert!(
             applied.result.success,
@@ -3169,13 +3185,15 @@ mod tests {
             applied.result.content
         );
         assert_eq!(std::fs::read_to_string(&target).unwrap(), CONTENT);
-        let repeated = main_tools.execute(
+        let repeated = main_tools.execute_with_context(
             &ToolCall::new(
                 "materialize_delegated_change".into(),
                 json!({"delivery_id":delivery_id}),
             ),
             "confirmed-materialize-again",
             fixture.workspace.path(),
+            &ToolExecutionContext::new("confirmed-materialize-again", ToolCancellation::new())
+                .for_confirmation(None),
         );
         assert!(
             repeated.result.success,

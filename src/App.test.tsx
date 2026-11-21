@@ -6,6 +6,7 @@ import type { Workspace } from './lib/commands/workspace';
 import { readSessionFile } from './lib/commands/file';
 import { useSessionsStore } from './stores/sessions';
 import { useThemeStore } from './stores/theme';
+import type { ChatReplyTarget } from './lib/chat-reply-notification';
 
 const appMocks = vi.hoisted(() => ({
   settings: {
@@ -16,6 +17,10 @@ const appMocks = vi.hoisted(() => ({
   runDue: vi.fn(),
   workspaces: new Array<Workspace>(),
   activeWorkspaceId: '',
+  openWorkspace: vi.fn(),
+  setPage: vi.fn(),
+  listenForReply: vi.fn(),
+  reportVisibleChat: vi.fn(),
 }));
 
 // Keep the real App lifecycle, with deterministic children/stores and no IPC,
@@ -23,7 +28,13 @@ const appMocks = vi.hoisted(() => ({
 vi.mock('./components/Sidebar', () => ({
   Sidebar: () => <aside className="sidebar">{useSettingsStore((state) => state.profile.name)}<button>布局测试入口</button></aside>,
 }));
-vi.mock('./components/ChatArea', () => ({ ChatArea: () => <main><input aria-label="对话草稿" /></main> }));
+vi.mock('./components/ChatArea', () => ({ ChatArea: ({ replyTarget }: { replyTarget?: ChatReplyTarget }) =>
+  <main data-notification-reply={replyTarget?.messageId}><input aria-label="对话草稿" /></main>,
+}));
+vi.mock('./lib/chat-reply-notification', () => ({
+  listenForChatReplyActivation: appMocks.listenForReply,
+  reportVisibleChatSession: appMocks.reportVisibleChat,
+}));
 vi.mock('./components/WorkspaceActivityCapsule', () => ({ WorkspaceActivityCapsule: () => null }));
 vi.mock('./lib/commands/file', () => ({
   listWorkDir: vi.fn(async () => []),
@@ -38,13 +49,15 @@ vi.mock('./stores/settings', () => ({
   useSettingsStore: (selector: (state: unknown) => unknown) => selector(appMocks.settings),
 }));
 vi.mock('./stores/navigation', () => ({
-  useNavigationStore: (selector: (state: unknown) => unknown) => selector({ currentPage: 'chat' }),
+  useNavigationStore: Object.assign((selector: (state: unknown) => unknown) => selector({ currentPage: 'chat' }), {
+    getState: () => ({ currentPage: 'chat', setPage: appMocks.setPage }),
+  }),
 }));
 vi.mock('./stores/workspaces', () => ({
-  useWorkspacesStore: (selector: (state: unknown) => unknown) => selector({
+  useWorkspacesStore: Object.assign((selector: (state: unknown) => unknown) => selector({
     workspaces: appMocks.workspaces,
     activeWorkspaceId: appMocks.activeWorkspaceId,
-  }),
+  }), { getState: () => ({ openWorkspace: appMocks.openWorkspace }) }),
 }));
 vi.mock('./lib/commands/automation', () => ({
   runDueAutomations: appMocks.runDue,
@@ -58,11 +71,41 @@ describe('App', () => {
     localStorage.clear();
     useThemeStore.setState({ layout: 'A' });
     appMocks.runDue.mockReset().mockResolvedValue(0);
+    appMocks.listenForReply.mockReset().mockResolvedValue(() => {});
+    appMocks.reportVisibleChat.mockReset().mockResolvedValue(undefined);
+    appMocks.openWorkspace.mockReset();
     appMocks.workspaces = [];
     appMocks.activeWorkspaceId = '';
     useSessionsStore.setState({ sessions: [], activeSessionId: null, activeSession: null });
     vi.spyOn(window, 'setInterval');
     vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected network access'));
+  });
+
+  it('reports the visible native chat and routes an activated reply to its original Main', async () => {
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    appMocks.activeWorkspaceId = 'personal';
+    useSessionsStore.setState({ activeSessionId: 'personal-main' });
+    appMocks.openWorkspace.mockImplementation(async () => {
+      appMocks.activeWorkspaceId = 'project';
+      useSessionsStore.setState({ activeSessionId: 'project-main' });
+      return true;
+    });
+    render(<App />);
+    expect(appMocks.reportVisibleChat).toHaveBeenLastCalledWith('personal-main');
+    act(() => window.dispatchEvent(new Event('open-settings')));
+    expect(appMocks.reportVisibleChat).toHaveBeenLastCalledWith(null);
+
+    const target = { workspaceId: 'project', sessionId: 'project-main', messageId: 'saved-reply' };
+    await act(async () => { await appMocks.listenForReply.mock.calls[0][0](target); });
+    expect(appMocks.openWorkspace).toHaveBeenCalledWith('project', 'project-main');
+    expect(appMocks.setPage).toHaveBeenCalledWith('chat');
+    expect(appMocks.reportVisibleChat).toHaveBeenLastCalledWith('project-main');
+    expect(screen.getByRole('main')).toHaveAttribute('data-notification-reply', 'saved-reply');
+
+    appMocks.openWorkspace.mockResolvedValue(false);
+    await act(async () => { await appMocks.listenForReply.mock.calls[0][0]({ ...target, sessionId: 'old-main', messageId: 'old-reply' }); });
+    expect(appMocks.setPage).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('main')).not.toHaveAttribute('data-notification-reply', 'old-reply');
   });
 
   afterEach(() => {

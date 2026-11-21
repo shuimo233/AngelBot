@@ -169,6 +169,8 @@ pub struct AutomationRun {
     pub notification_status: Option<String>,
     #[serde(rename = "stopControl", skip_serializing_if = "Option::is_none")]
     pub stop_control: Option<AutomationStopControl>,
+    #[serde(rename = "ownerReviewedAt", skip_serializing_if = "Option::is_none")]
+    pub owner_reviewed_at: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -975,6 +977,50 @@ pub fn set_automation_enabled_impl(
 }
 
 #[tauri::command]
+pub fn restore_automation_schedule(
+    state: State<AppState>,
+    app_handle: AppHandle,
+    id: String,
+    run_id: String,
+) -> Result<(), String> {
+    restore_automation_schedule_impl(&state, &id, &run_id)?;
+    let _ = app_handle.emit("angelbot:automations-updated", ());
+    Ok(())
+}
+
+pub fn restore_automation_schedule_impl(
+    state: &AppState,
+    id: &str,
+    run_id: &str,
+) -> Result<(), String> {
+    let mut conn = state.db.lock().map_err(|error| error.to_string())?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| error.to_string())?;
+    let (kind, value) = script_admission::schedule_recovery_trigger(&tx, id, run_id)?
+        .ok_or_else(|| "这条运行记录已无法用于恢复后续计划，请刷新后核对当前状态".to_string())?;
+    let now = Utc::now().timestamp();
+    let next_run_at = definition_next_run_at(&tx, &kind, &value, now)?;
+    let reviewed = tx
+        .execute(
+            "UPDATE automation_runs SET owner_reviewed_at=?3 WHERE id=?2 AND automation_id=?1",
+            params![id, run_id, now],
+        )
+        .map_err(|error| error.to_string())?;
+    let restored = tx
+        .execute(
+            "UPDATE automations SET enabled=1,next_run_at=?3,schedule_claim_token=NULL,
+                 schedule_claimed_at=NULL,updated_at=?2 WHERE id=?1",
+            params![id, now, next_run_at],
+        )
+        .map_err(|error| error.to_string())?;
+    if reviewed != 1 || restored != 1 {
+        return Err("未能保存核对记录和后续计划，请刷新后重试".to_string());
+    }
+    tx.commit().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 pub fn delete_automation(state: State<AppState>, id: String) -> Result<(), String> {
     delete_automation_impl(&state, &id)
 }
@@ -1080,9 +1126,11 @@ fn set_automation_enabled_scoped_in_conn(
         None
     };
     if enabled && script_admission::requires_attention(&transaction, id)? {
-        return Err(
-            "上次受控执行结果无法确认；请检查后明确点击立即运行重试，再启用定时".to_string(),
-        );
+        return Err(if matches!(kind.as_str(), "schedule" | "startup") {
+            "上次受控执行结果无法确认；请核对该条运行记录后恢复后续计划".to_string()
+        } else {
+            "上次受控执行结果无法确认；请检查后明确点击立即运行重试，再启用定时".to_string()
+        });
     }
     if !enabled {
         cancel_unstarted_agent_automation_dispatches_in_tx(
@@ -1718,7 +1766,7 @@ fn record_uncertain_owned_dispatch(
     let changed = tx
         .execute(
             "UPDATE automation_runs SET status='attention_required',
-           summary='本次受控执行结果无法确认，定时已暂停；请检查后明确重试',finished_at=?3
+           summary='本次受控执行结果无法确认；请核对实际状态',finished_at=?3
          WHERE id=?2 AND automation_id=?1 AND status='running'
            AND EXISTS(SELECT 1 FROM automations WHERE id=?1
              AND executor_kind IN ('script','maa') AND schedule_claim_token=?2)",
@@ -2810,8 +2858,8 @@ pub fn get_automation_runs_impl(
     // Keep important receipts even if more than 20 later outcomes exist, but
     // preserve the chronological history contract for the selected rows.
     let sql = format!(
-        "SELECT id,status,summary,exit_code,output,started_at,notification_status FROM (
-             SELECT run.id,run.status,run.summary,run.exit_code,run.output,run.started_at,run.notification_status,
+        "SELECT id,status,summary,exit_code,output,started_at,notification_status,owner_reviewed_at FROM (
+             SELECT run.id,run.status,run.summary,run.exit_code,run.output,run.started_at,run.notification_status,run.owner_reviewed_at,
                     run.rowid AS insertion_order
              FROM automation_runs run JOIN automations owner ON owner.id=run.automation_id
              WHERE run.automation_id=?1
@@ -2837,6 +2885,7 @@ pub fn get_automation_runs_impl(
                 started_at: r.get(5)?,
                 notification_status,
                 stop_control: None,
+                owner_reviewed_at: r.get(7)?,
             })
         })
         .map_err(|e| e.to_string())?;

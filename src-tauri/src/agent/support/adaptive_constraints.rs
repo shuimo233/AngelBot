@@ -93,6 +93,65 @@ pub(crate) fn find_source_backed_preferences(
     lookup_preferences(conn, query, limit, false, false, true).map(|lookup| lookup.records)
 }
 
+fn preference_lookup_sql(require_original: bool) -> String {
+    let sources = preference_sources(require_original);
+    format!("{sources}
+         SELECT c.id, c.constraint_value, c.source='explicit_user_preference' OR (c.evidence_count >= ?1 AND c.confidence >= ?2),
+           COALESCE(s.created_at,c.updated_at),c.source='explicit_user_preference'
+         FROM adaptive_constraints c LEFT JOIN preference_sources s ON s.constraint_key=c.constraint_key AND s.rank=1
+         WHERE c.scope='global' AND c.status='active' AND c.constraint_key LIKE 'interaction_preference:%'
+           AND c.constraint_value != '' AND (c.expires_at IS NULL OR c.expires_at > ?3)
+           AND (?5=1 OR c.source='explicit_user_preference')
+           AND (?6=0 OR s.created_at IS NOT NULL)
+         ORDER BY c.source='explicit_user_preference' DESC, COALESCE(s.created_at,c.updated_at) DESC,
+           s.source_order DESC,c.id LIMIT ?4")
+}
+
+fn decode_preference(r: &rusqlite::Row<'_>) -> rusqlite::Result<LearnedPreference> {
+    Ok(LearnedPreference {
+        id: r.get(0)?,
+        content: r.get(1)?,
+        ready: r.get(2)?,
+        updated_at: r.get(3)?,
+        explicit: r.get(4)?,
+    })
+}
+
+/// The input page is already full. Inspect original user statements in
+/// source-time order so old keyword hits cannot crowd out a later correction.
+pub(crate) fn newest_quoted_preference(
+    conn: &Connection,
+    hints: &[String],
+) -> Result<Option<LearnedPreference>, String> {
+    let mut stmt = conn
+        .prepare(&preference_lookup_sql(true))
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(
+            params![
+                MIN_EVIDENCE_COUNT,
+                MIN_CONFIDENCE,
+                Utc::now().timestamp(),
+                -1,
+                false,
+                true
+            ],
+            decode_preference,
+        )
+        .map_err(|e| e.to_string())?;
+    for row in rows {
+        let preference = row.map_err(|e| e.to_string())?;
+        let text = preference.content.to_lowercase();
+        if hints
+            .iter()
+            .any(|hint| crate::fts::matches_keyword_group(&text, hint))
+        {
+            return Ok(Some(preference));
+        }
+    }
+    Ok(None)
+}
+
 fn lookup_preferences(
     conn: &Connection,
     query: &str,
@@ -103,18 +162,8 @@ fn lookup_preferences(
 ) -> Result<PreferenceLookup, String> {
     let query = query.trim().to_lowercase();
     let limit = limit.clamp(1, 50);
-    let sources = preference_sources(require_original);
     let mut stmt = conn
-        .prepare(&format!("{sources}
-         SELECT c.id, c.constraint_value, c.source='explicit_user_preference' OR (c.evidence_count >= ?1 AND c.confidence >= ?2),
-           COALESCE(s.created_at,c.updated_at),c.source='explicit_user_preference'
-         FROM adaptive_constraints c LEFT JOIN preference_sources s ON s.constraint_key=c.constraint_key AND s.rank=1
-         WHERE c.scope='global' AND c.status='active' AND c.constraint_key LIKE 'interaction_preference:%'
-           AND c.constraint_value != '' AND (c.expires_at IS NULL OR c.expires_at > ?3)
-           AND (?5=1 OR c.source='explicit_user_preference')
-           AND (?6=0 OR s.created_at IS NOT NULL)
-         ORDER BY c.source='explicit_user_preference' DESC, COALESCE(s.created_at,c.updated_at) DESC,
-           s.source_order DESC,c.id LIMIT ?4"))
+        .prepare(&preference_lookup_sql(require_original))
         .map_err(|e| e.to_string())?;
     let now = Utc::now().timestamp();
     let row_limit = if query.is_empty() { limit as i64 } else { -1 };
@@ -126,17 +175,8 @@ fn lookup_preferences(
         include_observed,
         require_original,
     ];
-    let decode = |r: &rusqlite::Row<'_>| {
-        Ok(LearnedPreference {
-            id: r.get(0)?,
-            content: r.get(1)?,
-            ready: r.get(2)?,
-            updated_at: r.get(3)?,
-            explicit: r.get(4)?,
-        })
-    };
     let rows = stmt
-        .query_map(parameters, decode)
+        .query_map(parameters, decode_preference)
         .map_err(|e| e.to_string())?;
     if query.is_empty() {
         return Ok(PreferenceLookup {
@@ -179,7 +219,7 @@ fn lookup_preferences(
     frequencies.retain(|_, count| *count == 1 || *count <= total / 2);
     if !frequencies.is_empty() {
         for row in stmt
-            .query_map(parameters, decode)
+            .query_map(parameters, decode_preference)
             .map_err(|e| e.to_string())?
         {
             let preference = row.map_err(|e| e.to_string())?;

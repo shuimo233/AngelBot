@@ -177,6 +177,36 @@ describe('WorkspaceActivityCapsule', () => {
     expect(screen.queryByText('等待主 Agent 汇总')).not.toBeInTheDocument();
   });
 
+  it('puts the current decision ahead of a historical passed review and offers a way to check the result', () => {
+    const projection = useWorkspaceActivityStore.getState().projection!;
+    const [item] = projection.work;
+    useWorkspaceActivityStore.setState({ projection: {
+      ...projection,
+      work: [{
+        ...item, status: 'needsDecision', reviewerStatus: 'passed', activity: '正在整理结果',
+        summary: '候选修改已准备好。',
+      }],
+      pendingDecisions: [{ workId: item.id, goal: item.goal, questions: [], risks: [], updatedAt: 2 }],
+    } });
+    const onOpenTasks = vi.fn();
+    const onReturnToConversation = vi.fn();
+    const view = render(<WorkspaceActivityCapsule reviewInConversation onOpenTasks={onOpenTasks} />);
+
+    expect(screen.getByText('AngelBot 有 1 项工作需要继续处理')).toBeInTheDocument();
+    expect(screen.getByText('需要处理')).toBeInTheDocument();
+    expect(screen.queryByText(/需要和你确认|正在处理|正在整理结果|独立审校已通过/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '查看任务状态（1 项）' }));
+    expect(onOpenTasks).toHaveBeenCalledOnce();
+
+    view.rerender(<WorkspaceActivityCapsule mode="panel" onReturnToConversation={onReturnToConversation} />);
+    expect(screen.getByText('需要处理')).toBeInTheDocument();
+    expect(screen.getByText('此前独立审校已通过')).toBeInTheDocument();
+    expect(screen.getByText('请回到对话核对已有结果，再决定如何继续。')).toBeInTheDocument();
+    expect(screen.queryByText(/等待主 Agent|候选修改已准备好|已清理/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '回到对话核对' }));
+    expect(onReturnToConversation).toHaveBeenCalledOnce();
+  });
+
   it.each([
     ['completed', '已完成'],
     ['failed', '未完成'],

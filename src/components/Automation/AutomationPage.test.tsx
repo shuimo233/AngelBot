@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { createAutomation, createMaaAutomation, deleteAutomation, getAutomationRuns, getAutomationDashboard, runAutomationNow, setAutomationEnabled, stopAutomationRun, type Automation, type AutomationRun, type ManualAutomationStart } from '$lib/commands/automation';
+import { createAutomation, createMaaAutomation, deleteAutomation, getAutomationRuns, getAutomationDashboard, restoreAutomationSchedule, runAutomationNow, setAutomationEnabled, stopAutomationRun, type Automation, type AutomationRun, type ManualAutomationStart } from '$lib/commands/automation';
 import { getDesktopTrustedApps, type TrustedDesktopApp } from '$lib/commands/desktop';
 import { AUTOMATIONS_UPDATED_EVENT } from '$lib/automation-events';
 import { getWorkspaces } from '$lib/commands/workspace';
@@ -22,6 +22,7 @@ vi.mock('$lib/commands/automation', () => ({
   deleteAutomation: vi.fn(),
   getAutomationRuns: vi.fn(),
   getAutomationDashboard: vi.fn(),
+  restoreAutomationSchedule: vi.fn(),
   runAutomationNow: vi.fn(),
   setAutomationEnabled: vi.fn(),
   stopAutomationRun: vi.fn(),
@@ -936,10 +937,44 @@ describe('AutomationPage', () => {
 
     expect(await screen.findByText('结果未知')).toBeInTheDocument();
     expect(screen.getByText('已暂停，不会自动重试')).toBeInTheDocument();
-    expect(screen.getByText('重新运行前，请核对脚本的执行状态，确认本次已结束。')).toBeVisible();
+    expect(screen.getByText('请核对脚本的执行状态，确认本次已结束。')).toBeVisible();
     expect(screen.getByRole('button', { name: '核对后重新运行' })).toBeEnabled();
     expect(screen.getByRole('button', { name: '启用' })).toBeDisabled();
     expect(screen.queryByRole('button', { name: '停止本次执行' })).not.toBeInTheDocument();
+    expect(runAutomationNowMock).not.toHaveBeenCalled();
+    expect(setAutomationEnabledMock).not.toHaveBeenCalled();
+  });
+
+  it('acknowledges the exact unknown receipt and refreshes the next schedule without running it', async () => {
+    const unknownRun = { id: 'unknown', status: 'attention_required', summary: '上次启动后未取得可靠结束结果', output: '保留的输出', startedAt: 2 };
+    const staleRun = { ...unknownRun, id: 'old', startedAt: 1 };
+    const item = { ...scriptAutomation, enabled: false, latestRun: unknownRun, lastSkippedAt: null, scheduleRecoveryRunId: unknownRun.id };
+    getDashboardMock.mockResolvedValue({ items: [item], acceptedRequests: [] });
+    getHistoryMock.mockResolvedValue([unknownRun, staleRun]);
+    vi.mocked(restoreAutomationSchedule).mockImplementation(async () => {
+      const reviewed = { ...unknownRun, ownerReviewedAt: 3 };
+      getHistoryMock.mockResolvedValue([reviewed, staleRun]);
+      getDashboardMock.mockResolvedValue({
+        items: [{ ...item, enabled: true, nextRunAt: 100, latestRun: reviewed, scheduleRecoveryRunId: undefined }],
+        acceptedRequests: [],
+      });
+    });
+    render(<AutomationPage />);
+
+    expect(await screen.findByText('已暂停，不会自动重试')).toBeVisible();
+    fireEvent.click(screen.getByLabelText('现有脚本 查看运行记录'));
+    const recover = await screen.findByRole('button', { name: '已核对，恢复后续计划' });
+    expect(within(recover.closest('.automation-history-entry') as HTMLElement).getByText('保留的输出')).toBeVisible();
+    expect(screen.getAllByRole('button', { name: '已核对，恢复后续计划' })).toHaveLength(1);
+    expect(restoreAutomationSchedule).not.toHaveBeenCalled();
+    await act(async () => { fireEvent.click(recover); });
+
+    expect(restoreAutomationSchedule).toHaveBeenCalledTimes(1);
+    expect(restoreAutomationSchedule).toHaveBeenCalledWith(item.id, unknownRun.id);
+    expect(await screen.findByText('下次执行')).toBeVisible();
+    expect(screen.getByRole('button', { name: '暂停' })).toBeEnabled();
+    expect(await screen.findByText(/已核对实际状态并恢复后续计划/)).toBeVisible();
+    expect(screen.queryByRole('button', { name: '已核对，恢复后续计划' })).not.toBeInTheDocument();
     expect(runAutomationNowMock).not.toHaveBeenCalled();
     expect(setAutomationEnabledMock).not.toHaveBeenCalled();
   });

@@ -631,6 +631,7 @@ pub fn requires_immediate_confirmation(name: &str) -> bool {
             | "import_skill_from_github"
             | "delegate_network_exploration"
             | "delegate_codex_change"
+            | "materialize_delegated_change"
             | "prepare_message_draft"
             | "set_trusted_app_text"
             | "operate_trusted_app_control"
@@ -772,6 +773,8 @@ mod tests {
             "save_channel_credential",
             "import_skill_from_github",
             "delegate_network_exploration",
+            "delegate_codex_change",
+            "materialize_delegated_change",
             "prepare_message_draft",
             "set_trusted_app_text",
             "operate_trusted_app_control",

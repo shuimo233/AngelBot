@@ -9,6 +9,7 @@ import { useAppearanceStore } from '$stores/appearance';
 import { ComposerInput, type ComposerInputHandle, type ComposerSendResult } from './Composer/ComposerInput';
 import { ChatEmptyState, ChatStarterPrompts } from './ChatEmptyState';
 import { AUTOMATIONS_UPDATED_EVENT } from '$lib/automation-events';
+import type { ChatReplyTarget } from '$lib/chat-reply-notification';
 import { ChatHeader } from './ChatHeader';
 import { ConversationNavigation } from './ConversationNavigation';
 import { messagePageBounds, TRANSCRIPT_PAGE_SIZE, useTranscriptWindow } from './ChatArea/useTranscriptWindow';
@@ -986,10 +987,12 @@ type PauseAction = {
   error?: string;
 };
 
-export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen = false }: {
+export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen = false, replyTarget, onReplyNavigationFinished }: {
   onToggleWorkbench?: () => void;
   onOpenWorkbenchView?: (view: WorkspaceView) => void;
   workbenchOpen?: boolean;
+  replyTarget?: ChatReplyTarget | null;
+  onReplyNavigationFinished?: (target: ChatReplyTarget) => void;
 }) {
   const session = useSessionsStore((state) => state.activeSession);
   const activeWorkspaceId = useWorkspacesStore((state) => state.activeWorkspaceId);
@@ -1318,6 +1321,20 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
       },
       onTailPage: commitTailPage,
     });
+  const replyJump = useRef<ChatReplyTarget | null>(null);
+  const [missingReplySession, setMissingReplySession] = useState<string | null>(null);
+  useEffect(() => {
+    if (!replyTarget || replyTarget.sessionId !== session?.id || replyJump.current === replyTarget
+      || paging || historyAttempt.current) return;
+    replyJump.current = replyTarget;
+    setMissingReplySession(null);
+    const generation = sessionGenerationRef.current;
+    void Promise.resolve(jumpToMessage(replyTarget.messageId, true, true)).then(located => {
+      if (replyJump.current !== replyTarget || !isCurrentSessionGeneration(replyTarget.sessionId, generation)) return;
+      if (!located) setMissingReplySession(replyTarget.sessionId);
+      onReplyNavigationFinished?.(replyTarget);
+    });
+  }, [replyTarget, session?.id, historyAction, paging, jumpToMessage, onReplyNavigationFinished]);
   useLayoutEffect(() => {
     preserveReadingWindowRef.current = preserveReadingWindow;
     return () => { preserveReadingWindowRef.current = null; };
@@ -2121,6 +2138,10 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
     <main className="main-with-nav">
       <div className="chat-area">
         <ChatHeader onToggleWorkbench={onToggleWorkbench} workbenchOpen={workbenchOpen} />
+        {missingReplySession && missingReplySession === session?.id && <aside className="workspace-route-notice" role="status">
+          <span>暂时无法定位通知对应的回复，可以查看当前对话。</span>
+          <button type="button" aria-label="关闭回复定位提示" onClick={() => setMissingReplySession(null)}>×</button>
+        </aside>}
         {routeNotice && routeNotice.workspaceId === activeWorkspaceId && <aside className="workspace-route-notice" role="status"><span>{routeNotice.error || <>当前位于 <strong>{routeNotice.name}</strong> 项目，使用它独立的上下文。</>}</span><button type="button" onClick={() => { void useWorkspacesStore.getState().openWorkspace(routeNotice.sourceWorkspaceId).catch(() => setRouteNotice(current => current ? { ...current, error: '暂时无法返回日常，请重试；项目任务未取消。' } : null)); }}>返回日常，项目任务继续</button><button type="button" aria-label="关闭切换提示" onClick={() => setRouteNotice(null)}>×</button></aside>}
         {routingBusy && <aside className="workspace-route-notice" role="status"><span>正在确认这条请求的项目归属，尚未开始执行。</span><button type="button" onClick={() => { routingRequest.current = null; setRoutingBusy(false); }}>取消判断</button></aside>}
         {routingDecision && routingDecision.sessionId === session?.id && routingDecision.inputToken === useMessagesStore.getState().inputToken && <aside className="workspace-route-notice workspace-route-choice" role="status">

@@ -85,6 +85,50 @@ fn startup_uses_owned_execution_once_and_does_not_replay_on_manual_relaunch() {
     );
 }
 
+#[test]
+fn restore_automation_schedule_leaves_startup_unarmed_until_next_login() {
+    let state = setup();
+    let Admission::Started(ticket) = admit(&state, "script", Origin::Manual, 15, &|| {}).unwrap()
+    else {
+        panic!("expected a running receipt");
+    };
+    let run_id = ticket.run_id.clone();
+    drop(ticket);
+    record_uncertain_owned_dispatch(&state, "script", &run_id, 16).unwrap();
+    {
+        let conn = state.db.lock().unwrap();
+        conn.execute("UPDATE automations SET trigger_kind='once',trigger_value='2099-01-01T08:00:00Z' WHERE id='script'", []).unwrap();
+    }
+    assert!(restore_automation_schedule_impl(&state, "script", &run_id).is_err());
+    {
+        let conn = state.db.lock().unwrap();
+        conn.execute("UPDATE automations SET trigger_kind='startup',trigger_value='登录 Windows 后' WHERE id='script'", []).unwrap();
+    }
+    assert!(restore_automation_schedule_impl(&state, "script", &run_id).is_err());
+    {
+        let conn = state.db.lock().unwrap();
+        conn.execute("INSERT OR REPLACE INTO settings(key,value,updated_at) VALUES ('autostart_enabled','true',1),('autostart_launch_args',?1,1)", [crate::commands::settings::AUTOSTART_ARGUMENT]).unwrap();
+    }
+    restore_automation_schedule_impl(&state, "script", &run_id).unwrap();
+    assert_eq!(next(&state), None);
+    assert_eq!(owner(&state), None);
+    {
+        let mut conn = state.db.lock().unwrap();
+        prepare_startup_automations(&mut conn, false, 20).unwrap();
+    }
+    assert!(!execute(&state, Origin::Scheduled, 20).unwrap());
+    {
+        let mut conn = state.db.lock().unwrap();
+        prepare_startup_automations(&mut conn, true, 25).unwrap();
+    }
+    assert!(execute(&state, Origin::Scheduled, 25).unwrap());
+    let runs = get_automation_runs_impl(&state, "script").unwrap();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].status, "completed");
+    assert_eq!(runs[1].status, "attention_required");
+    assert!(runs[1].owner_reviewed_at.is_some());
+}
+
 fn execute(state: &AppState, origin: Origin<'_>, now: i64) -> Result<bool, String> {
     run(state, "script", origin, now, &|| {}, &completed)
 }

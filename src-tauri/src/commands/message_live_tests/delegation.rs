@@ -18,7 +18,7 @@ use crate::agent::{
         CleanupStatus as ResourceCleanupStatus, ResourceBindingRepository, ResourceKind,
     },
     shared_db::SharedDb,
-    tool::{ToolCall, ToolHandler},
+    tool::{ToolCall, ToolCancellation, ToolExecutionContext, ToolHandler},
     ToolRegistry,
 };
 use rusqlite::OptionalExtension;
@@ -625,13 +625,14 @@ pub(super) async fn verify_candidate(
         // Explicit approval inside the disposable fixture, through the exact Main
         // control handler. No native UI or model-driven Main approval is implied.
         for (call_id, repeated) in [("approved-once", false), ("approval-replay", true)] {
-            let result = tools.execute(
+            let result = tools.execute_with_context(
                 &ToolCall::new(
                     "materialize_delegated_change".into(),
                     serde_json::json!({"delivery_id":delivery}),
                 ),
                 call_id,
                 &workspace,
+                &ToolExecutionContext::new(call_id, ToolCancellation::new()).for_confirmation(None),
             );
             assert!(
                 result.result.success,

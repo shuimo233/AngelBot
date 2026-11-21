@@ -85,6 +85,7 @@ export function NotificationsSettings() {
       <div className="settings-rows" role="group" aria-label="通知类型" aria-busy={isLoading || isSaving}>
         <ToggleField
           label="后台回复完成"
+          description="离开原对话或桌面窗口失去焦点时，提醒有新回复。"
           checked={settings.chat_reply}
           disabled={disabled}
           onChange={(checked) => updateChannel('chat_reply', checked)}

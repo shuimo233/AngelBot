@@ -2,9 +2,9 @@ import { invoke } from '$lib/invoke';
 
 export interface Automation { id:string; title:string; prompt:string; triggerKind:string; triggerValue:string; enabled:boolean; permissionSummary:string; executorKind:string; workspaceId?:string; scriptPath?:string; scriptArgs:string[]; workingDir?:string; timeoutSeconds:number; nextRunAt?:number; lastRunAt?:number; }
 export type AutomationNotificationStatus = 'unconfirmed' | 'requested' | 'muted' | 'unavailable';
-export interface AutomationRunSummary { id:string; status:string; summary:string; exitCode?:number|null; startedAt:number; stopControl?:'available'|'requested'; notificationStatus?: AutomationNotificationStatus; }
+export interface AutomationRunSummary { id:string; status:string; summary:string; exitCode?:number|null; startedAt:number; stopControl?:'available'|'requested'; notificationStatus?: AutomationNotificationStatus; ownerReviewedAt?:number; }
 export interface AutomationRun extends AutomationRunSummary { output:string; }
-export interface AutomationDashboardItem extends Automation { latestRun:AutomationRunSummary|null; lastSkippedAt:number|null; }
+export interface AutomationDashboardItem extends Automation { latestRun:AutomationRunSummary|null; lastSkippedAt:number|null; scheduleRecoveryRunId?:string; }
 export interface AutomationRunRequest { automationId: string; runId: string; }
 export interface AutomationDashboard { items: AutomationDashboardItem[]; acceptedRequests: AutomationRunRequest[]; }
 export const getAutomationDashboard = (pendingRequests: AutomationRunRequest[] = []) =>
@@ -43,6 +43,8 @@ export type ManualAutomationStart = { status: 'accepted' } | { status: 'rejected
 export const runAutomationNow = (id: string, runId: string) =>
   invoke<ManualAutomationStart>('run_automation_now', { id, runId });
 export const stopAutomationRun = (automationId:string, runId:string) => invoke<void>('stop_automation_run',{id:automationId,runId});
+export const restoreAutomationSchedule = (id: string, runId: string) =>
+  invoke<void>('restore_automation_schedule', { id, runId });
 /** Explicit scan command; periodic scans are owned by the desktop host. */
 export const runDueAutomations = () => invoke<number>('run_due_automations');
 export const getAutomationRuns = (automationId:string) => invoke<AutomationRun[]>('get_automation_runs',{automationId});

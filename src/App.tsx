@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState, type DragEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useState, type DragEvent } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { DESKTOP_PET_OPEN_CHAT } from '$lib/commands/desktop-pet';
 import { isTauriRuntime } from '$lib/invoke';
+import { listenForChatReplyActivation, reportVisibleChatSession, type ChatReplyTarget } from '$lib/chat-reply-notification';
 import { Sidebar } from './components/Sidebar';
 import { SidebarToggleIcon } from './components/SidebarToggleIcon';
 import { ChatArea } from './components/ChatArea';
@@ -14,6 +15,7 @@ import { SettingsModal } from './components/Settings';
 import { CommandPalette } from './components/CommandPalette';
 import type { SettingsPage } from './components/Settings/types';
 import { useNavigationStore } from './stores/navigation';
+import { useSessionsStore } from './stores/sessions';
 import { useSettingsStore } from './stores/settings';
 import { useWorkspacesStore } from './stores/workspaces';
 import { initializeTheme, useThemeStore } from './stores/theme';
@@ -46,6 +48,7 @@ export default function App() {
   const currentPage = useNavigationStore((s) => s.currentPage);
   const workspaces = useWorkspacesStore((s) => s.workspaces);
   const activeWorkspaceId = useWorkspacesStore((s) => s.activeWorkspaceId);
+  const activeSessionId = useSessionsStore((s) => s.activeSessionId);
   const dark = useThemeStore((s) => s.resolvedTheme === 'dark');
   const toggleTheme = useThemeStore((s) => s.toggleTheme);
   const layout = useThemeStore((s) => s.layout);
@@ -55,6 +58,7 @@ export default function App() {
   const [workbenchOpen, setWorkbenchOpen] = useState(false);
   const [workbenchRequest, setWorkbenchRequest] = useState<{ view: WorkspaceView; revision: number } | null>(null);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [replyTarget, setReplyTarget] = useState<ChatReplyTarget | null>(null);
   const [fileLocator, setFileLocator] = useState<{
     path: string;
     revision: number;
@@ -77,6 +81,9 @@ export default function App() {
     setWorkbenchOpen(false);
     setWorkbenchRequest(null);
     setFileLocator(null);
+  }, []);
+  const finishReplyNavigation = useCallback((target: ChatReplyTarget) => {
+    setReplyTarget(current => current === target ? null : current);
   }, []);
   const focusWorkbenchToggle = useCallback(() => {
     window.requestAnimationFrame(() =>
@@ -108,6 +115,52 @@ export default function App() {
 
   useEffect(() => initializeTheme(), []);
   useEffect(() => initializeAppearance(), []);
+  const visibleChatSession = currentPage === 'chat' && !settingsOpen && !commandPaletteOpen ? activeSessionId : null;
+  useLayoutEffect(() => {
+    if (!isTauriRuntime()) return;
+    const report = () => {
+      const sessionId = document.visibilityState === 'hidden' ? null : visibleChatSession;
+      void reportVisibleChatSession(sessionId).catch(() => {});
+    };
+    report();
+    document.addEventListener('visibilitychange', report);
+    return () => document.removeEventListener('visibilitychange', report);
+  }, [visibleChatSession]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    let generation = 0;
+    void listenForChatReplyActivation(async target => {
+      if (disposed) return;
+      const request = ++generation;
+      const { openWorkspace } = useWorkspacesStore.getState();
+      const page = useNavigationStore.getState().currentPage;
+      try {
+        const opened = await openWorkspace(target.workspaceId, target.sessionId);
+        if (disposed || request !== generation || !opened || useNavigationStore.getState().currentPage !== page) return;
+        setSettingsOpen(false);
+        setCommandPaletteOpen(false);
+        setSidebarOpen(false);
+        closeWorkbench();
+        useNavigationStore.getState().setPage('chat');
+        setReplyTarget(target);
+      } catch {
+        // The native callback has already restored the window if the workspace is gone.
+      }
+    }).then(stop => {
+      if (disposed) stop();
+      else unlisten = stop;
+    }).catch(() => {});
+    return () => { disposed = true; unlisten?.(); };
+  }, [closeWorkbench]);
+
+  useEffect(() => {
+    setReplyTarget(current => current && (currentPage !== 'chat' || current.workspaceId !== activeWorkspaceId
+      || current.sessionId !== activeSessionId) ? null : current);
+  }, [activeWorkspaceId, activeSessionId, currentPage]);
+
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let disposed = false;
@@ -246,7 +299,9 @@ export default function App() {
       )}
       {currentPage === 'chat' ? (
         <ChatArea workbenchOpen={workbenchOpen} onToggleWorkbench={workbenchAvailable ? toggleWorkbench : undefined}
-          onOpenWorkbenchView={workbenchAvailable ? openWorkbenchView : undefined} />
+          onOpenWorkbenchView={workbenchAvailable ? openWorkbenchView : undefined}
+          replyTarget={replyTarget?.workspaceId === activeWorkspaceId && replyTarget.sessionId === activeSessionId ? replyTarget : null}
+          onReplyNavigationFinished={finishReplyNavigation} />
       ) : (
         <div className="main-with-nav">
           <RuntimeHealthNotice />

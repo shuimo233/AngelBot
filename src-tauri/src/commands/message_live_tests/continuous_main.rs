@@ -2503,6 +2503,196 @@ async fn main_task_preferences_survive_reopen_without_replaying_source_history()
     assert_eq!(std::fs::read_dir(directory).unwrap().count(), 0);
 }
 
+#[tokio::test]
+async fn daily_main_reopen_recalls_current_paraphrased_preference() {
+    use crate::agent::adaptive_constraints::record_explicit_preference;
+
+    const OLD: &str = "工作日的随手清单记在牛皮纸册。";
+    const CURRENT: &str = "今后工作日的待办事项改用青瓷方格卡记录。";
+    const CAMPING: &str = "周末露营的随手清单记在橘色便签。";
+    const QUESTION: &str =
+        "我现在上班那几天的随手清单放哪儿来着？查查我以前说的约定，只说放在哪儿。";
+    const UNKNOWN: &str = "我之前说过要用什么颜色的窗帘吗？";
+    const SOURCE_ONLY: &str = "OWNED-ARCHIVE-ONLY-3Z9";
+
+    struct RecallFixture {
+        args: Value,
+        first_frame: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for RecallFixture {
+        fn name(&self) -> &str {
+            "owned-daily-recall-fixture"
+        }
+
+        async fn chat(
+            &self,
+            messages: &[crate::llm::Message],
+            tools: Option<&[ToolSchema]>,
+            _: Option<&ThinkingSettings>,
+        ) -> Result<LlmResponse, String> {
+            assert!(messages.iter().all(|m| !m.content.contains(SOURCE_ONLY)));
+            if !self.first_frame.swap(true, Ordering::SeqCst) {
+                let recall = tools
+                    .unwrap()
+                    .iter()
+                    .find(|tool| tool.name == "recall_memories")
+                    .expect("Daily Main must expose its normal recall tool");
+                assert!(recall.parameters["properties"]["alternatives"].is_object());
+                assert!(messages.iter().all(|m| !m.content.contains(CURRENT)));
+                assert_eq!(messages.iter().filter(|m| m.role == "user").count(), 1);
+                return Ok(LlmResponse::ToolCalls {
+                    calls: vec![crate::llm::ToolCall {
+                        id: "daily-recall".into(),
+                        name: recall.name.clone(),
+                        arguments: self.args.clone(),
+                    }],
+                    text: None,
+                    stop_reason: crate::llm::StopReason::ToolUse,
+                });
+            }
+            let result = &messages
+                .iter()
+                .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("daily-recall"))
+                .expect("the model continuation must receive the real tool result")
+                .content;
+            let answer = result
+                .lines()
+                .filter(|line| line.starts_with("[habit:"))
+                .find_map(|line| {
+                    line.contains(CURRENT)
+                        .then_some("青瓷方格卡")
+                        .or_else(|| line.contains(OLD).then_some("牛皮纸册"))
+                })
+                .unwrap_or("还没查到相关约定。");
+            Ok(LlmResponse::Text {
+                text: answer.into(),
+                stop_reason: crate::llm::StopReason::EndTurn,
+            })
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let snapshot = root.path().join("daily-source.db");
+    let state = preference_test_state(&snapshot);
+    {
+        let conn = state.db.lock().unwrap();
+        crate::commands::workspace::ensure_personal_workspace(&conn).unwrap();
+        let yesterday = Utc::now().timestamp() - 86_400;
+        conn.execute("INSERT INTO sessions(id,title,created_at,updated_at) VALUES('daily-recall-source','Earlier chat',?1,?1)", [yesterday]).unwrap();
+        let quotes = [
+            "随手清单中每项前画一枚圆圈。",
+            "随手清单沿用横版。",
+            "随手清单安排三行空白。",
+            CAMPING,
+            OLD,
+            CURRENT,
+        ];
+        for (index, quote) in quotes
+            .into_iter()
+            .map(str::to_owned)
+            .chain((0..16).map(|i| format!("介绍合成主题{i}时使用平实语气。")))
+            .enumerate()
+        {
+            let id = format!("daily-recall-source-{index}");
+            let archived = format!("{quote}\n{SOURCE_ONLY}");
+            conn.execute("INSERT INTO messages(id,session_id,role,content,created_at) VALUES(?1,'daily-recall-source','user',?2,?3)",params![id,archived,yesterday+index as i64]).unwrap();
+            assert!(
+                record_explicit_preference(&conn, "daily-recall-source", &id, &quote, &quote)
+                    .unwrap()
+            );
+        }
+    }
+    drop(state);
+
+    for (case, question, args, expected) in [
+        ("literal", QUESTION, json!({"query":"随手清单"}), "牛皮纸册"),
+        (
+            "reformulated",
+            QUESTION,
+            json!({"query":"随手清单","alternatives":["待办事项"]}),
+            "青瓷方格卡",
+        ),
+        (
+            "unrelated",
+            UNKNOWN,
+            json!({"query":"窗帘颜色","alternatives":["布帘色调"]}),
+            "还没查到相关约定。",
+        ),
+    ] {
+        let database = root.path().join(format!("{case}.db"));
+        std::fs::copy(&snapshot, &database).unwrap();
+        let reopened = preference_test_state(&database);
+        let daily = crate::commands::workspace::get_workspaces_impl(&reopened)
+            .unwrap()
+            .into_iter()
+            .find(|workspace| workspace.kind == "personal")
+            .unwrap();
+        let session = daily.active_session_id;
+        let request = serde_json::from_value(json!({
+            "sessionId":session,"role":"user","content":question,
+            "preferences":{"useLongTermMemory":true,"evolutionEnabled":true}
+        }))
+        .unwrap();
+        let reply = main_turn_with_review(
+            &reopened,
+            None,
+            &session,
+            request,
+            Box::new(RecallFixture {
+                args,
+                first_frame: AtomicBool::new(false),
+            }),
+            &crate::llm::ProviderConfig::default(),
+            Some(HistoryProbe::ProductionWorking),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply.content, expected, "{case}");
+        let conn = reopened.db.lock().unwrap();
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM task_runs WHERE id=?1 AND session_id=?2",
+                params![reply.id, session],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "completed", "{case}");
+        let mut steps = conn
+            .prepare("SELECT tool_name,tool_output,success FROM agent_steps WHERE session_id=?1")
+            .unwrap();
+        let steps = steps
+            .query_map([&session], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let [(name, output, true)] = steps.as_slice() else {
+            panic!("{case}: expected exactly one successful recall, got {steps:?}");
+        };
+        assert_eq!(name, "recall_memories", "{case}");
+        assert_eq!(output.contains(CURRENT), case == "reformulated", "{output}");
+        assert_eq!(output.contains(OLD), case != "unrelated", "{output}");
+        assert!(output.contains(CAMPING), "{output}");
+        if case == "unrelated" {
+            assert!(output.contains("部分字面匹配"), "{output}");
+        }
+        assert_eq!(
+            output.matches("[habit:").count(),
+            if case == "unrelated" { 1 } else { 5 },
+            "{output}"
+        );
+    }
+}
+
 const PERSONA_CHAT: &str = "今天有点累，陪我聊一句。";
 const PERSONA_CHAT_REPLY: &str = "慢一点也可以，我陪着你。风会慢慢吹。";
 const PERSONA_TASK: &str =

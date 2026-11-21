@@ -219,6 +219,16 @@ describe('workspace store', () => {
     expect(openWorkspaceMock).toHaveBeenCalledTimes(2);
   });
 
+  it('keeps the current conversation when a notification points to a replaced Main', async () => {
+    useWorkspacesStore.setState({ workspaces: [personal, project], activeWorkspaceId: personal.id });
+    useSessionsStore.setState({ activeSessionId: personal.activeSessionId, activeSession: opened(personal).session });
+    openWorkspaceMock.mockResolvedValueOnce(opened(project));
+
+    expect(await useWorkspacesStore.getState().openWorkspace(project.id, 'superseded-main')).toBe(false);
+    expect(useWorkspacesStore.getState().activeWorkspaceId).toBe(personal.id);
+    expect(useSessionsStore.getState().activeSessionId).toBe(personal.activeSessionId);
+  });
+
   it('does not let an older catalogue refresh reselect a workspace after the user switched', async () => {
     const catalog = deferred<Workspace[]>();
     useWorkspacesStore.setState({ workspaces: [personal, project] });

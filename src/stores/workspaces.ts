@@ -33,7 +33,7 @@ interface WorkspaceState {
   lastError: string | null;
   loadWorkspaces: () => Promise<void>;
   /** False means the operation completed but a newer selection owns the UI. */
-  openWorkspace: (id: string) => Promise<boolean>;
+  openWorkspace: (id: string, expectedSessionId?: string) => Promise<boolean>;
   createProject: (path: string, name?: string) => Promise<boolean>;
 }
 
@@ -97,12 +97,13 @@ export const useWorkspacesStore = create<WorkspaceState>((set, get) => ({
       });
     }
   },
-  openWorkspace: async (id) => {
+  openWorkspace: async (id, expectedSessionId) => {
     const request = ++activationRequest;
     activationInFlight = true;
     try {
       const opened = await openWorkspace(id);
       if (request !== activationRequest) return false;
+      if (expectedSessionId && opened.session.id !== expectedSessionId) return false;
       activateOpenedSession(opened);
       set((state) => ({
         activeWorkspaceId: id,

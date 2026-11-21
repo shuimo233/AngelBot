@@ -68,7 +68,7 @@ pub(crate) fn register(
     registry.register(
         Tool::new(
             "materialize_delegated_change",
-            "Apply one reviewed delegated Change candidate to its canonical workspace. Use only after the independent Reviewer has passed and only for a delivery present in delegated_deliveries. Acceptance proves the reviewed commit was applied, not a content readback. If the user requests post-apply readback, use read_file; producer evidence describes the candidate, not a fresh canonical file read.",
+            "Ask the user to approve applying one reviewed delegated Change candidate to its canonical workspace. Use only after the independent Reviewer has passed and only for a delivery present in delegated_deliveries. Acceptance proves the reviewed commit was applied, not a content readback. If the user requests post-apply readback, use read_file; producer evidence describes the candidate, not a fresh canonical file read.",
             json!({
                 "type":"object", "additionalProperties":false,
                 "required":["delivery_id"],
@@ -210,16 +210,22 @@ struct MaterializeDelegatedChange {
 }
 
 impl ToolHandler for MaterializeDelegatedChange {
-    fn execute(&self, arguments: &Value, _: &std::path::Path) -> ToolResult {
-        self.execute_materialize(arguments)
+    fn execute(&self, _: &Value, _: &std::path::Path) -> ToolResult {
+        ToolResult::error(
+            self.name(),
+            "applying a reviewed change requires an exact user confirmation",
+        )
     }
 
     fn execute_with_context(
         &self,
         arguments: &Value,
-        _: &std::path::Path,
-        _: &ToolExecutionContext,
+        work_dir: &std::path::Path,
+        context: &ToolExecutionContext,
     ) -> ToolResult {
+        if !context.is_confirmation_approval() {
+            return self.execute(arguments, work_dir);
+        }
         self.execute_materialize(arguments)
     }
 
@@ -451,13 +457,26 @@ mod tests {
                 .unwrap()
                 .requires_confirmation
         );
-        let result = registry.execute(
-            &ToolCall::new(
-                "materialize_delegated_change".into(),
-                json!({"delivery_id":"delivery_a"}),
-            ),
+        let call = ToolCall::new(
+            "materialize_delegated_change".into(),
+            json!({"delivery_id":"delivery_a"}),
+        );
+        let context =
+            ToolExecutionContext::new("materialize-call", crate::agent::ToolCancellation::new());
+        let unapproved =
+            registry.execute_with_context(&call, "materialize-call", Path::new("."), &context);
+        assert!(!unapproved.result.success);
+        assert!(unapproved
+            .result
+            .content
+            .contains("exact user confirmation"));
+        assert!(calls.lock().unwrap().is_empty());
+
+        let result = registry.execute_with_context(
+            &call,
             "materialize-call",
             Path::new("."),
+            &context.for_confirmation(None),
         );
         assert!(!result.result.success);
         assert!(result

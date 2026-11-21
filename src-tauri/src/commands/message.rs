@@ -2527,6 +2527,7 @@ async fn send_message_after_run_admission(
     cancellation: ToolCancellation,
 ) -> Result<ForegroundMessageDispatch, String> {
     let now = Utc::now().timestamp();
+    let notify_chat_reply = req.role == "user" && user_turn != ForegroundUserTurn::Preserve;
     // Normal send: caller (send_message) supplies `user_message_id`, which becomes
     // both the persisted user message id and the assistant reply's parent_id.
     // Continuations / edit-and-resend also supply it from outside. If absent
@@ -2766,7 +2767,16 @@ async fn send_message_after_run_admission(
     }
     .await;
     let dispatch = match result {
-        Ok(message) => Ok(ForegroundMessageDispatch::Completed(message)),
+        Ok(message) => {
+            if notify_chat_reply {
+                if let Some(app) = app {
+                    crate::commands::chat_reply_notification::notify_saved_reply(
+                        state, app, &message,
+                    );
+                }
+            }
+            Ok(ForegroundMessageDispatch::Completed(message))
+        }
         Err(error) => {
             // Only a newly promoted provisional reply needs a notification.
             // The coordinator may already have saved and notified this turn.

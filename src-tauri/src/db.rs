@@ -258,6 +258,10 @@ const MIGRATIONS: &[(i32, &str)] = &[
     ),
     (86, include_str!("migrations/086_delegation_executor.sql")),
     (87, include_str!("migrations/087_composer_drafts.sql")),
+    (
+        88,
+        include_str!("migrations/088_automation_owner_review.sql"),
+    ),
 ];
 
 /// Short human-readable description for each migration version, used in
@@ -351,6 +355,7 @@ const MIGRATION_DESCRIPTIONS: &[&str] = &[
     "optional provider-reported cache and reasoning usage",
     "executor selection for delegated tasks",
     "local text drafts for conversation composers",
+    "owner review of unknown automation outcomes",
 ];
 
 /// Read an integer setting, returning `default` if the key is missing or unparseable.
@@ -892,6 +897,9 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         } else if *version == 86 && delegations_has_column(conn, "executor") {
             // A restored catalog can retain the column without the migration
             // journal. Do not reset an already-authorized executor to default.
+            String::new()
+        } else if *version == 88 && automation_runs_has_column(conn, "owner_reviewed_at") {
+            // Repairing the journal must preserve acknowledgement evidence.
             String::new()
         } else {
             (*sql).to_owned()

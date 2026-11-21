@@ -135,6 +135,30 @@ fn format_recall_rows(rows: &[RecallRow]) -> String {
         .join("\n")
 }
 
+/// A full page of literal hits can consist entirely of old terminology.
+/// Use at most one slot for a distinct, original user statement matching a
+/// supplied reformulation. Ignore partial-character matches and keep the
+/// best original hit even when the caller asks for a single result.
+fn crowded_preference_candidate(
+    db: &Connection,
+    query: &str,
+    hints: &[String],
+    direct: &[RecallRow],
+) -> Result<Option<RecallRow>, String> {
+    let primary = query.trim().to_lowercase();
+    let hints: Vec<_> = hints
+        .iter()
+        .map(|h| h.trim().to_lowercase())
+        .filter(|hint| hint != &primary && hint.chars().any(char::is_alphanumeric))
+        .collect();
+    if hints.is_empty() {
+        return Ok(None);
+    }
+    let newest = crate::agent::adaptive_constraints::newest_quoted_preference(db, &hints)?
+        .map(RecallRow::from);
+    Ok(newest.filter(|row| !direct.contains(row)))
+}
+
 impl ToolHandler for RecallMemoriesHandler {
     fn name(&self) -> &str {
         "recall_memories"
@@ -195,13 +219,24 @@ impl ToolHandler for RecallMemoriesHandler {
                 Ok(found) => found,
                 Err(e) => return ToolResult::error("recall_memories", e),
             };
-        let direct_count = rows.len();
+        let mut direct_count = rows.len();
         let mut expanded = false;
         // A factual hit should not prevent checking a supplied topic hint
         // against original explicit preferences. Keep ordinary fact expansion
         // on its existing path.
         let facts_only_hit = !rows.is_empty() && rows.iter().all(|r| r.preference.is_none());
-        if (!facts_only_hit || include_preferences)
+        if rows.len() == limit && limit > 1 && include_preferences && !args.alternatives.is_empty()
+        {
+            match crowded_preference_candidate(&db, &args.query, &args.alternatives, &rows) {
+                Ok(Some(candidate)) => {
+                    direct_count -= 1;
+                    rows[direct_count] = candidate;
+                    expanded = true;
+                }
+                Ok(None) => {}
+                Err(error) => return ToolResult::error("recall_memories", error),
+            }
+        } else if (!facts_only_hit || include_preferences)
             && rows.len() < limit
             && !args.alternatives.is_empty()
         {
@@ -666,6 +701,57 @@ mod tests {
             category: "preference".into(),
             importance: 8,
         }
+    }
+
+    #[test]
+    fn full_recall_page_can_surface_a_next_day_correction_without_guessing_a_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.sqlite3");
+        unsafe { crate::vector_store::load_extension_globally() };
+        {
+            let source = Connection::open(&path).unwrap();
+            crate::db::migrate(&source).unwrap();
+            source.execute("INSERT INTO sessions(id,title,created_at,updated_at) VALUES('weekly','weekly',1,1)", []).unwrap();
+            let now = chrono::Utc::now().timestamp();
+            for (id, days_ago, quote) in [
+                ("old", 5, "周报草稿请发到项目群。"),
+                ("second", 4, "周报末尾请留出问题栏。"),
+                ("change", 1, "以后每周简报只给小林过目。"),
+                ("other", 0, "午餐简报每天发布在食堂。"),
+            ] {
+                source.execute("INSERT INTO messages(id,session_id,role,content,created_at) VALUES(?1,'weekly','user',?2,?3)", params![id, quote, now - days_ago * 86400]).unwrap();
+                assert!(
+                    crate::agent::adaptive_constraints::record_explicit_preference(
+                        &source, "weekly", id, quote, quote
+                    )
+                    .unwrap()
+                );
+            }
+        }
+        let db = Arc::new(Mutex::new(Connection::open(path).unwrap()));
+        let mut registry = ToolRegistry::empty();
+        register(&mut registry, db);
+        let lookup = |q| call(&registry, "recall_memories", q);
+        let plain = lookup(serde_json::json!({"query":"周报", "limit":2}));
+        assert_eq!(plain.content.matches("[habit:").count(), 2);
+        assert!(!plain.content.contains("小林"));
+        let alternate =
+            lookup(serde_json::json!({"query":"周报", "alternatives":["每周 简报"], "limit":2}));
+        assert!(
+            alternate.success && alternate.content.contains("每周简报只给小林过目"),
+            "{}",
+            alternate.content
+        );
+        assert!(alternate.content.contains("周报") && !alternate.content.contains("食堂"));
+        assert_eq!(alternate.content.matches("[habit:").count(), 2);
+        assert!(alternate.content.contains("补查候选"));
+        let no_match =
+            lookup(serde_json::json!({"query":"周报", "alternatives":["食堂 车票"], "limit":2}));
+        assert_eq!(plain.content, no_match.content);
+        let single =
+            lookup(serde_json::json!({"query":"周报", "alternatives":["每周 简报"], "limit":1}));
+        assert_eq!(single.content.matches("[habit:").count(), 1);
+        assert!(single.content.contains("周报") && !single.content.contains("小林"));
     }
 
     #[test]

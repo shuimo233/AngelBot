@@ -163,6 +163,7 @@ dependencies = [
  "tauri-plugin-updater",
  "tauri-plugin-wdio",
  "tauri-plugin-wdio-webdriver",
+ "tauri-winrt-notification",
  "tempfile",
  "thiserror 1.0.69",
  "tiny_http",

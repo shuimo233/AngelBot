@@ -489,24 +489,20 @@ fn send_notification_with(
 pub fn get_notification_settings(
     state: tauri::State<'_, AppState>,
 ) -> Result<NotificationSettings, String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    let json: String = conn
-        .query_row(
-            "SELECT value FROM settings WHERE key = 'notification_settings'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or_else(|_| "{}".to_string());
-    if json == "{}" {
-        return Ok(NotificationSettings::default());
-    }
-    serde_json::from_str(&json).map_err(|e| format!("Failed to parse notification settings: {}", e))
+    get_notification_settings_impl(&state)
 }
 
 /// Save notification channel settings
 #[tauri::command]
 pub fn save_notification_settings(
     state: tauri::State<'_, AppState>,
+    settings: NotificationSettings,
+) -> Result<(), String> {
+    save_notification_settings_impl(&state, settings)
+}
+
+pub(crate) fn save_notification_settings_impl(
+    state: &AppState,
     settings: NotificationSettings,
 ) -> Result<(), String> {
     let now = Utc::now().timestamp();
@@ -540,8 +536,7 @@ pub(crate) fn send_notification_channel_impl(
     title: String,
     body: String,
 ) -> Result<bool, String> {
-    let settings = get_notification_settings_internal(state)?;
-    send_notification_with(&settings, &channel, &title, &body, |title, body| {
+    request_notification_with(state, &channel, &title, &body, |title, body| {
         app_handle
             .notification()
             .builder()
@@ -552,19 +547,33 @@ pub(crate) fn send_notification_channel_impl(
     })
 }
 
-/// Internal helper: read notification settings without going through the command
-fn get_notification_settings_internal(state: &AppState) -> Result<NotificationSettings, String> {
+pub(crate) fn request_notification_with(
+    state: &AppState,
+    channel: &str,
+    title: &str,
+    body: &str,
+    show: impl FnOnce(&str, &str) -> Result<(), String>,
+) -> Result<bool, String> {
+    let settings = get_notification_settings_impl(state)?;
+    send_notification_with(&settings, channel, title, body, show)
+}
+
+pub(crate) fn get_notification_settings_impl(
+    state: &AppState,
+) -> Result<NotificationSettings, String> {
+    use rusqlite::OptionalExtension as _;
     let conn = state.db.lock().map_err(|e| e.to_string())?;
-    let json: String = conn
+    let json: Option<String> = conn
         .query_row(
             "SELECT value FROM settings WHERE key = 'notification_settings'",
             [],
             |r| r.get(0),
         )
-        .unwrap_or_else(|_| "{}".to_string());
-    if json == "{}" {
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let Some(json) = json else {
         return Ok(NotificationSettings::default());
-    }
+    };
     serde_json::from_str(&json).map_err(|e| format!("Failed to parse notification settings: {}", e))
 }
 

@@ -498,3 +498,150 @@ fn expired_disabled_maa_receipt_is_not_replayed_and_explicit_retry_keeps_its_evi
     );
     set_automation_enabled_impl(&fixture.state, &automation.id, true).unwrap();
 }
+
+#[test]
+fn restore_automation_schedule_keeps_unknown_maa_evidence_and_waits_for_future_slot() {
+    let fixture = Fixture::new();
+    let automation = fixture.create(false);
+    let ticket = fixture.ticket(&automation.id, 10);
+    let run_id = ticket.run_id.clone();
+    finish(&fixture, ticket, "attention_required");
+    {
+        let conn = fixture.state.db.lock().unwrap();
+        conn.execute_batch(
+            "ALTER TABLE automation_runs DROP COLUMN owner_reviewed_at;
+             DELETE FROM migration_log WHERE version=88;
+             UPDATE settings SET value='87' WHERE key='schema_version';",
+        )
+        .unwrap();
+        crate::db::migrate(&conn).unwrap();
+    }
+    let before = get_automation_runs_impl(&fixture.state, &automation.id)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let dashboard = get_automation_dashboard_impl(&fixture.state).unwrap();
+    assert_eq!(
+        dashboard.items[0].schedule_recovery_run_id.as_deref(),
+        Some(run_id.as_str())
+    );
+    assert!(!dashboard.items[0].automation.enabled);
+    assert!(set_automation_enabled_impl(&fixture.state, &automation.id, true).is_err());
+
+    let now = Utc::now().timestamp();
+    restore_automation_schedule_impl(&fixture.state, &automation.id, &run_id).unwrap();
+    let dashboard = get_automation_dashboard_impl(&fixture.state).unwrap();
+    let ready = &dashboard.items[0];
+    let due = ready.automation.next_run_at.unwrap();
+    let reviewed = ready
+        .latest_run
+        .as_ref()
+        .unwrap()
+        .owner_reviewed_at
+        .unwrap();
+    assert!(reviewed >= now);
+    assert!(due > reviewed);
+    assert_eq!(
+        Some(due),
+        next_run_at("schedule", &automation.trigger_value, reviewed)
+    );
+    assert!(ready.automation.enabled);
+    assert!(ready.schedule_recovery_run_id.is_none());
+    let runs = get_automation_runs_impl(&fixture.state, &automation.id).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].id, before.id);
+    assert_eq!(runs[0].status, "attention_required");
+    assert_eq!(runs[0].summary, before.summary);
+    assert_eq!(runs[0].exit_code, before.exit_code);
+    assert_eq!(runs[0].output, before.output);
+    assert_eq!(runs[0].started_at, before.started_at);
+    assert_eq!(runs[0].owner_reviewed_at, Some(reviewed));
+    {
+        let conn = fixture.state.db.lock().unwrap();
+        conn.execute_batch(
+            "DELETE FROM migration_log WHERE version=88;
+             UPDATE settings SET value='87' WHERE key='schema_version';",
+        )
+        .unwrap();
+        crate::db::migrate(&conn).unwrap();
+    }
+    assert_eq!(
+        get_automation_runs_impl(&fixture.state, &automation.id).unwrap()[0].owner_reviewed_at,
+        Some(reviewed)
+    );
+    assert_eq!(
+        run_due_automations_impl(&fixture.state, due - 1).unwrap(),
+        0
+    );
+    assert_eq!(
+        claim_due_automations(&mut fixture.state.db.lock().unwrap(), due)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        get_automation_runs_impl(&fixture.state, &automation.id)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(restore_automation_schedule_impl(&fixture.state, &automation.id, &run_id).is_err());
+}
+
+#[test]
+fn restore_automation_schedule_rejects_wrong_live_and_superseded_receipts() {
+    let fixture = Fixture::new();
+    let automation = fixture.create(false);
+    let other = fixture.create(false);
+    let ticket = fixture.ticket(&automation.id, 10);
+    let run_id = ticket.run_id.clone();
+    assert!(restore_automation_schedule_impl(&fixture.state, &automation.id, &run_id).is_err());
+    record_uncertain_owned_dispatch(&fixture.state, &automation.id, &run_id, 11).unwrap();
+    assert!(restore_automation_schedule_impl(&fixture.state, &automation.id, &run_id).is_err());
+    drop(ticket);
+    assert!(restore_automation_schedule_impl(&fixture.state, &other.id, &run_id).is_err());
+    assert!(restore_automation_schedule_impl(&fixture.state, &automation.id, "missing").is_err());
+
+    // Abort the second write to ensure acknowledgement rolls back with scheduling.
+    fixture
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TEMP TRIGGER deny_restore BEFORE UPDATE OF enabled ON automations
+         WHEN NEW.enabled=1 BEGIN SELECT RAISE(ABORT,'fixture write failure'); END;",
+        )
+        .unwrap();
+    assert!(restore_automation_schedule_impl(&fixture.state, &automation.id, &run_id).is_err());
+    assert_eq!(
+        get_automation_runs_impl(&fixture.state, &automation.id).unwrap()[0].owner_reviewed_at,
+        None
+    );
+    fixture
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER deny_restore")
+        .unwrap();
+
+    let retry = fixture.ticket(&automation.id, 12);
+    finish(&fixture, retry, "completed");
+    assert!(restore_automation_schedule_impl(&fixture.state, &automation.id, &run_id).is_err());
+    // A delayed or legacy marker cannot supersede a later execution receipt.
+    fixture
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE automations SET schedule_claim_token=?2 WHERE id=?1",
+            params![automation.id, run_id],
+        )
+        .unwrap();
+    assert!(restore_automation_schedule_impl(&fixture.state, &automation.id, &run_id).is_err());
+    let runs = get_automation_runs_impl(&fixture.state, &automation.id).unwrap();
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().all(|run| run.owner_reviewed_at.is_none()));
+}

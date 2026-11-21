@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { createAutomation, createMaaAutomation, deleteAutomation, getAutomationDashboard, runAutomationNow, setAutomationEnabled, stopAutomationRun, type Automation, type AutomationDashboardItem, type AutomationRunRequest, type AutomationRunSummary } from '$lib/commands/automation';
+import { createAutomation, createMaaAutomation, deleteAutomation, getAutomationDashboard, restoreAutomationSchedule, runAutomationNow, setAutomationEnabled, stopAutomationRun, type Automation, type AutomationDashboardItem, type AutomationRunRequest, type AutomationRunSummary } from '$lib/commands/automation';
 import { getDesktopTrustedApps, type TrustedDesktopApp } from '$lib/commands/desktop';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { getAutostart, setAutostart } from '$lib/commands/settings';
@@ -80,7 +80,7 @@ function statusPresentation(item: Automation, latestRun?: AutomationRunSummary |
     const outcome = automationOutcome(item.executorKind, latestRun);
     const local = item.executorKind === 'script' || item.executorKind === 'maa';
     let schedule = { scheduleLabel: '下次执行', scheduleValue: nextTrigger(item) };
-    if (local && latestRun.status === 'attention_required' && !item.enabled) {
+    if (local && latestRun.status === 'attention_required' && latestRun.ownerReviewedAt == null && !item.enabled) {
       schedule = { scheduleLabel: '后续定时', scheduleValue: '已暂停，不会自动重试' };
     } else if (isReminder && latestRun.status === 'completed') {
       schedule = { scheduleLabel: '提醒触发时间', scheduleValue: formatTime(latestRun.startedAt) };
@@ -549,7 +549,8 @@ export function AutomationPage() {
           const unconfirmedRun = !pendingRun && awaitingManualReceipt;
           const localBusy = localAutomation && (!!activeLocalRun || pendingRun);
           const activeAgentRun = !!activeAgentReceipt;
-          const unresolvedLocalRun = localAutomation && latestRun?.status === 'attention_required';
+          const unresolvedLocalRun = localAutomation && latestRun?.status === 'attention_required' && latestRun.ownerReviewedAt == null;
+          const recoveryRunId = item.scheduleRecoveryRunId;
           const workspace = workspaces.find(candidate => candidate.id === item.workspaceId);
           const pausedAgent = item.executorKind === 'agent' && !item.enabled;
           const isReminder = item.executorKind === 'notification';
@@ -614,7 +615,16 @@ export function AutomationPage() {
               </summary>
               <div className="automation-card-body">
                 {item.executorKind === 'script' && item.scriptPath && <dl><div className="automation-execution-path"><dt>脚本副本</dt><dd><code>{item.scriptPath}</code></dd></div></dl>}
-                <AutomationHistory automationId={item.id} executorKind={item.executorKind} revision={`${latestRun?.id}:${latestRun?.status}:${latestRun?.stopControl}:${latestRun?.notificationStatus}:${item.lastSkippedAt}:${unconfirmedRun}`} />
+                <AutomationHistory
+                  automationId={item.id}
+                  executorKind={item.executorKind}
+                  revision={`${latestRun?.id}:${latestRun?.status}:${latestRun?.stopControl}:${latestRun?.notificationStatus}:${latestRun?.ownerReviewedAt}:${item.lastSkippedAt}:${unconfirmedRun}`}
+                  scheduleRecovery={recoveryRunId ? {
+                    runId: recoveryRunId,
+                    disabled: isBusy || localBusy || awaitingManualReceipt,
+                    confirm: () => void perform(item.id, () => restoreAutomationSchedule(item.id, recoveryRunId)),
+                  } : undefined}
+                />
                 <div className="automation-actions">
                   <button className="secondary automation-delete" type="button" disabled={isBusy || localBusy || pendingRun || unconfirmedRun} aria-label={`删除 ${item.title}`} onClick={() => void perform(item.id, () => deleteAutomation(item.id))}>删除任务</button>
                   {presentation.workspaceAction && workspace && item.workspaceId && <button type="button" className="secondary automation-open-result" aria-label={`前往 ${workspace.kind === 'personal' ? 'AngelBot 日常' : workspace.name} ${presentation.workspaceAction}`} onClick={() => void openOwningWorkspace(item.workspaceId!)}>{presentation.workspaceAction}</button>}

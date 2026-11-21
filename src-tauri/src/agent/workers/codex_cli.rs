@@ -171,6 +171,12 @@ fn static_loopback_proxy(server: &str, bypass: &str) -> Option<CliProxy> {
 
 #[cfg(windows)]
 fn desktop_proxy() -> Option<CliProxy> {
+    // Offline desktop protocol tests use an owned CLI fixture and never query
+    // the logged-in user's WinHTTP configuration.
+    #[cfg(all(test, feature = "desktop-e2e"))]
+    if std::env::var("ANGELBOT_DESKTOP_E2E").as_deref() == Ok("1") {
+        return None;
+    }
     use windows_sys::Win32::{
         Foundation::GlobalFree,
         Networking::WinHttp::{

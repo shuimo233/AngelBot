@@ -134,9 +134,36 @@ pub(super) fn requires_attention(conn: &Connection, id: &str) -> Result<bool, St
     .map_err(|error| error.to_string())
 }
 
+pub(super) fn schedule_recovery_trigger(
+    conn: &Connection,
+    id: &str,
+    run_id: &str,
+) -> Result<Option<(String, String)>, String> {
+    let trigger = conn
+        .query_row(
+            "SELECT a.trigger_kind,a.trigger_value
+             FROM automations a JOIN automation_runs run
+               ON run.id=a.schedule_claim_token AND run.automation_id=a.id
+             WHERE a.id=?1 AND run.id=?2 AND a.executor_kind IN ('script','maa')
+               AND a.trigger_kind IN ('schedule','startup') AND a.enabled=0 AND a.next_run_at IS NULL
+               AND run.status='attention_required' AND run.finished_at IS NOT NULL
+               AND run.owner_reviewed_at IS NULL
+               AND NOT EXISTS(SELECT 1 FROM automation_runs other WHERE other.automation_id=a.id
+                              AND (other.status='running' OR (other.rowid>run.rowid AND other.status!='skipped')))",
+            params![id, run_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    if trigger.is_some() && owner_is_live(&database_identity(conn), id)? {
+        return Ok(None);
+    }
+    Ok(trigger)
+}
+
 /// The bound covers the maximum supported owned-run timeout plus process-tree
 /// termination/drain slack. Expiry never proves that an external effect failed.
-/// Keep the expired receipt as the owner marker until an explicit manual retry.
+/// The expired receipt guards admission until the owner reviews it or explicitly retries.
 pub(super) fn recover_expired(
     transaction: &Transaction<'_>,
     now: i64,
@@ -171,7 +198,7 @@ pub(super) fn recover_expired(
         transaction
             .execute(
                 "UPDATE automation_runs SET status='attention_required',
-                 summary='上次受控执行结果无法确认；定时已暂停，请检查后明确重试',finished_at=?2
+                 summary='本次受控执行结果无法确认；请核对实际状态',finished_at=?2
                  WHERE id=?1 AND status='running'",
                 params![run_id, now],
             )
@@ -215,7 +242,7 @@ pub(super) fn recover_expired(
         }
         transaction.execute(
             "INSERT INTO automation_runs(id,automation_id,status,summary,started_at,finished_at)
-             VALUES(?1,?2,'attention_required','旧执行领取结果无法确认；请检查后明确重试',?3,?4)",
+             VALUES(?1,?2,'attention_required','旧执行领取结果无法确认；请核对实际状态',?3,?4)",
             params![token, automation_id, claimed_at, now],
         ).map_err(|error| error.to_string())?;
         transaction.execute(
@@ -338,10 +365,7 @@ pub(super) fn admit(
             return if origin == Origin::Scheduled {
                 Ok(Admission::NotDue)
             } else {
-                Err(
-                    "上次受控执行结果无法确认；已暂停定时，请检查后再次明确点击立即运行重试"
-                        .to_string(),
-                )
+                Err("上次受控执行结果无法确认；已暂停后续计划，请先核对实际状态".to_string())
             };
         }
         if origin == Origin::Scheduled

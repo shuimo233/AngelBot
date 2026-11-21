@@ -149,6 +149,24 @@ describe('ChatArea', () => {
     );
   });
 
+  it('locates the saved reply named by a notification outside the latest transcript page', async () => {
+    const session = makeSession('session-1', 'Project Main');
+    useSessionsStore.setState({ sessions: [session], activeSession: session, activeSessionId: session.id });
+    const rows: Message[] = Array.from({ length: 100 }, (_, index) => ({
+      id: `saved-${index}`, sessionId: session.id, role: 'assistant', content: `已保存回复 ${index}`, createdAt: index,
+    }));
+    vi.spyOn(messageCommands, 'getMessages').mockResolvedValue(rows);
+    const target = { workspaceId: 'project', sessionId: session.id, messageId: 'saved-2' };
+    const located = vi.fn();
+    const { container } = render(<ChatArea replyTarget={target} onReplyNavigationFinished={located} />);
+
+    await waitFor(() => expect(located).toHaveBeenCalledOnce());
+    expect(located).toHaveBeenCalledWith(target);
+    expect(messageCommands.getMessagePage).toHaveBeenNthCalledWith(1, session.id, undefined);
+    expect(messageCommands.getMessagePage).toHaveBeenNthCalledWith(2, session.id, { aroundId: 'saved-2' });
+    expect(container.querySelector('[data-conversation-message-id="saved-2"]')).toBeInTheDocument();
+  });
+
   it('keeps a locally failed live confirmation retryable instead of marking the action complete', () => {
     const blocks: LiveBlock[] = [{
       kind: 'tool_call',
