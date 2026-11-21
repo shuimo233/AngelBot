@@ -43,9 +43,12 @@ QueryVariants = Annotated[
     )),
 ]
 INSTRUCTIONS = """Memory Bridge stores source-backed records in one configured namespace.
-Start a task with memory_context.
-Use communication_preferences to adapt the answer quietly, for example its length,
-language or level of detail. The current request takes precedence. When the user
+Get memory_context when starting a task, and reuse applicable context during the conversation.
+Use communication_preferences quietly for length, language and how much back-and-forth
+the user wants. If routine choices were delegated, use a reasonable default within
+the current request. Ask only when the missing choice materially changes the result
+and the conversation or an available authorized lookup cannot resolve it.
+For questions or drafts, give the useful answer now. The current request takes precedence. When the user
 explicitly asks for an ongoing communication habit, save their words as evidence
 and use memory_save_communication_preference with that evidence.
 Keep one habit per record. A request about this answer applies only to this answer.
@@ -126,8 +129,9 @@ def create_server(db_path: str | Path, workspace: str) -> MCPServer:
     ) -> dict[str, Any]:
         """Remember how the user explicitly wants future replies written, even on unrelated topics.
 
-        Use for lasting requests about language, length, tone or answer structure. First
-        append the user's words as evidence. Pick one stable key per habit. Task scope
+        Use for lasting requests about language, tone, format or when to ask the user.
+        A preference like "choose routine details yourself" guides conversation only.
+        First append the user's words as evidence. Pick one stable key per habit. Task scope
         needs a scope_id. For a one-time request, just adapt the current reply.
         To change a saved habit, correct its existing record_id with memory_write.
         """
@@ -244,7 +248,9 @@ def create_server(db_path: str | Path, workspace: str) -> MCPServer:
         Search mode accepts alternative keyword groups for the same question.
         Resume mode selects current task states and decisions independent of query words and variants.
         Supply the known task_id to include records scoped to that task.
-        Use communication_preferences even on new topics. Current requests override saved habits.
+        Apply communication_preferences quietly, including how the user wants routine
+        choices handled. Reuse them until the task or preference changes. The current
+        request and the host's action permissions take precedence.
         Check coverage before describing which constraints apply.
         The character budget counts complete records.
         """

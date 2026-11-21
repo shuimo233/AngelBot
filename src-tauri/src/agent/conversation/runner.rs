@@ -4006,7 +4006,7 @@ impl AgentRunner {
                                     record_private_message(&mut messages, transcript, LlmMessage {
                                         role: "tool".to_string(),
                                         content: format!(
-                                            "ConfirmationRequired: {} Ask the user to approve or reject this action before proceeding.",
+                                            "ConfirmationRequired: {} Pending in the host approval card. Wait for its decision.",
                                             output
                                         ),
                                         tool_calls: None,

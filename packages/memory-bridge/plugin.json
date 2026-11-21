@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "angelbot-memory-bridge",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Remember project decisions, task state, and how the user prefers to communicate. Trace each record to its source.",
   "license": "MIT",
   "keywords": ["memory", "mcp"],

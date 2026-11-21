@@ -143,6 +143,10 @@ chat, add this reminder to its project or agent instructions.
 - **“Just for this one, walk me through it.”** Give a detailed answer for this turn.
   The saved preference still applies next time. If the user changes the standing preference,
   correct the existing record. If “change that” could refer to two decisions, ask which one.
+- **“Choose the routine details yourself.”** This can be a standing communication
+  preference. For example, pick a layout for a requested draft and show it. If the
+  user asked to send it and two recipients fit, check the conversation first and
+  ask which recipient only if it is still unclear. The host handles any required approval.
 - **“Where did we agree to send our write-up?”** The client can pass up to four short
   alternative phrasings or keyword groups in `query_variants` alongside the user's query.
   Search runs locally on words in stored records. The default broad mode also returns partial
