@@ -51,25 +51,9 @@
 .app-shell[data-layout='B'] .sidebar-settings { flex: none; justify-content: center; width: 44px; padding: 0; }
 .app-shell[data-layout='B'] .sidebar-feedback:not(:empty) { position: fixed; left: 92px; bottom: 16px; z-index: 450; width: min(360px, calc(100vw - 108px)); padding: 14px; border: 1px solid var(--color-border-muted); border-radius: var(--radius-control); background: var(--ui-surface); box-shadow: var(--ui-shadow-dialog); }
 
-/* A keeps a quiet list; B gives the same tasks a time-led reading order. */
-.app-shell[data-layout='B'] .automation-card-summary { grid-template-columns: minmax(116px, 150px) minmax(0, 1fr) auto; }
-.app-shell[data-layout='B'] .automation-card-meta { display: contents; }
-.app-shell[data-layout='B'] .automation-card-meta > p + p::before { content: none; }
-.app-shell[data-layout='B'] .automation-trigger { grid-column: 1; grid-row: 1; font-size: 14px; color: var(--color-text-secondary); }
-.app-shell[data-layout='B'] .automation-card-title { grid-column: 2; grid-row: 1; }
-.app-shell[data-layout='B'] .automation-path { grid-column: 2; grid-row: 2; }
-.app-shell[data-layout='B'] .automation-card-status { grid-column: 3; grid-row: 1 / span 2; }
-
 @media (max-width: 1050px) {
   .app-shell[data-layout='B'].app-shell--workbench { grid-template-areas: 'sidebar main'; grid-template-columns: 76px minmax(0, 1fr); }
 }
 @media (max-width: 959px) {
   .app-shell[data-layout='B'].app-shell--workbench .sidebar { grid-area: sidebar; }
-}
-@media (max-width: 720px) {
-  .app-shell[data-layout='B'] .automation-card-summary { grid-template-columns: minmax(0, 1fr) auto; }
-  .app-shell[data-layout='B'] .automation-trigger { grid-row: 2; }
-  .app-shell[data-layout='B'] .automation-card-title { grid-column: 1; }
-  .app-shell[data-layout='B'] .automation-path { grid-column: 1; grid-row: 3; }
-  .app-shell[data-layout='B'] .automation-card-status { grid-column: 2; grid-row: 1 / span 3; }
 }

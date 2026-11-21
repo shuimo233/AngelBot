@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { RightPanel } from '.';
@@ -513,10 +513,14 @@ describe('RightPanel file workbench', () => {
     render(<RightPanel workspaceView="activity" onClose={onClose} />);
 
     const user = userEvent.setup();
-    await user.click(await screen.findByText('事项回看'));
-    expect(screen.getByText(/已完成 ·/)).toBeVisible();
+    const summary = await screen.findByRole('region', { name: '事项回看' });
+    expect(summary).toHaveTextContent('已完成 1');
+    await user.click(within(summary).getByRole('button', { name: '查看事项' }));
+    const dialog = screen.getByRole('dialog', { name: '事项记录' });
+    expect(within(dialog).getByText(/已完成 ·/)).toBeVisible();
     expect(getWorkspaceAutomationOverview).toHaveBeenCalledWith('workspace-1');
-    await user.click(screen.getByRole('button', { name: '查看 旧自动化记录 的任务详情' }));
+    await user.click(within(dialog).getByRole('button', { name: '查看 旧自动化记录 的任务详情' }));
+    expect(screen.queryByRole('dialog', { name: '事项记录' })).not.toBeInTheDocument();
     expect(useNavigationStore.getState().automationTarget).toMatchObject({ automationId: 'ended-automation', workspaceId: 'workspace-1' });
     await user.click(await screen.findByRole('button', { name: '回到对话' }));
     expect(onClose).toHaveBeenCalledTimes(1);

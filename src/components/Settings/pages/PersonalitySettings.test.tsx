@@ -151,15 +151,13 @@ describe('PersonalitySettings', () => {
     expect(useSettingsStore.getState().profile.characterCard).toBe(characterCard);
     expect(localStorage.getItem('angelbot_profile')).toBeNull();
     expect(screen.queryByLabelText(/头像/i)).not.toBeInTheDocument();
-    expect(screen.queryByRole('slider', { name: '无趣 — 幽默' })).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '显示滑杆' })).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.getByRole('slider', { name: '无趣 — 幽默' })).toBeVisible();
     expect(screen.getByText('已导入角色卡')).toBeVisible();
     expect(matchPersonalityDirection).not.toHaveBeenCalled();
 
     await user.clear(screen.getByLabelText('相处方式'));
     await user.type(screen.getByLabelText('相处方式'), '自然一点，先说结论');
     expect(screen.getByLabelText('系统提示')).toBeVisible();
-    await user.click(screen.getByRole('button', { name: '显示滑杆' }));
     expect(screen.getByRole('slider', { name: '聚焦卡点 — 循序渐进' })).toHaveValue('5');
     const humor = screen.getByRole('slider', { name: '无趣 — 幽默' });
     expect(humor).toHaveValue('4');
@@ -176,10 +174,7 @@ describe('PersonalitySettings', () => {
       traits: { ...defaultTraits, humor: 2 }, characterCard, greeting: '欢迎回来', personaNotes: '喜欢星空与热茶',
     });
     expect(screen.getByLabelText('人设补充')).toHaveValue('喜欢星空与热茶');
-    await user.click(screen.getByRole('button', { name: '显示滑杆' }));
     expect(screen.getByRole('slider', { name: '无趣 — 幽默' })).toHaveValue('2');
-    await user.click(screen.getByRole('button', { name: '收起滑杆' }));
-    expect(screen.queryByRole('slider', { name: '无趣 — 幽默' })).not.toBeInTheDocument();
   });
 
   it('separates saved dialogue settings from edits and appends a starter only to the draft', async () => {
@@ -299,7 +294,10 @@ describe('PersonalitySettings', () => {
         scenario: '{{char}}与{{user}}在图书馆。', first_mes: '欢迎回来，{{user}}。',
         system_prompt: 'CARDSYS_ONLY_ARCHIVE', post_history_instructions: 'CARDPOST_ONLY_ARCHIVE',
         mes_example: '<START>\n{{char}}: 你好', alternate_greetings: ['你好呀'],
-        character_book: { entries: [{ keys: ['地图'], content: '世界书条目' }] }, extensions: { sample: '保留原文' },
+        character_book: { entries: [
+          { keys: ['地图'], content: '世界书条目' },
+          { name: '另一条', content: '未选的世界书背景' },
+        ] }, extensions: { sample: '保留原文' },
       };
       const file = new File([], 'xingxi.json', { type: 'application/json' });
       Object.assign(file, { text: async () => JSON.stringify({ spec: 'chara_card_v3', spec_version: '3.0', data }) });
@@ -315,9 +313,26 @@ describe('PersonalitySettings', () => {
       expect(within(preview).getByLabelText('预览场景')).toHaveProperty('readOnly', true);
       expect(preview).toHaveTextContent('保存后作为对话背景，不执行世界书规则或写入个人记忆');
       expect(within(preview).getByLabelText('预览人设补充')).toHaveValue('');
-      await user.click(within(preview).getByText(/从随卡世界书挑选内容/));
-      await user.click(within(preview).getByRole('checkbox', { name: '条目 1' }));
-      await user.click(within(preview).getByRole('button', { name: '将所选文字加入人设补充' }));
+      const chooser = within(preview).getByRole('button', { name: /从随卡世界书挑选内容/ });
+      chooser.focus();
+      await user.keyboard('{Enter}');
+      let book = within(await screen.findByRole('dialog', { name: '从随卡世界书挑选内容' }));
+      await waitFor(() => expect(book.getByRole('searchbox')).toHaveFocus());
+      await user.keyboard('{Escape}');
+      expect(chooser).toHaveFocus();
+      await user.click(chooser);
+      book = within(await screen.findByRole('dialog', { name: '从随卡世界书挑选内容' }));
+      const original = () => book.getByRole('region', { name: '世界书原文' });
+      expect(original()).toHaveTextContent('世界书条目');
+      await user.click(book.getByRole('button', { name: '查看原文：另一条' }));
+      expect(original()).toHaveTextContent('未选的世界书背景');
+      expect(book.getByRole('checkbox', { name: '另一条' })).not.toBeChecked();
+      await user.click(book.getByRole('checkbox', { name: '条目 1' }));
+      await user.type(book.getByRole('searchbox'), '未选的世界书背景');
+      expect(book.queryByRole('checkbox', { name: '条目 1' })).not.toBeInTheDocument();
+      expect(book.getByRole('status')).toHaveTextContent('匹配 1 条 · 已选 1 条');
+      await user.click(book.getByRole('button', { name: '将所选文字加入人设补充' }));
+      expect(chooser).toHaveFocus();
       expect(within(preview).getByLabelText('预览人设补充')).toHaveValue('条目 1：\n世界书条目');
       expect(useSettingsStore.getState().profile).toBe(before);
       expect(localStorage.getItem('angelbot_profile')).toBeNull();

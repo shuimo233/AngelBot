@@ -2785,15 +2785,61 @@
   .project-network-approval-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .project-network-approval-revoke { align-self: flex-start; }
 }
+.persona-notes-editor { display: grid; gap: var(--ui-space-2); }
+.persona-notes-editor > .ui-button { justify-self: start; max-width: 100%; white-space: normal; }
 .persona-notes-label { display: grid; gap: 8px; font-size: 14px; }
-.persona-notes-label textarea, .persona-notes-source input[type='search'] { box-sizing: border-box; width: 100%; padding: 10px 12px; border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-bg); color: var(--color-text); font: inherit; line-height: 1.7; }
+.persona-notes-label textarea { box-sizing: border-box; width: 100%; padding: 10px 12px; border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-bg); color: var(--color-text); font: inherit; line-height: 1.7; }
 .persona-notes-label textarea { resize: vertical; min-height: 140px; }
-.persona-notes-source { margin-top: 16px; }
-.persona-notes-source > summary { cursor: pointer; padding-block: 8px; }
-.persona-notes-options { display: grid; gap: 12px; max-height: 360px; overflow: auto; margin-top: 12px; }
-.persona-notes-options > div { padding: 12px; border: 1px solid var(--color-border-muted); border-radius: var(--radius-control); }
-.persona-notes-options label { display: flex; align-items: start; gap: 8px; overflow-wrap: anywhere; }
-.persona-notes-options details { padding-top: 8px; color: var(--color-text-secondary); font-size: 13px; }
-.persona-notes-options summary { cursor: pointer; }
-.persona-notes-options pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; color: var(--color-text); }
-.persona-notes-pagination { display: flex; flex-wrap: wrap; align-items: center; gap: var(--ui-space-2); margin-block: var(--ui-space-2); color: var(--color-text-secondary); font-size: 13px; }
+.persona-notes-dialog { --settings-font-caption: var(--ui-size-sm); width: min(760px, 100%); }
+.persona-notes-dialog > .personality-note { margin-block: var(--ui-space-2); }
+.persona-notes-dialog > .ui-input { width: 100%; }
+.persona-notes-browser {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  gap: var(--ui-space-3);
+  margin-top: var(--ui-space-3);
+}
+.persona-notes-options,
+.persona-notes-original {
+  max-height: min(42dvh, 360px);
+  overflow: auto;
+  padding: var(--ui-space-2);
+  border: 1px solid var(--color-border-muted);
+  border-radius: var(--radius-control);
+}
+.persona-notes-options > div {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: var(--ui-space-2);
+}
+.persona-notes-options .ui-button {
+  justify-content: flex-start;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.persona-notes-options .ui-button[aria-pressed='true'] {
+  color: var(--ui-accent-text);
+  background: var(--ui-accent-soft);
+}
+.persona-notes-original h4 { margin: 0 0 var(--ui-space-2); overflow-wrap: anywhere; }
+.persona-notes-original pre {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+}
+.persona-notes-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ui-space-2);
+  margin-top: var(--ui-space-2);
+}
+.persona-notes-actions > .ui-button { white-space: normal; }
+
+@media (max-width: 600px) {
+  .persona-notes-browser { grid-template-columns: minmax(0, 1fr); }
+  .persona-notes-options, .persona-notes-original { max-height: min(24dvh, 240px); }
+}

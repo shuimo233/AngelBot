@@ -2,10 +2,6 @@
   gap: var(--ui-space-2);
 }
 
-.model-connection-settings .model-setup-disclosure {
-  justify-self: start;
-}
-
 .model-connection-settings .model-connection-overview {
   display: block;
   padding: 0;
@@ -23,15 +19,7 @@
 }
 
 .model-test-panel .model-test-action { min-width: unset; }
-.model-connection-settings > .model-guided-actions { padding: 0; }
-.model-guided-actions > .model-test-panel { border-block-start: 0; }
 .model-test-commands { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: var(--ui-space-2); }
-.model-simple-setup { gap: var(--ui-space-3); }
-.model-simple-setup .model-basic-fields > .settings-section-header { display: none; }
-.model-simple-setup .model-basic-fields .model-panel { padding-inline: 0; padding-block: 0; border: 0; background: transparent; }
-.model-simple-setup .model-provider-grid { grid-template-columns: minmax(0, 1fr); }
-.model-simple-setup > .model-guided-actions { border: 0; border-block-start: 1px solid var(--color-border-muted); border-radius: 0; background: transparent; }
-.model-simple-setup > .model-guided-actions > .model-test-panel { padding-inline: 0; }
 
 .model-connection-identity {
   display: flex;
@@ -82,6 +70,15 @@
   min-width: 0;
 }
 
+.model-generation-dialog { --settings-font-ui: var(--ui-size-base); }
+
+.model-generation-dialog .model-field > .ui-input {
+  width: 100%;
+  min-width: 0;
+}
+
+.model-generation-dialog > .ui-button { margin-top: var(--ui-space-4); }
+
 .model-connection-settings .model-field-inline > .ui-button {
   flex-shrink: 0;
 }
@@ -96,14 +93,6 @@
   align-items: center;
   gap: var(--ui-space-2) var(--ui-space-4);
   padding-block: var(--ui-space-3);
-}
-
-@container (width > 460px) {
-  .model-simple-setup .model-provider-grid > .model-field {
-    grid-template-columns: minmax(7rem, 0.43fr) minmax(0, 1fr);
-    align-items: center;
-    column-gap: var(--ui-space-4);
-  }
 }
 
 .model-field-copy {

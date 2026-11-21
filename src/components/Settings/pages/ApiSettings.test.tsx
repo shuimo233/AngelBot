@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { chatgptPlanStatus, chatgptPlanSignIn, chatgptPlanChangeAccount, chatgptPlanModels, chatgptPlanCancelSignIn, chatgptPlanDisconnect, testModelConnection, saveApiConfig } from '$lib/commands/settings';
@@ -50,33 +50,43 @@ describe('ApiSettings', () => {
     expect(screen.getByRole('button', { name: '测试连接' })).toBeEnabled();
   });
 
-  it('opens with just the necessary fields for first connection and allows opening details', async () => {
+  it('shows the fields needed to configure a first connection without opening a disclosure', async () => {
     const user = userEvent.setup();
     useSettingsStore.setState(state => ({ activeApiConfig: state.apiConfig }));
     render(<ApiSettings saveAction={<button type="button">保存</button>} />);
 
     expect(screen.getByLabelText('服务商')).toBeVisible();
     expect(screen.getByLabelText('API Key')).toHaveAccessibleDescription('密钥保存在系统凭据库。');
-    expect(screen.queryByLabelText('API 地址')).not.toBeInTheDocument();
-    expect(screen.queryByLabelText('模型标识')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '测试连接' })).toBeDisabled();
-    expect(screen.getByRole('region', { name: '连接测试' })).toContainElement(screen.getByRole('button', { name: '保存' }));
-    await user.click(screen.getByRole('button', { name: '高级选项' }));
     expect(screen.getByLabelText('API 地址')).toBeVisible();
     expect(screen.getByLabelText('模型标识')).toBeVisible();
+    expect(screen.getByRole('button', { name: '测试连接' })).toBeDisabled();
+    expect(screen.getByRole('region', { name: '连接测试' })).toContainElement(screen.getByRole('button', { name: '保存' }));
+    await user.selectOptions(screen.getByLabelText('服务商'), 'openai');
+    expect(screen.getByRole('combobox', { name: '协议' })).toBeEnabled();
+    expect(screen.getByRole('combobox', { name: '选择模型' })).toBeEnabled();
+    expect(screen.queryByRole('spinbutton', { name: '最大输出 Token' })).not.toBeInTheDocument();
     expect(saveApiConfig).not.toHaveBeenCalled();
   });
 
-  it('shows configured connection and generation fields without disclosure and keeps changes as drafts', async () => {
+  it('keeps connection fields visible and edits generation parameters in a keyboard-accessible draft dialog', async () => {
     const user = userEvent.setup();
     useSettingsStore.setState(state => ({ apiConfig: { ...state.apiConfig, hasApiKey: true, credentialSource: 'keychain' } }));
     render(<ApiSettings />);
     expect(screen.getByLabelText('模型标识')).toBeVisible();
-    expect(screen.getByRole('region', { name: '生成参数' })).toBeVisible();
     const endpoint = screen.getByLabelText('API 地址');
     expect(endpoint).toBeVisible();
     await user.type(endpoint, '/gateway');
     expect(endpoint).toHaveValue('https://api.anthropic.com/gateway');
+    const generation = screen.getByRole('button', { name: '生成参数' });
+    generation.focus();
+    await user.keyboard('{Enter}');
+    const dialog = await screen.findByRole('dialog', { name: '生成参数' });
+    fireEvent.change(within(dialog).getByRole('spinbutton', { name: '最大输出 Token' }), { target: { value: '8192' } });
+    await user.keyboard('{Escape}');
+    expect(dialog).not.toBeInTheDocument();
+    expect(generation).toHaveFocus();
+    expect(useSettingsStore.getState().apiConfig.maxTokens).toBe(8192);
+    expect(useSettingsStore.getState().activeApiConfig.maxTokens).toBe(4096);
     expect(saveApiConfig).not.toHaveBeenCalled();
   });
 

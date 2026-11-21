@@ -10,6 +10,7 @@ interface ConfirmDialogProps {
   cancelLabel?: string;
   danger?: boolean;
   loading?: boolean;
+  confirmDisabled?: boolean;
   /** 确认失败后显示在对话框内的错误信息 */
   error?: string | null;
   onConfirm: () => void;
@@ -28,6 +29,7 @@ export function ConfirmDialog({
   cancelLabel = '取消',
   danger,
   loading,
+  confirmDisabled,
   error,
   onConfirm,
   onCancel,
@@ -57,6 +59,7 @@ export function ConfirmDialog({
           className={danger ? 'btn btn-danger' : 'btn btn-primary'}
           onClick={onConfirm}
           busy={loading}
+          disabled={confirmDisabled}
         >
           {loading ? '处理中…' : confirmLabel}
         </Button>

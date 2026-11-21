@@ -7,7 +7,6 @@ import {
   providerProtocolLabel,
 } from '$lib/providers';
 import { toRustConfig, useSettingsStore } from '$stores/settings';
-import { getModelConfigReadiness } from '$lib/model-config';
 import type { ApiConfig, ApiProvider } from '$types';
 import { Button, Dialog, Input, Select, SelectField } from '../../../ui';
 import { SettingsSection } from '../components/SettingsSection';
@@ -39,12 +38,7 @@ function credentialSummary(config: ApiConfig, requiresKey: boolean): string {
 
 export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {}) {
   const { apiConfig, apiConfigLoaded, updateApiConfig, loadApiConfig } = useSettingsStore();
-  const [guidedSetup] = useState(() => {
-    const { activeApiConfig, apiConfigLoaded, apiConfigLoadError } = useSettingsStore.getState();
-    const initialConnection = getModelConfigReadiness(activeApiConfig, apiConfigLoaded, apiConfigLoadError);
-    return initialConnection.kind === 'needs-credentials' || initialConnection.kind === 'invalid';
-  });
-  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [generationOpen, setGenerationOpen] = useState(false);
   const [showApiKey, setShowApiKey] = useState(false);
   const [testState, setTestState] = useState<TestState>('idle');
   const [testError, setTestError] = useState('');
@@ -78,11 +72,8 @@ export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {
     : provider === 'azure' ? '使用 Azure 资源的 /openai/v1 端点。'
       : meta.isLocal ? '请先启动本地模型服务。' : undefined;
   const keyHint = environmentManaged ? `当前由环境变量 ${meta.envKey} 管理。`
-    : apiConfig.hasApiKey && !apiConfig.apiKey ? '留空保留现有密钥。' : undefined;
+    : apiConfig.hasApiKey && !apiConfig.apiKey ? '留空保留现有密钥。' : '密钥保存在系统凭据库。';
   const endpointRequired = meta.endpointMode === 'required';
-  const showConnectionDetails = !guidedSetup || showAdvanced;
-  const showEndpoint = showConnectionDetails || endpointRequired || meta.isLocal
-    || (!isPlan && Boolean(apiConfig.baseUrl && apiConfig.baseUrl !== meta.defaultBaseUrl));
   const missingModel = !apiConfig.model.trim();
   const missingEndpoint = endpointRequired && !apiConfig.baseUrl.trim();
   const planReady = Boolean(!apiConfig.planStatusError && planBusy !== 'checking'
@@ -287,9 +278,9 @@ export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {
   );
 
   return (
-    <div className={`model-connection-settings${guidedSetup && !showAdvanced && !isPlan ? ' model-simple-setup' : ''}`}>
-      {!guidedSetup && connectionOverview}
-      <SettingsSection title="连接方式" className="model-basic-fields">
+    <div className="model-connection-settings">
+      {connectionOverview}
+      <SettingsSection title="连接方式">
         <div className="model-panel model-field-grid model-provider-grid">
           <SelectField label="服务商" wrapperClassName="model-field" value={provider}
             onChange={(event) => handleProviderChange(event.target.value as ApiProvider)}>
@@ -310,7 +301,7 @@ export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {
               {provider === 'openai' ? <option value="chatgpt_plan">ChatGPT 套餐</option> : <option value="none">免认证（显式）</option>}
             </SelectField>
           )}
-          {(provider === 'custom' || (provider === 'openai' && showConnectionDetails)) && (
+          {(provider === 'custom' || provider === 'openai') && (
             <SelectField label="协议" wrapperClassName="model-field" value={apiConfig.protocol ?? 'openai_chat_completions'} disabled={isPlan}
               onChange={(event) => updateConnection({ protocol: event.target.value as ApiConfig['protocol'] })}>
               <option value="openai_chat_completions">OpenAI Chat Completions</option>
@@ -349,9 +340,9 @@ export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {
         </SettingsSection>
       )}
 
-      {(showEndpoint || authMode === 'api_key') && <SettingsSection title="连接信息" className="model-basic-fields">
+      <SettingsSection title="连接信息">
         <div className="model-panel model-credentials-panel">
-          {showEndpoint && <div className="model-field model-credential-row">
+          <div className="model-field model-credential-row">
             <div className="model-field-copy">
               <label htmlFor="model-api-endpoint">API 地址</label>
               {endpointHint && <small id="model-endpoint-help">{endpointHint}</small>}
@@ -372,13 +363,13 @@ export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {
                 </Button>
               )}
             </div>
-          </div>}
+          </div>
 
           {authMode === 'api_key' ? (
             <div className="model-field model-credential-row">
               <div className="model-field-copy">
                 <label htmlFor="model-api-key">API Key</label>
-                {(keyHint || guidedSetup) && <small id="model-key-help">{keyHint ?? '密钥保存在系统凭据库。'}</small>}
+                <small id="model-key-help">{keyHint}</small>
               </div>
               <div className="model-field-inline">
                 <Input
@@ -389,7 +380,7 @@ export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {
                   placeholder={apiConfig.hasApiKey ? '已设置' : '输入 API Key'}
                   disabled={environmentManaged}
                   autoComplete="off"
-                  aria-describedby={keyHint || guidedSetup ? 'model-key-help' : undefined}
+                  aria-describedby="model-key-help"
                 />
                 <Button
                   type="button"
@@ -405,9 +396,13 @@ export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {
             </div>
           ) : null}
         </div>
-      </SettingsSection>}
+      </SettingsSection>
 
-      {(showConnectionDetails || missingModel || (isPlan && planReady)) && <SettingsSection title="默认模型">
+      <SettingsSection title="默认模型" action={!isPlan && (
+        <Button variant="secondary" size="small" aria-haspopup="dialog" onClick={() => setGenerationOpen(true)}>
+          生成参数
+        </Button>
+      )}>
         <div className="model-panel model-field-grid">
           {(isPlan || models.length > 0) && (
             <label className="model-field">
@@ -442,18 +437,11 @@ export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {
             />
           </label>
         </div>
-      </SettingsSection>}
+      </SettingsSection>
 
-      {guidedSetup && <div className="model-panel model-guided-actions">{connectionActions}</div>}
-      {guidedSetup && (
-        <Button className="model-setup-disclosure" variant="ghost" aria-expanded={showAdvanced}
-          onClick={() => setShowAdvanced((value) => !value)}>
-          {showAdvanced ? '收起高级选项' : '高级选项'}
-        </Button>
-      )}
-
-      {!isPlan && showConnectionDetails && <SettingsSection title="生成参数">
-        <div className="model-panel model-field-grid">
+      {!isPlan && <Dialog open={generationOpen} title="生成参数" className="model-generation-dialog"
+        onClose={() => setGenerationOpen(false)}>
+        <div className="model-field-grid">
           <label className="model-field">
             <span>最大输出 Token</span>
             <Input
@@ -477,7 +465,8 @@ export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {
             />
           </label>
         </div>
-      </SettingsSection>}
+        <Button variant="secondary" onClick={() => setGenerationOpen(false)}>返回模型设置</Button>
+      </Dialog>}
     </div>
   );
 }

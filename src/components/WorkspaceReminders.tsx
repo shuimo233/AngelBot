@@ -1,8 +1,9 @@
-import { useId } from 'react';
+import { useId, useState } from 'react';
 import { automationExitCode, automationOutcome, delayedReminderPlannedAt } from '$lib/automation-outcome';
 import type { WorkspaceAutomationStatus } from '$lib/commands/automation';
 import { useNavigationStore } from '$stores/navigation';
 import { useWorkspaceAutomationOverview } from '$stores/workspaceAutomationOverview';
+import { Button, Dialog } from '../ui';
 import './WorkspaceReminders.css';
 
 const MAX_REMINDERS = 3;
@@ -94,15 +95,19 @@ function displayTime(timestamp: number, now: Date): string {
 
 export interface WorkspaceRemindersProps {
   workspaceId: string | null | undefined;
-  defaultOpen?: boolean;
   compact?: boolean;
 }
 
 /** Read-only automation recall for the one Main conversation; never schedules work. */
-export function WorkspaceReminders({ workspaceId, defaultOpen = false, compact = false }: WorkspaceRemindersProps) {
+export function WorkspaceReminders(props: WorkspaceRemindersProps) {
+  return <WorkspaceRemindersContent key={props.workspaceId} {...props} />;
+}
+
+function WorkspaceRemindersContent({ workspaceId, compact = false }: WorkspaceRemindersProps) {
   const { overview: currentSnapshot, failed: refreshFailed, refresh } = useWorkspaceAutomationOverview(workspaceId);
   const setPage = useNavigationStore((state) => state.setPage);
   const openAutomation = useNavigationStore((state) => state.openAutomation);
+  const [showDetails, setShowDetails] = useState(false);
   const headingId = useId();
 
   if (!workspaceId) return null;
@@ -137,100 +142,109 @@ export function WorkspaceReminders({ workspaceId, defaultOpen = false, compact =
       {summary}
     </button>;
   }
-  if (!pending.length && !triggered.length && !results.length && !refreshFailed && !currentSnapshot?.truncated) return null;
+  const hasRecords = pending.length > 0 || triggered.length > 0 || results.length > 0;
+  const refreshNotice = currentSnapshot ? '暂时无法刷新事项，保留上次读取的结果。' : '暂时无法读取事项，聊天仍可继续。';
 
   return (
-    <details key={workspaceId} className="workspace-reminders" open={defaultOpen}>
-      <summary className="workspace-reminders-summary">
-        <span id={headingId} className="workspace-reminders-title">事项回看</span>
-        <span className="workspace-reminders-counts">
-          {currentSnapshot ? <>待执行 {pending.length} · 今日已触发 {triggered.length}
+    <section className="workbench-record workspace-reminders" aria-labelledby={headingId}>
+      <div className="workbench-record__summary">
+        <h2 id={headingId} className="workbench-record__title">事项回看</h2>
+        {currentSnapshot && (
+          <p className="workbench-record__meta">
+            待执行 {pending.length} · 今日已触发 {triggered.length}
             {missedTodayCount > 0 && <> · 今日错过 {missedTodayCount} 项</>}
             {confirmationCount > 0 && <> · 待确认 {confirmationCount}</>}
             {attentionCount > 0 && <> · 需要处理 {attentionCount}</>}
             {runningCount > 0 && <> · 等待结果 {runningCount}</>}
+            {queuedCount > 0 && <> · 排队中 {queuedCount}</>}
             {verifyCount > 0 && <> · 待核对 {verifyCount}</>}
             {completedCount > 0 && <> · 已完成 {completedCount}</>}
             {refreshFailed && <> · 暂未更新</>}
-          </> : '暂时无法读取'}
-        </span>
-      </summary>
-      <div className="workspace-reminders-content" aria-labelledby={headingId}>
-        {refreshFailed && <p className="workspace-reminders-note" role="status">
-          暂时无法刷新事项{currentSnapshot ? '，以下保留上次读取的结果' : ''}；聊天仍可继续。
-        </p>}
-        {results.length > 0 && (
-          <section className="workspace-reminders-section" aria-label="运行结果">
-            <h3 className="messages-empty-section-title">运行结果</h3>
-            <ul className="messages-empty-list workspace-reminders-list workspace-reminders-results">
-              {results.slice(0, MAX_REMINDERS).map(({ item, run, outcome, skippedAt, missedAt, plannedAt }) => (
-                <li key={item.id}>
-                  <span className="messages-empty-item-name" title={item.title}>{item.title}</span>
-                  <div className="workspace-reminders-result-detail">
-                    {run && outcome && <>
-                      <span className={outcome.state === 'attention' ? 'workspace-reminders-attention' : 'messages-empty-item-meta'}>
-                        {outcome.label}{item.executorKind === 'script' && ['completed', 'failed'].includes(run.status) && run.exitCode != null ? ` · ${automationExitCode(run)}` : ''}
-                        {isValidTimestamp(run.startedAt) && ` · ${displayTime(run.startedAt, now)}`}
-                      </span>
-                      {isValidTimestamp(plannedAt) && <p className="workspace-reminders-note">原定 {displayTime(plannedAt, now)}</p>}
-                      {outcome.guidance && <p className="workspace-reminders-note">{outcome.guidance}</p>}
-                    </>}
-                    {skippedAt && <p className="workspace-reminders-note">
-                      {run ? '另有一次未启动' : '未启动'} · {displayTime(skippedAt, now)}
-                    </p>}
-                    {missedAt && <p className="workspace-reminders-note">已错过 · 原定 {displayTime(missedAt, now)}</p>}
-                  </div>
-                  <button type="button" onClick={() => openAutomation({
-                    automationId: item.id, workspaceId: item.workspaceId, showHistory: !outcome?.workspaceAction,
-                  })} aria-label={`查看 ${item.title} 的${outcome?.workspaceAction ? '任务详情' : '运行记录'}`}>
-                    {outcome?.workspaceAction ? '查看任务' : '查看记录'}
-                  </button>
-                </li>
-              ))}
-            </ul>
-            {results.length > MAX_REMINDERS && <p className="workspace-reminders-note">仅展示最近 {MAX_REMINDERS} 项结果，优先显示需要处理和等待结果的事项。</p>}
-          </section>
+          </p>
         )}
-        {pending.length > 0 && (
-          <section className="workspace-reminders-section" aria-label="待执行">
-            <h3 className="messages-empty-section-title">待执行</h3>
-            <ul className="messages-empty-list workspace-reminders-list">
-              {pending.slice(0, MAX_REMINDERS).map((item) => (
-                <li key={item.id}>
-                  <span className="messages-empty-item-name" title={item.title}>{item.title}</span>
-                  <span className="messages-empty-item-meta">
-                    {executorLabel(item)} · {displayTime(item.nextRunAt!, now)}
-                  </span>
-                </li>
-              ))}
-            </ul>
-            {pending.length > MAX_REMINDERS && <p className="workspace-reminders-note">仅显示最近 {MAX_REMINDERS} 条待执行事项</p>}
-          </section>
-        )}
-        {triggered.length > 0 && (
-          <section className="workspace-reminders-section" aria-label="今日已触发">
-            <h3 className="messages-empty-section-title">今日已触发</h3>
-            <ul className="messages-empty-list workspace-reminders-list">
-              {triggered.slice(0, MAX_REMINDERS).map((item) => (
-                <li key={item.id}>
-                  <span className="messages-empty-item-name" title={item.title}>{item.title}</span>
-                  <span className="messages-empty-item-meta">
-                    已触发 · {displayTime(item.lastRunAt!, now)}
-                  </span>
-                </li>
-              ))}
-            </ul>
-            <p className="workspace-reminders-note">
-              每项显示最近一次触发{triggered.length > MAX_REMINDERS ? `，仅展示最近 ${MAX_REMINDERS} 项` : ''}；不代表任务已完成或系统通知已送达。
-            </p>
-          </section>
-        )}
-        {currentSnapshot?.truncated && <p className="workspace-reminders-note">当前仅显示部分事项；完整记录请查看自动化页。</p>}
-        <div className="workspace-reminders-actions">
-          <button type="button" onClick={() => setPage('tasks')}>查看自动化页</button>
-          <button type="button" onClick={refresh}>刷新</button>
-        </div>
+        {refreshFailed && <p className="workspace-reminders-note" role={showDetails ? undefined : 'status'}>{refreshNotice}</p>}
       </div>
-    </details>
+      <div className="workbench-record__actions">
+        <Button size="small" aria-haspopup="dialog" onClick={() => setShowDetails(true)}>查看事项</Button>
+        <Button size="small" onClick={() => setPage('tasks')}>查看自动化页</Button>
+        <Button size="small" onClick={refresh}>刷新事项</Button>
+      </div>
+      <Dialog open={showDetails} title="事项记录" className="workbench-record-dialog"
+        onClose={() => setShowDetails(false)} initialFocusSelector=".workbench-record-dialog__close">
+        <Button size="small" className="workbench-record-dialog__close" onClick={() => setShowDetails(false)}>关闭</Button>
+        <div className="workbench-record-dialog__body workspace-reminders-content" tabIndex={0} role="region" aria-label="事项记录内容">
+          {refreshFailed && <p className="workspace-reminders-note" role="status">{refreshNotice}</p>}
+          {!hasRecords && currentSnapshot && !currentSnapshot.truncated && <p className="workspace-reminders-note">当前没有事项记录。</p>}
+          {results.length > 0 && (
+            <section className="workspace-reminders-section" aria-label="运行结果">
+              <h4>运行结果</h4>
+              <ul className="messages-empty-list workspace-reminders-list workspace-reminders-results">
+                {results.slice(0, MAX_REMINDERS).map(({ item, run, outcome, skippedAt, missedAt, plannedAt }) => (
+                  <li key={item.id}>
+                    <span className="messages-empty-item-name" title={item.title}>{item.title}</span>
+                    <div className="workspace-reminders-result-detail">
+                      {run && outcome && <>
+                        <span className={outcome.state === 'attention' ? 'workspace-reminders-attention' : 'messages-empty-item-meta'}>
+                          {outcome.label}{item.executorKind === 'script' && ['completed', 'failed'].includes(run.status) && run.exitCode != null ? ` · ${automationExitCode(run)}` : ''}
+                          {isValidTimestamp(run.startedAt) && ` · ${displayTime(run.startedAt, now)}`}
+                        </span>
+                        {isValidTimestamp(plannedAt) && <p className="workspace-reminders-note">原定 {displayTime(plannedAt, now)}</p>}
+                        {outcome.guidance && <p className="workspace-reminders-note">{outcome.guidance}</p>}
+                      </>}
+                      {skippedAt && <p className="workspace-reminders-note">
+                        {run ? '另有一次未启动' : '未启动'} · {displayTime(skippedAt, now)}
+                      </p>}
+                      {missedAt && <p className="workspace-reminders-note">已错过 · 原定 {displayTime(missedAt, now)}</p>}
+                    </div>
+                    <Button size="small" onClick={() => {
+                      setShowDetails(false);
+                      openAutomation({ automationId: item.id, workspaceId: item.workspaceId, showHistory: !outcome?.workspaceAction });
+                    }} aria-label={`查看 ${item.title} 的${outcome?.workspaceAction ? '任务详情' : '运行记录'}`}>
+                      {outcome?.workspaceAction ? '查看任务' : '查看记录'}
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+              {results.length > MAX_REMINDERS && <p className="workspace-reminders-note">仅展示最近 {MAX_REMINDERS} 项结果，优先显示需要处理和等待结果的事项。</p>}
+            </section>
+          )}
+          {pending.length > 0 && (
+            <section className="workspace-reminders-section" aria-label="待执行">
+              <h4>待执行</h4>
+              <ul className="messages-empty-list workspace-reminders-list">
+                {pending.slice(0, MAX_REMINDERS).map((item) => (
+                  <li key={item.id}>
+                    <span className="messages-empty-item-name" title={item.title}>{item.title}</span>
+                    <span className="messages-empty-item-meta">
+                      {executorLabel(item)} · {displayTime(item.nextRunAt!, now)}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+              {pending.length > MAX_REMINDERS && <p className="workspace-reminders-note">仅显示最近 {MAX_REMINDERS} 条待执行事项</p>}
+            </section>
+          )}
+          {triggered.length > 0 && (
+            <section className="workspace-reminders-section" aria-label="今日已触发">
+              <h4>今日已触发</h4>
+              <ul className="messages-empty-list workspace-reminders-list">
+                {triggered.slice(0, MAX_REMINDERS).map((item) => (
+                  <li key={item.id}>
+                    <span className="messages-empty-item-name" title={item.title}>{item.title}</span>
+                    <span className="messages-empty-item-meta">
+                      已触发 · {displayTime(item.lastRunAt!, now)}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+              <p className="workspace-reminders-note">
+                每项显示最近一次触发{triggered.length > MAX_REMINDERS ? `，仅展示最近 ${MAX_REMINDERS} 项` : ''}；不代表任务已完成或系统通知已送达。
+              </p>
+            </section>
+          )}
+          {currentSnapshot?.truncated && <p className="workspace-reminders-note">当前仅显示部分事项；完整记录请查看自动化页。</p>}
+        </div>
+      </Dialog>
+    </section>
   );
 }

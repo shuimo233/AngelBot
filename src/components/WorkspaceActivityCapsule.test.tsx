@@ -1,4 +1,5 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { WorkspaceActivityCapsule } from '$components/WorkspaceActivityCapsule';
 import * as workspaceActivityCommands from '$lib/commands/workspace-activity';
@@ -302,7 +303,7 @@ describe('WorkspaceActivityCapsule', () => {
     expect(screen.queryByRole('button', { name: /查看任务状态/ })).not.toBeInTheDocument();
   });
 
-  it('shows ordered file receipts from the completed chat and its approval continuations', () => {
+  it('shows a fixed file task summary and opens ordered receipts from completed approval continuations', async () => {
     useWorkspaceActivityStore.setState({
       projection: { workspaceId: 'workspace-1', cursor: 0, work: [], pendingDecisions: [], attention: null },
     });
@@ -328,8 +329,15 @@ describe('WorkspaceActivityCapsule', () => {
       { ...turn('other-project', undefined, 'completed', [unrelated], [receipt(unrelated)]), sessionId: 'another-session' },
     ] });
     render(<WorkspaceActivityCapsule mode="panel" />);
-    fireEvent.click(screen.getByText('最近完成的文件任务'));
-    const rows = screen.getAllByRole('listitem');
+    const user = userEvent.setup();
+    const summary = screen.getByRole('region', { name: '最近完成的文件任务' });
+    expect(within(summary).getByText('核算订单')).toBeVisible();
+    expect(within(summary).getByText('6 个文件步骤')).toBeVisible();
+    expect(screen.queryByRole('list', { name: '已记录的文件步骤' })).not.toBeInTheDocument();
+    const trigger = within(summary).getByRole('button', { name: '查看步骤' });
+    await user.click(trigger);
+    const dialog = screen.getByRole('dialog', { name: '文件步骤' });
+    const rows = within(dialog).getAllByRole('listitem');
     expect(rows).toHaveLength(6);
     for (const [index, label] of ['读取 orders.csv', '读取 rules.md', '写入 summary.json', '写入 summary.md', '读回 summary.md', '读回 summary.json'].entries()) {
       expect(rows[index]).toHaveTextContent(label);
@@ -338,6 +346,9 @@ describe('WorkspaceActivityCapsule', () => {
     expect(rows[3]).toHaveTextContent('批准后完成');
     expect(screen.queryByText(/PRIVATE_|another-project/)).not.toBeInTheDocument();
     expect(screen.queryByText('当前没有进行中的工作')).not.toBeInTheDocument();
+    await user.click(within(dialog).getByRole('button', { name: '关闭' }));
+    expect(screen.queryByRole('dialog', { name: '文件步骤' })).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
   });
 
   it('keeps known work visible during a background refresh and labels stale results on failure', () => {

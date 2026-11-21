@@ -1,6 +1,8 @@
+import { useId, useState } from 'react';
 import { authoritativeToolResultsByCallId } from '$lib/commands/agent-event';
 import { isResultUnknown } from '$lib/tool-action-result';
 import type { Message, ToolCall } from '$types';
+import { Button, Dialog } from '../ui';
 import { WorkspaceFileLink, workspaceFilePath } from './MessageMarkdown';
 import './CompletedFileTask.css';
 
@@ -108,14 +110,30 @@ export function latestCompletedFileTask(messages: readonly Message[], sessionId:
 }
 
 export function CompletedFileTask({ task }: { task: NonNullable<ReturnType<typeof latestCompletedFileTask>> }) {
+  const headingId = useId();
+  const [showSteps, setShowSteps] = useState(false);
+
   return (
-    <details className="workspace-completed-file-task">
-      <summary>最近完成的文件任务 <span>{task.total} 个文件步骤</span></summary>
-      {task.goal && <p className="workspace-completed-file-task__goal">{task.goal}</p>}
-      {task.total > task.steps.length && <p>显示最近 {task.steps.length} 个步骤</p>}
-      <ol aria-label="已记录的文件步骤">
-        {task.steps.map(step => <li key={step.id}><span>{step.action} <code>{step.path}</code></span><span>{step.status}</span></li>)}
-      </ol>
-    </details>
+    <section className="workbench-record" aria-labelledby={headingId}>
+      <div className="workbench-record__summary">
+        <h3 id={headingId} className="workbench-record__title">最近完成的文件任务</h3>
+        {task.goal && <p className="workspace-completed-file-task__goal" title={task.goal}>{task.goal}</p>}
+        <p className="workbench-record__meta">{task.total} 个文件步骤</p>
+      </div>
+      <div className="workbench-record__actions">
+        <Button size="small" aria-haspopup="dialog" onClick={() => setShowSteps(true)}>查看步骤</Button>
+      </div>
+      <Dialog open={showSteps} title="文件步骤" className="workbench-record-dialog"
+        onClose={() => setShowSteps(false)} initialFocusSelector=".workbench-record-dialog__close">
+        <Button size="small" className="workbench-record-dialog__close" onClick={() => setShowSteps(false)}>关闭</Button>
+        <div className="workbench-record-dialog__body workspace-completed-file-task__steps" tabIndex={0} role="region" aria-label="文件步骤内容">
+          {task.goal && <p className="workspace-completed-file-task__goal">{task.goal}</p>}
+          {task.total > task.steps.length && <p>显示最近 {task.steps.length} 个步骤</p>}
+          <ol aria-label="已记录的文件步骤">
+            {task.steps.map(step => <li key={step.id}><span>{step.action} <code>{step.path}</code></span><span>{step.status}</span></li>)}
+          </ol>
+        </div>
+      </Dialog>
+    </section>
   );
 }

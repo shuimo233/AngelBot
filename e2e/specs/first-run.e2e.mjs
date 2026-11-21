@@ -59,10 +59,12 @@ async function openAutomationRecall() {
   await browser.$('.workbench-tabs').$('button=任务').click();
   const recall = await browser.$('.right-panel .workspace-reminders');
   await recall.waitForDisplayed({ timeout: 5_000 });
-  if (await recall.getAttribute('open') === null) await recall.$('summary').click();
+  await recall.$('button=查看事项').click();
+  const dialog = await browser.$('.workbench-record-dialog[role="dialog"]');
+  await dialog.waitForDisplayed({ timeout: 5_000 });
   assert.equal(await browser.$$('.chat-area > .workspace-reminders').length, 0,
     'historical automation recall must not reserve a conversation strip');
-  return recall;
+  return dialog;
 }
 
 function readImageJourneyMessages() {
@@ -290,7 +292,8 @@ describe('first-run desktop experience', () => {
     const composer = await browser.$('textarea[placeholder="给 AngelBot 发消息…"]');
     const reminderRecall = await openAutomationRecall();
     assert.match(await reminderRecall.getText(), /核对今天的安排/);
-    assert.match(await reminderRecall.getText(), /待执行 1 · 今日已触发 0/);
+    const reminderSummary = await browser.$('.right-panel .workspace-reminders .workbench-record__meta');
+    assert.match(await reminderSummary.getText(), /待执行 1 · 今日已触发 0/);
     const reminder = (await browser.tauri.execute(({ core }) => core.invoke('get_automations')))
       .find((item) => item.executorKind === 'notification');
     assert.ok(reminder);
@@ -306,7 +309,7 @@ describe('first-run desktop experience', () => {
       await core.invoke('run_automation_now', { id: window.__angelbotE2eReminderId });
     });
     await browser.execute(() => window.dispatchEvent(new Event('focus')));
-    await browser.waitUntil(async () => /待执行 0 · 今日已触发 1/.test(await reminderRecall.getText()), {
+    await browser.waitUntil(async () => /待执行 0 · 今日已触发 1/.test(await reminderSummary.getText()), {
       timeout: 5_000, timeoutMsg: 'local reminder receipt did not return to the existing Main conversation',
     });
     assert.match(await reminderRecall.getText(), /不代表任务已完成或系统通知已送达/);
@@ -322,8 +325,7 @@ describe('first-run desktop experience', () => {
       settings: window.__angelbotE2eNotificationSettings,
     }));
     await browser.saveScreenshot(join(screenshotDir, 'daily-reminder-recall.png'));
-    // An expanded recall must leave a usable conversation and composer on
-    // small laptops, even when both sections contain several items.
+    // A long list has its own scrolling dialog on small laptops.
     await browser.tauri.execute(async ({ core }) => {
       window.__angelbotE2eLayoutReminderIds = [];
       for (let index = 0; index < 6; index++) {
@@ -338,17 +340,18 @@ describe('first-run desktop experience', () => {
       }
     });
     await browser.execute(() => window.dispatchEvent(new Event('focus')));
-    await browser.waitUntil(async () => /待执行 3 · 今日已触发 4/.test(await reminderRecall.getText()), { timeout: 5_000 });
+    await browser.waitUntil(async () => /待执行 3 · 今日已触发 4/.test(await reminderSummary.getText()), { timeout: 5_000 });
     await browser.setWindowSize(1200, 800);
+    await browser.saveScreenshot(join(screenshotDir, 'compact-reminder-recall.png'));
+    await reminderRecall.$('button=关闭').click();
+    await reminderRecall.waitForDisplayed({ reverse: true, timeout: 5_000 });
     const reminderLayout = await browser.execute(() => ({
       messagesHeight: document.querySelector('.messages')?.getBoundingClientRect().height,
       composerBottom: document.querySelector('.composer')?.getBoundingClientRect().bottom,
       viewportHeight: window.innerHeight,
     }));
-    assert.ok(reminderLayout.messagesHeight >= 120, `expanded recall must leave reading space: ${JSON.stringify(reminderLayout)}`);
+    assert.ok(reminderLayout.messagesHeight >= 120, `workbench summary must leave reading space: ${JSON.stringify(reminderLayout)}`);
     assert.ok(reminderLayout.composerBottom <= reminderLayout.viewportHeight + 1, `composer is clipped: ${JSON.stringify(reminderLayout)}`);
-    await browser.saveScreenshot(join(screenshotDir, 'compact-reminder-recall.png'));
-    await browser.setWindowSize(1200, 800);
     await browser.tauri.execute(async ({ core }) => {
       for (const id of window.__angelbotE2eLayoutReminderIds) await core.invoke('delete_automation', { id });
     });
@@ -518,6 +521,7 @@ describe('first-run desktop experience', () => {
       timeout: 5_000, timeoutMsg: 'automation result did not reach the existing Main conversation recall',
     });
     await browser.saveScreenshot(join(screenshotDir, 'daily-automation-result.png'));
+    await automationResultRecall.$('button=关闭').click();
     assert.equal(
       completedAutomation.messages.length,
       beforeAutomationTimeline.length + 1,
@@ -539,9 +543,7 @@ describe('first-run desktop experience', () => {
     assert.match(await dailyAutomationCard.$('.automation-status').getText(), /已完成/);
     assert.match(await dailyAutomationCard.getText(), /下次执行/);
     assert.doesNotMatch(await dailyAutomationCard.getText(), /已暂停/);
-    const dailyAutomationDetails = await dailyAutomationCard.$('details.automation-card-details');
-    if (await dailyAutomationDetails.getAttribute('open') === null) await dailyAutomationDetails.$('summary').click();
-    const viewDailyResult = await dailyAutomationDetails.$('button=查看结果');
+    const viewDailyResult = await dailyAutomationCard.$('button=查看结果');
     await viewDailyResult.waitForDisplayed({ timeout: 5_000 });
     await viewDailyResult.click();
     await browser.$('.chat-area').waitForDisplayed({ timeout: 10_000 });
@@ -879,7 +881,11 @@ describe('first-run desktop experience', () => {
       async () => (await browser.$('.session-item-select.active .session-item-title').getText()) === 'Desktop E2E Project',
       { timeout: 10_000, timeoutMsg: 'project workspace did not become active after quick switch' },
     );
-    await browser.$('.workspace-reminders').waitForExist({ reverse: true, timeout: 5_000 });
+    const projectRecall = await openAutomationRecall();
+    assert.doesNotMatch(await projectRecall.getText(), /核对今天的安排|每日邮件行动清单/,
+      'project records must not include personal reminders or automation results');
+    await projectRecall.$('button=关闭').click();
+    await browser.$('[aria-label="关闭工作侧栏"]').click();
     await browser.execute((id) => {
       window.__angelbotE2eProjectSessionId = id;
     }, createdProject.session.id);
@@ -1230,8 +1236,6 @@ describe('first-run desktop experience', () => {
     await automationPage.$('button=刷新').click();
     const ownedStopCard = await browser.$('//article[contains(@class,"automation-card")][.//h3[text()="停止本次执行检查"]]');
     await ownedStopCard.waitForDisplayed({ timeout: 10_000 });
-    const ownedStopDetails = await ownedStopCard.$('details.automation-card-details');
-    if (await ownedStopDetails.getAttribute('open') === null) await ownedStopDetails.$('summary').click();
     const stopButton = await ownedStopCard.$('button=停止本次执行');
     await stopButton.waitForDisplayed({ timeout: 10_000 });
     await stopButton.waitForEnabled({ timeout: 10_000 });
@@ -1337,6 +1341,7 @@ describe('first-run desktop experience', () => {
     assert.ok(!Object.hasOwn(stopOutput, 'status'));
     assert.equal((await browser.$$('vite-error-overlay')).length, 0);
     await browser.saveScreenshot(join(mainStopEvidenceDir, 'main-automation-stop-result.png'));
+    await recall.$('button=关闭').click();
     await browser.$('[aria-label="关闭工作侧栏"]').click();
     await navigatePrimary('自动化');
     await browser.$('.automation-page').waitForDisplayed({ timeout: 10_000 });

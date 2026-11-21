@@ -181,8 +181,6 @@ export function PersonalitySettings() {
   const removeAvoidTopic = usePreferencesStore((s) => s.removeAvoidTopic);
 
   const [descriptionInput, setDescriptionInput] = useState('');
-  const [showTraits, setShowTraits] = useState(false);
-  const traitsId = useId();
   const traits: TraitConfig = {
     ...defaultTraits,
     ...profile.traits,
@@ -488,23 +486,16 @@ export function PersonalitySettings() {
         <ConversationPreview profile={activeProfile} draft={profile} hasDraft={hasDraft} />
       </div>
 
-      <SettingsSection title="性格微调" action={
-        <Button variant="secondary" size="small" aria-expanded={showTraits} aria-controls={traitsId}
-          onClick={() => setShowTraits((visible) => !visible)}>
-          {showTraits ? '收起滑杆' : '显示滑杆'}
-        </Button>
-      }>
-        <div id={traitsId} hidden={!showTraits}>
-          <div className="traits-grid">
-            {(Object.keys(TRAIT_LABELS) as TraitName[]).map((trait) => (
-              <TraitSlider
-                key={trait}
-                name={trait}
-                value={traits[trait]}
-                onChange={(v) => handleTraitChange(trait, v)}
-              />
-            ))}
-          </div>
+      <SettingsSection title="性格微调">
+        <div className="traits-grid">
+          {(Object.keys(TRAIT_LABELS) as TraitName[]).map((trait) => (
+            <TraitSlider
+              key={trait}
+              name={trait}
+              value={traits[trait]}
+              onChange={(v) => handleTraitChange(trait, v)}
+            />
+          ))}
         </div>
       </SettingsSection>
 
