@@ -29,6 +29,13 @@ impl ForegroundToolCallDisposition {
             | Self::NeedsConfirmation { call, .. } => call,
         }
     }
+
+    pub(crate) fn runs_in_parallel(&self) -> bool {
+        matches!(
+            self,
+            Self::Execute(call) if matches!(call.execution_mode, ToolExecutionMode::Parallel)
+        )
+    }
 }
 
 /// A foreground batch after validation and confirmation gating.
@@ -38,27 +45,13 @@ pub(crate) struct ForegroundToolBatchPlan {
 }
 
 impl ForegroundToolBatchPlan {
-    pub(crate) fn dispositions(&self) -> &[ForegroundToolCallDisposition] {
-        &self.dispositions
-    }
-
-    pub(crate) fn confirmation_pending(&self) -> bool {
-        self.dispositions.iter().any(|item| {
-            matches!(
-                item,
-                ForegroundToolCallDisposition::NeedsConfirmation { .. }
-            )
-        })
-    }
-
-    pub(crate) fn executable_calls(&self) -> Vec<AgentToolCall> {
+    /// Run only consecutive independent calls together. Every other
+    /// disposition occupies its own position in the model's batch.
+    pub(crate) fn execution_groups(
+        &self,
+    ) -> impl Iterator<Item = &[ForegroundToolCallDisposition]> {
         self.dispositions
-            .iter()
-            .filter_map(|item| match item {
-                ForegroundToolCallDisposition::Execute(call) => Some(call.clone()),
-                _ => None,
-            })
-            .collect()
+            .chunk_by(|left, right| left.runs_in_parallel() && right.runs_in_parallel())
     }
 }
 
@@ -125,25 +118,6 @@ impl<'a> ForegroundToolBatchHost<'a> {
             .collect();
         ForegroundToolBatchPlan { dispositions }
     }
-
-    /// Preserve the existing flat scheduler split. Calls keep their model
-    /// order within each group; the runner continues ordered settlement after
-    /// parallel execution has completed.
-    pub(crate) fn split_execution_modes(
-        calls: &[AgentToolCall],
-    ) -> (Vec<AgentToolCall>, Vec<AgentToolCall>) {
-        let parallel = calls
-            .iter()
-            .filter(|call| matches!(call.execution_mode, ToolExecutionMode::Parallel))
-            .cloned()
-            .collect();
-        let sequential = calls
-            .iter()
-            .filter(|call| !matches!(call.execution_mode, ToolExecutionMode::Parallel))
-            .cloned()
-            .collect();
-        (parallel, sequential)
-    }
 }
 
 #[cfg(test)]
@@ -171,18 +145,57 @@ mod tests {
             |_, _| panic!("invalid calls must not reach confirmation policy"),
         );
 
-        assert_eq!(
-            plan.dispositions()
-                .iter()
-                .map(|item| item.call().id.as_deref().unwrap())
-                .collect::<Vec<_>>(),
-            vec!["first", "second"]
+        let groups: Vec<_> = plan.execution_groups().collect();
+        assert!(matches!(
+            groups.as_slice(),
+            [[ForegroundToolCallDisposition::Invalid { call: first, .. }],
+             [ForegroundToolCallDisposition::Invalid { call: second, .. }]]
+            if first.id.as_deref() == Some("first") && second.id.as_deref() == Some("second")
+        ));
+    }
+
+    #[test]
+    fn parallel_calls_group_only_between_ordered_boundaries() {
+        let mut registry = ToolRegistry::new();
+        crate::agent::handlers::register_workspace_file_handlers(&mut registry);
+        let host = ForegroundToolBatchHost::new(&registry);
+        let read = |id| LlmToolCall {
+            arguments: json!({"path": "report.txt"}),
+            ..call(id, "read_file")
+        };
+        let write = LlmToolCall {
+            arguments: json!({"path": "report.txt", "content": "report"}),
+            ..call("write", "write_file")
+        };
+        let plan = host.prepare(
+            &[
+                read("read-before"),
+                call("list-before", "list_workspace_items"),
+                write,
+                read("read-after"),
+                call("list-after", "list_workspace_items"),
+                call("invalid", "missing"),
+                read("read-last"),
+            ],
+            |_, _| false,
         );
-        assert!(plan
-            .dispositions()
-            .iter()
-            .all(|item| matches!(item, ForegroundToolCallDisposition::Invalid { .. })));
-        assert!(plan.executable_calls().is_empty());
-        assert!(!plan.confirmation_pending());
+
+        assert_eq!(
+            plan.execution_groups()
+                .map(|group| {
+                    group
+                        .iter()
+                        .map(|item| item.call().id.as_deref().unwrap())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>(),
+            [
+                vec!["read-before", "list-before"],
+                vec!["write"],
+                vec!["read-after", "list-after"],
+                vec!["invalid"],
+                vec!["read-last"],
+            ],
+        );
     }
 }
