@@ -1014,6 +1014,101 @@ describe('AutomationPage', () => {
     expect(runAutomationNowMock).not.toHaveBeenCalled();
   });
 
+  it('shows receipts and schedules before the owning workspace can be verified', async () => {
+    const user = userEvent.setup();
+    const opening = vi.fn().mockRejectedValue(new Error('归属工作区不存在'));
+    useWorkspacesStore.setState({ openWorkspace: opening });
+    getWorkspacesMock.mockRejectedValueOnce(new Error('workspace list unavailable'));
+    getDashboardMock.mockResolvedValue({ acceptedRequests: [], items: [
+      { ...agentAutomation, latestRun: { id: 'done', status: 'completed', summary: '已完成的记录', startedAt: 1 }, lastSkippedAt: null },
+      { ...maaAutomation, nextRunAt: 1_789_779_600, latestRun: null, lastSkippedAt: null },
+    ] });
+    render(<AutomationPage />);
+
+    const agent = within(await screen.findByRole('article', { name: agentAutomation.title }));
+    const maa = within(screen.getByRole('article', { name: maaAutomation.title }));
+    expect(agent.getAllByText('已完成').length).toBeGreaterThan(0);
+    expect(agent.getByText('归属工作区暂不可用')).toBeVisible();
+    expect(maa.getByText('MAA 当前任务队列 · 归属工作区暂不可用')).toBeVisible();
+    expect(maa.getByText('下次执行').nextElementSibling).toHaveTextContent(/\d{2}:\d{2}$/);
+    expect(screen.queryByText(/已删除工作区|无法加载自动化任务/)).not.toBeInTheDocument();
+
+    await user.click(agent.getByRole('button', { name: '查看结果' }));
+    expect(opening.mock.calls).toEqual([['project-a']]);
+    expect(await screen.findByRole('alert')).toHaveTextContent('归属工作区不存在');
+    expect(useNavigationStore.getState().currentPage).toBe('tasks');
+
+    getWorkspacesMock.mockResolvedValueOnce([]);
+    await user.click(screen.getByRole('button', { name: '刷新' }));
+    expect(await agent.findByText('已删除工作区')).toBeVisible();
+    expect(agent.queryByRole('button', { name: /查看结果/ })).not.toBeInTheDocument();
+    expect(agent.queryByText('前往工作区查看结果')).not.toBeInTheDocument();
+    expect(runAutomationNowMock).not.toHaveBeenCalled();
+  });
+
+  it('reconciles the exact manual receipt during a workspace outage and opens the owning conversation', async () => {
+    const user = userEvent.setup();
+    const opening = vi.fn().mockResolvedValue(true);
+    useWorkspacesStore.setState({ openWorkspace: opening });
+    const task = { ...agentAutomation, enabled: true, triggerKind: 'schedule', triggerValue: '每天 18:00' };
+    getAutomationsMock.mockResolvedValue([task]);
+    runAutomationNowMock.mockImplementationOnce(async (_, runId) => {
+      getAutomationRunsMock.mockResolvedValue([{ id: runId, status: 'completed', summary: '本次执行已完成', output: '', startedAt: 1 }]);
+      return { status: 'accepted' };
+    });
+    render(<AutomationPage />);
+
+    const run = await screen.findByRole('button', { name: '立即执行' });
+    getWorkspacesMock.mockRejectedValueOnce(new Error('workspace list unavailable'));
+    await user.click(run);
+    expect(await screen.findByText('已完成')).toBeVisible();
+    expect(screen.getByText('项目 A')).toBeVisible();
+    expect(screen.getByRole('button', { name: '立即执行' })).toBeEnabled();
+    expect(opening).not.toHaveBeenCalled();
+
+    getWorkspacesMock.mockRejectedValueOnce(new Error('workspace list unavailable'));
+    await user.click(screen.getByRole('button', { name: '刷新' }));
+    await waitFor(() => expect(getDashboardMock).toHaveBeenLastCalledWith([]));
+    expect(screen.getByText(/无法读取工作区/)).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '前往 项目 A 查看结果' }));
+    expect(opening.mock.calls).toEqual([['project-a']]);
+    expect(useNavigationStore.getState().currentPage).toBe('chat');
+    expect(runAutomationNowMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the configured destination while a refresh fails and confirms it again before saving', async () => {
+    const user = userEvent.setup();
+    render(<AutomationPage />);
+    await screen.findByText('暂无自动化任务');
+    openCreation('agent');
+    await user.type(screen.getByLabelText('任务名称'), '整理笔记');
+    await user.type(screen.getByLabelText('任务说明'), '整理日常笔记');
+    await user.selectOptions(screen.getByLabelText('结果发到'), 'project-a');
+    await user.click(screen.getByRole('button', { name: '预览规则' }));
+    expect(screen.getByText('项目 A的对话')).toBeVisible();
+
+    getWorkspacesMock.mockRejectedValueOnce(new Error('workspace list unavailable'));
+    fireEvent(window, new Event(AUTOMATIONS_UPDATED_EVENT));
+    const refresh = await screen.findByRole('button', { name: '刷新工作区' });
+    expect(screen.getByRole('button', { name: '创建任务' })).toBeDisabled();
+    expect(createAutomationMock).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: '返回编辑' }));
+    expect(screen.getByLabelText('结果发到')).toBeDisabled();
+    expect(screen.getByLabelText('结果发到')).toHaveValue('project-a');
+
+    getDashboardMock.mockRejectedValueOnce(new Error('task list unavailable'));
+    await user.click(refresh);
+    await waitFor(() => expect(screen.getByLabelText('结果发到')).toBeEnabled());
+    expect(screen.getByRole('alert')).toHaveTextContent('无法加载自动化任务');
+    expect(screen.getByLabelText('结果发到')).toHaveValue('project-a');
+    expect(screen.getByRole('button', { name: '预览规则' })).toBeEnabled();
+    expect(createAutomationMock).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: '预览规则' }));
+    await user.click(screen.getByRole('button', { name: '创建任务' }));
+    expect(createAutomationMock.mock.calls).toEqual([[expect.objectContaining({ workspaceId: 'project-a' })]]);
+    expect(runAutomationNowMock).not.toHaveBeenCalled();
+  });
+
   it('explains unknown script results without automatically retrying a paused definition', async () => {
     getAutomationsMock.mockResolvedValue([{ ...scriptAutomation, enabled: false }]);
     getAutomationRunsMock.mockResolvedValue([

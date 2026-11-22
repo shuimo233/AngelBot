@@ -1,7 +1,8 @@
 use super::{
     create_automation_impl, execute_owned_automation, execute_script_command,
-    get_automation_runs_impl, get_automations_impl, script_admission, script_command,
-    stop_automation_run_impl, ScriptRunResult, MAX_CAPTURED_OUTPUT_BYTES,
+    get_automation_dashboard_with_requests, get_automation_runs_impl, get_automations_impl,
+    run_automation_now_with_events_impl, script_admission, script_command,
+    stop_automation_run_impl, AutomationRunRequest, ScriptRunResult, MAX_CAPTURED_OUTPUT_BYTES,
 };
 use std::{
     fs,
@@ -17,6 +18,119 @@ fn run_node_script(source: &str, args: &[String], timeout_seconds: u64) -> Scrip
     fs::write(&script, source).unwrap();
     let command = script_command(&script, args, directory.path()).unwrap();
     execute_script_command(command, timeout_seconds, &|| false).unwrap()
+}
+
+#[test]
+fn daily_script_manual_request_writes_one_result_across_database_reopen() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("data.db");
+    let source = directory.path().join("daily-report.cjs");
+    let input = directory.path().join("orders.json");
+    let output = directory.path().join("daily-report.jsonl");
+    fs::write(&input, "[12,9,4]").unwrap();
+    fs::write(
+        &source,
+        "const fs = require('node:fs');\n\
+         const [input, output] = process.argv.slice(2);\n\
+         const orders = JSON.parse(fs.readFileSync(input, 'utf8'));\n\
+         const report = { orders: orders.length, total: orders.reduce((sum, value) => sum + value, 0) };\n\
+         fs.appendFileSync(output, JSON.stringify(report) + '\\n');\n\
+         console.log('Daily report saved');",
+    )
+    .unwrap();
+    let open_state = || {
+        let state = crate::tests::test_app_state();
+        let connection = crate::db::init(&database).unwrap();
+        crate::db::migrate(&connection).unwrap();
+        *state.db.lock().unwrap() = connection;
+        state
+    };
+    let state = open_state();
+    state
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT OR REPLACE INTO settings(key,value,updated_at) VALUES ('work_directory',?1,1)",
+            [directory.path().to_string_lossy().as_ref()],
+        )
+        .unwrap();
+    let automation = create_automation_impl(
+        &state,
+        "Daily order report".into(),
+        String::new(),
+        "schedule".into(),
+        "每天 09:00".into(),
+        String::new(),
+        Some("script".into()),
+        None,
+        Some(source.to_string_lossy().into_owned()),
+        Some(vec![
+            input.to_string_lossy().into_owned(),
+            output.to_string_lossy().into_owned(),
+        ]),
+        None,
+        Some(30),
+    )
+    .unwrap();
+    assert!(automation.enabled && automation.next_run_at.is_some());
+    assert!(!output.exists());
+    let request = AutomationRunRequest {
+        automation_id: automation.id.clone(),
+        run_id: "a509f7f8-846e-43c2-9cef-39bfd9a430e1".into(),
+    };
+    let requests = std::slice::from_ref(&request);
+    assert!(get_automation_dashboard_with_requests(&state, requests)
+        .unwrap()
+        .accepted_requests
+        .is_empty());
+
+    let run = |state: &crate::AppState| {
+        run_automation_now_with_events_impl(
+            state,
+            &automation.id,
+            Some(&request.run_id),
+            &|| {},
+            &|_| {},
+        )
+        .unwrap();
+    };
+    let check_result = |state: &crate::AppState| {
+        let result = fs::read_to_string(&output).unwrap();
+        assert_eq!(result, "{\"orders\":3,\"total\":25}\n");
+        let runs = get_automation_runs_impl(state, &automation.id).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].id, request.run_id);
+        assert_eq!(runs[0].status, "completed");
+        assert_eq!(runs[0].exit_code, Some(0));
+        assert_eq!(runs[0].output, "Daily report saved");
+        let dashboard = get_automation_dashboard_with_requests(state, requests).unwrap();
+        let [accepted] = dashboard.accepted_requests.as_slice() else {
+            panic!("expected exactly one accepted request");
+        };
+        assert_eq!(accepted.automation_id, automation.id);
+        assert_eq!(accepted.run_id, request.run_id);
+        let [item] = dashboard.items.as_slice() else {
+            panic!("expected exactly one automation");
+        };
+        assert_eq!(item.latest_run.as_ref().unwrap().id, request.run_id);
+        assert_eq!(item.automation.next_run_at, automation.next_run_at);
+        (result, runs, dashboard)
+    };
+    run(&state);
+    check_result(&state);
+    run(&state);
+    check_result(&state);
+
+    drop(state);
+    let reopened = open_state();
+    check_result(&reopened);
+    run(&reopened);
+    let (result, runs, dashboard) = check_result(&reopened);
+    println!(
+        "daily_script_receipt={}",
+        serde_json::json!({ "result": result, "runs": runs, "dashboard": dashboard })
+    );
 }
 
 #[test]

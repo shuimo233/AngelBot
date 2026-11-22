@@ -469,10 +469,6 @@ mod tests {
             ),
             ("run_due_automations", serde_json::json!({})),
             (
-                "run_automation_now",
-                serde_json::json!({"id":"native-reminder"}),
-            ),
-            (
                 "import_data",
                 serde_json::json!({ "data": "{}", "mode": "replace" }),
             ),
@@ -480,6 +476,24 @@ mod tests {
             let result = handle_dev_command(command, &args, &state);
             assert_eq!(result["ok"], false, "{command}");
         }
+        let manual_start = handle_dev_command(
+            "run_automation_now",
+            &serde_json::json!({
+                "id": "native-reminder",
+                "runId": "8c773ba0-0c94-4e53-8a7c-e26f62262e57"
+            }),
+            &state,
+        );
+        assert_eq!(
+            manual_start,
+            serde_json::json!({
+                "ok": true,
+                "data": {
+                    "status": "rejected",
+                    "error": "自动化执行仅可在桌面应用中操作；开发 HTTP 不会消耗日程。"
+                }
+            })
+        );
         let conn = state.db.lock().unwrap();
         assert_eq!(
             conn.query_row::<i64, _, _>("SELECT count(*) FROM automation_runs", [], |row| row
@@ -487,13 +501,15 @@ mod tests {
                 .unwrap(),
             0
         );
-        assert!(conn
-            .query_row::<bool, _, _>(
-                "SELECT enabled FROM automations WHERE id='native-reminder'",
+        assert_eq!(
+            conn.query_row(
+                "SELECT enabled, next_run_at FROM automations WHERE id='native-reminder'",
                 [],
-                |row| row.get(0)
+                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, i64>(1)?))
             )
-            .unwrap());
+            .unwrap(),
+            (true, 1)
+        );
     }
 
     #[cfg(debug_assertions)]
@@ -1120,6 +1136,9 @@ fn set_json_headers(resp: &mut tiny_http::Response<std::io::Cursor<Vec<u8>>>) {
 #[cfg(debug_assertions)]
 fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> serde_json::Value {
     use rusqlite::params;
+
+    const AUTOMATION_REQUIRES_DESKTOP: &str =
+        "自动化执行仅可在桌面应用中操作；开发 HTTP 不会消耗日程。";
 
     match cmd {
         "get_desktop_pet" => {
@@ -2335,10 +2354,17 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
                 .map(|_| serde_json::json!({"ok": true, "data": null}))
                 .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
         }
-        "run_due_automations" | "run_automation_now" => {
+        "run_due_automations" => {
             // Dev HTTP has no AppHandle/native notification host. Never consume
             // an occurrence through the test-only, non-delivering core seam.
-            serde_json::json!({"ok": false, "error": "自动化执行仅可在桌面应用中操作；开发 HTTP 不会消耗日程。"})
+            serde_json::json!({"ok": false, "error": AUTOMATION_REQUIRES_DESKTOP})
+        }
+        "run_automation_now" => {
+            // The host rejected the request before dispatch, so the caller can clear it.
+            let start = commands::automation::ManualAutomationStart::Rejected {
+                error: AUTOMATION_REQUIRES_DESKTOP.into(),
+            };
+            serde_json::json!({"ok": true, "data": start})
         }
         "get_automation_runs" => {
             let id = args
