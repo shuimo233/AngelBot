@@ -1594,6 +1594,45 @@ mod tests {
     }
 
     #[test]
+    fn soft_pause_without_a_tool_call_persists_resumable_state() {
+        let store = store();
+        let run = store
+            .begin(BeginForegroundTurn {
+                session_id: "s".into(),
+                user_message_id: "u".into(),
+                reply_id: "a".into(),
+                role: "user".into(),
+                content: "owned goal".into(),
+                text_attachments: vec![],
+                user_turn: ForegroundUserTurn::Append,
+                now: 10,
+            })
+            .unwrap();
+        let outcome = crate::commands::foreground_response_projector::project_slice_outcome(
+            "owned goal",
+            crate::agent::AgentSliceOutcome::NeedsAttention(crate::agent::AgentResponse::Paused {
+                text: "Please decide how to proceed.".into(),
+                steps: vec![],
+            }),
+        )
+        .unwrap();
+        let reply = store.complete(&run, outcome).unwrap();
+        let projected = store.project_session("s").unwrap();
+        for message in [&reply, projected.last().unwrap()] {
+            let task = message.task_run.as_ref().unwrap();
+            assert_eq!(task.status, "needs_attention");
+            assert!(task.resumable);
+            assert_eq!(task.step_count, 0);
+            assert_eq!(task.completed_step_count, 0);
+            assert_eq!(
+                message.task_facts.as_ref().unwrap().terminal_reason,
+                Some(TaskTerminalReason::NeedsAttention)
+            );
+            assert!(message.tool_results.iter().flatten().next().is_none());
+        }
+    }
+
+    #[test]
     fn reference_attachments_keep_stable_projection_and_exact_active_branch_reads() {
         use crate::commands::{foreground_context_recall, foreground_history};
         use serde_json::json;

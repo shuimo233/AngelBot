@@ -36,7 +36,9 @@ use crate::agent::registry::{
     requires_argument_confirmation, requires_immediate_confirmation, ToolRegistry,
 };
 use crate::agent::steering::AgentControlState;
-use crate::agent::task_facts::{derive_task_phase, DerivedTaskPhase};
+use crate::agent::task_facts::{
+    derive_task_phase, DerivedTaskPhase, TaskFacts, TaskTerminalReason,
+};
 use crate::agent::tool::{
     ToolCall as AgentToolCall, ToolCancellation, ToolExecutionContext, ToolExecutionMode,
     ToolResult,
@@ -645,9 +647,8 @@ mod signal_tests {
                 );
             }
             AgentResponse::TextWithToolCalls { steps, .. } => {
-                // If we choose a soft-pause response, no real LLM step
-                // should have been recorded — but a synthetic terminal
-                // step may appear to keep the response auditable.
+                // A synthetic terminal step can keep the cancellation
+                // auditable before any real step is executed.
                 assert!(
                     steps.iter().all(|s| s.tool_name == "agent_loop"),
                     "Cancelled pre-flight must not produce real LLM steps, got: {:?}",
@@ -660,6 +661,7 @@ mod signal_tests {
                     text
                 );
             }
+            AgentResponse::Paused { .. } => panic!("expected cancellation"),
         }
     }
 
@@ -1123,7 +1125,26 @@ pub enum AgentResponse {
         text: String,
         steps: Vec<AgentStep>,
     },
+    /// The host yielded to the user. Only actions actually attempted have receipts.
+    Paused {
+        text: String,
+        steps: Vec<AgentStep>,
+    },
     Error(String),
+}
+
+impl AgentResponse {
+    pub(crate) fn task_facts(&self, goal: &str) -> Option<TaskFacts> {
+        let steps = match self {
+            Self::TextWithToolCalls { steps, .. } | Self::Paused { steps, .. } => steps,
+            Self::Text(_) | Self::Error(_) => return None,
+        };
+        let mut facts = task_facts_from_steps(goal, steps);
+        if matches!(self, Self::Paused { .. }) && facts.pending_confirmation.is_none() {
+            facts.terminal_reason = Some(TaskTerminalReason::NeedsAttention);
+        }
+        Some(facts)
+    }
 }
 
 pub(crate) const STOPPED_RUN_NOTICE: &str =
@@ -2280,6 +2301,20 @@ impl AgentRunner {
         }
     }
 
+    fn pause_for_user(
+        &self,
+        turn_id: &str,
+        total_tool_calls: usize,
+        steps: Vec<AgentStep>,
+        reason: String,
+    ) -> AgentResponse {
+        self.emit_turn_end(turn_id, total_tool_calls);
+        AgentResponse::Paused {
+            text: format!("已暂停，等待用户介入（{reason}）。"),
+            steps,
+        }
+    }
+
     // ── Pi-style terminal helpers ──────────────────────────────────────────────
 
     /// Simple terminal response for safety bounds
@@ -2783,20 +2818,16 @@ impl AgentRunner {
         if self.cancellation.is_cancelled() {
             return AgentSliceOutcome::Stopped(response);
         }
-        match &response {
-            AgentResponse::TextWithToolCalls { steps, .. } => {
-                let facts = task_facts_from_steps(user_message, steps);
-                match derive_task_phase(&facts) {
-                    DerivedTaskPhase::AwaitingConfirmation => {
-                        AgentSliceOutcome::AwaitingConfirmation(response)
-                    }
-                    DerivedTaskPhase::NeedsAttention | DerivedTaskPhase::Stopped => {
-                        AgentSliceOutcome::NeedsAttention(response)
-                    }
-                    DerivedTaskPhase::Running | DerivedTaskPhase::Completed => {
-                        AgentSliceOutcome::Completed(response)
-                    }
-                }
+        match response
+            .task_facts(user_message)
+            .as_ref()
+            .map(derive_task_phase)
+        {
+            Some(DerivedTaskPhase::AwaitingConfirmation) => {
+                AgentSliceOutcome::AwaitingConfirmation(response)
+            }
+            Some(DerivedTaskPhase::NeedsAttention | DerivedTaskPhase::Stopped) => {
+                AgentSliceOutcome::NeedsAttention(response)
             }
             _ => AgentSliceOutcome::Completed(response),
         }
@@ -3266,11 +3297,7 @@ impl AgentRunner {
                 match guard.evaluate(&guard_ctx) {
                     crate::agent::guards::GuardVerdict::Continue => continue,
                     crate::agent::guards::GuardVerdict::PauseForUser { reason } => {
-                        self.emit_turn_end(&turn_id, total_tool_calls);
-                        return AgentResponse::TextWithToolCalls {
-                            text: format!("已暂停，等待用户介入（{}）。", reason),
-                            steps,
-                        };
+                        return self.pause_for_user(&turn_id, total_tool_calls, steps, reason);
                     }
                     crate::agent::guards::GuardVerdict::Terminate { reason, branch } => {
                         self.notify_terminal_branch(
@@ -4312,11 +4339,12 @@ impl AgentRunner {
                                     );
                                 }
                                 LoopDecision::PauseForUser { reason } => {
-                                    self.emit_turn_end(&turn_id, total_tool_calls);
-                                    return AgentResponse::TextWithToolCalls {
-                                        text: format!("已暂停，等待用户介入（{}）。", reason),
+                                    return self.pause_for_user(
+                                        &turn_id,
+                                        total_tool_calls,
                                         steps,
-                                    };
+                                        reason,
+                                    );
                                 }
                                 LoopDecision::Continue => {}
                             }
@@ -4576,7 +4604,7 @@ mod repeated_tool_batch_tests {
     }
 
     #[tokio::test]
-    async fn persistent_duplicate_batches_end_in_a_resumable_progress_pause() {
+    async fn persistent_duplicate_batches_end_in_a_resumable_soft_pause() {
         let provider_calls = Arc::new(AtomicUsize::new(0));
         let executions = Arc::new(AtomicUsize::new(0));
         let provider = RepeatingBatchProvider {
@@ -4599,15 +4627,23 @@ mod repeated_tool_batch_tests {
         // This provider keeps returning the same tool call. The runner must
         // suppress all duplicate executions and then use the configured
         // NetProgressGuard pause, rather than returning the old terminal error.
-        let response = runner.run("inspect the workspace", &[]).await;
+        let result = runner
+            .run_slice_with_owned_history("inspect the workspace", Vec::new(), None, None)
+            .await;
 
-        match response {
-            AgentResponse::TextWithToolCalls { text, .. } => assert!(
-                text.starts_with("已暂停，等待用户介入（no progress"),
-                "expected a resumable no-progress pause, got: {text}"
-            ),
-            other => panic!("expected a resumable pause, got {other:?}"),
-        }
+        let AgentSliceOutcome::NeedsAttention(AgentResponse::Paused { text, steps }) =
+            result.outcome
+        else {
+            panic!("expected a resumable pause, got {:?}", result.outcome);
+        };
+        assert!(text.starts_with("已暂停，等待用户介入（no progress"));
+        assert_eq!(steps.len(), 1);
+        assert!(steps[0].success);
+        assert_eq!(steps[0].tool_name, "read_file");
+        assert!(result
+            .protocol_transcript
+            .iter()
+            .all(|message| !message.content.contains(&text)));
         assert_eq!(executions.load(Ordering::SeqCst), 1);
         assert_eq!(
             provider_calls.load(Ordering::SeqCst),

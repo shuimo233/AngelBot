@@ -1467,7 +1467,9 @@ mod tests {
         let text = match &result {
             AgentResponse::Text(t) => t.clone(),
             AgentResponse::Error(e) => e.clone(),
-            AgentResponse::TextWithToolCalls { text, .. } => text.clone(),
+            AgentResponse::TextWithToolCalls { text, .. } | AgentResponse::Paused { text, .. } => {
+                text.clone()
+            }
         };
         assert!(
             text.contains("token 限制截断"),
@@ -1504,7 +1506,8 @@ mod tests {
         let result = agent.run("write a file", &[]).await;
 
         let steps = match &result {
-            AgentResponse::TextWithToolCalls { steps, .. } => steps.clone(),
+            AgentResponse::TextWithToolCalls { steps, .. }
+            | AgentResponse::Paused { steps, .. } => steps.clone(),
             AgentResponse::Error(_) => vec![],
             AgentResponse::Text(_) => vec![],
         };
@@ -2163,23 +2166,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runner_does_not_emit_agent_end_when_soft_guard_pauses() {
-        // Soft pause (PauseForUser) must NOT emit AgentEnd — the run stays
-        // open so the user can resume by sending a new prompt.
+    async fn soft_pause_before_model_keeps_receipts_empty() {
         let agent = AgentRunner::new(Box::new(EndTurnProvider::new()), default_config())
             .add_guard(std::sync::Arc::new(AlwaysPauseGuard));
 
-        let result = agent.run("hello", &[]).await;
-
-        match result {
-            AgentResponse::TextWithToolCalls { .. } => {
-                // No agent_loop synthetic step: this is a soft pause.
-            }
-            other => panic!(
-                "Expected TextWithToolCalls after soft pause, got {:?}",
-                other
-            ),
-        }
+        let outcome = agent
+            .run_slice_with_owned_history("hello", Vec::new(), None, None)
+            .await
+            .outcome;
+        let AgentSliceOutcome::NeedsAttention(AgentResponse::Paused { steps, .. }) = outcome else {
+            panic!("expected a resumable pause, got {outcome:?}");
+        };
+        assert!(steps.is_empty());
     }
 
     #[tokio::test]
@@ -2223,7 +2221,7 @@ mod tests {
         // The provider is called once per iteration; we expect 4 (3 tool
         // rounds + 1 where the guard fires before the LLM call).
         match result {
-            AgentResponse::TextWithToolCalls { steps, .. } => {
+            AgentResponse::Paused { steps, .. } => {
                 let writes = steps
                     .iter()
                     .filter(|s| s.tool_name == "write_file" && s.success)
@@ -2231,7 +2229,7 @@ mod tests {
                 assert_eq!(writes, 3, "Three successful write steps expected");
             }
             other => panic!(
-                "Expected TextWithToolCalls after side-effect pause, got {:?}",
+                "Expected a resumable pause after the side effects, got {:?}",
                 other
             ),
         }
@@ -2325,7 +2323,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn default_side_effect_guard_pauses_before_hard_cap() {
+    async fn default_side_effect_guard_reports_soft_pause() {
         // Outside full access, SideEffectAutoPauseGuard (threshold = 8) must
         // pause the run after ~8 side-effects. There is no longer a
         // hard `MAX_TOOL_CALLS_PER_TURN` cap — termination is governed
@@ -2346,40 +2344,18 @@ mod tests {
         );
         // Note: no `.with_default_guards_off()` — we explicitly want the defaults.
 
-        let result = agent.run("write forever", &[]).await;
-        // The default guard should pause (PauseForUser) rather than the
-        // wall-clock backstop terminating. A paused run surfaces as
-        // `TextWithToolCalls` (not `Error`) and produces a clearly-named
-        // step the UI can render as "paused by safety guard".
-        match result {
-            AgentResponse::TextWithToolCalls { text, steps } => {
-                // Either the net-progress guard or the side-effect guard
-                // must trip — both produce the "已暂停" prelude.
-                assert!(
-                    text.contains("暂停"),
-                    "Soft pause text expected, got: {}",
-                    text
-                );
-                let writes = steps
-                    .iter()
-                    .filter(|s| s.tool_name == "write_file" && s.success)
-                    .count();
-                // The side-effect guard fires at threshold = 8; allow
-                // for batched execution to land us slightly under the
-                // wall-clock budget. The contract is "well under 100".
-                assert!(
-                    writes < DEFAULT_SIDE_EFFECT_THRESHOLD + 32,
-                    "Soft guard must pause well before the wall-clock backstop (got {} writes)",
-                    writes
-                );
-            }
-            AgentResponse::Error(reason) => {
-                panic!(
-                    "Default guard should soft-pause, not hard-terminate (got error: {})",
-                    reason
-                )
-            }
-            other => panic!("Unexpected AgentResponse: {:?}", other),
-        }
+        let result = agent
+            .run_slice_with_owned_history("write forever", Vec::new(), None, None)
+            .await;
+        let outcome = result.outcome;
+        let AgentSliceOutcome::NeedsAttention(AgentResponse::Paused { text, steps }) = outcome
+        else {
+            panic!("expected a resumable pause, got {outcome:?}");
+        };
+        assert!(text.starts_with("已暂停，等待用户介入（side effect limit reached"));
+        assert_eq!(steps.len(), DEFAULT_SIDE_EFFECT_THRESHOLD);
+        assert!(steps
+            .iter()
+            .all(|step| step.tool_name == "write_file" && step.success));
     }
 }

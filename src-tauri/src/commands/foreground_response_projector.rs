@@ -25,6 +25,7 @@ pub(crate) fn project_agent_response(
     goal: &str,
     response: AgentResponse,
 ) -> Result<PersistedTurnOutcome, String> {
+    let task_facts = response.task_facts(goal);
     match response {
         AgentResponse::Text(text) => Ok(PersistedTurnOutcome {
             content: text,
@@ -35,8 +36,8 @@ pub(crate) fn project_agent_response(
             protocol_transcript: None,
             private_diagnostic: None,
         }),
-        AgentResponse::TextWithToolCalls { text, steps } => {
-            let task_facts = crate::agent::task_facts_from_steps(goal, &steps);
+        AgentResponse::TextWithToolCalls { text, steps }
+        | AgentResponse::Paused { text, steps } => {
             let tool_calls = steps
                 .iter()
                 .map(|step| ToolCallInfo {
@@ -70,7 +71,7 @@ pub(crate) fn project_agent_response(
                 goal: goal.to_string(),
                 tool_calls: Some(tool_calls),
                 tool_results: Some(tool_results),
-                task_facts: Some(task_facts),
+                task_facts,
                 protocol_transcript: None,
                 private_diagnostic: None,
             })

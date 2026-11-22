@@ -987,7 +987,7 @@ fn configured_context_variants() {
                                 let outcome=result.outcome;
                                 let (status,response)=match outcome {AgentSliceOutcome::Completed(r)=>("completed",r),AgentSliceOutcome::AwaitingConfirmation(r)=>("awaiting_confirmation",r),AgentSliceOutcome::NeedsAttention(r)=>("needs_attention",r),AgentSliceOutcome::Stopped(r)=>("stopped",r)};
                                 row["status"]=serde_json::json!(status);
-                                match response {AgentResponse::TextWithToolCalls{text,steps}=>{
+                                match response {AgentResponse::TextWithToolCalls{text,steps}|AgentResponse::Paused{text,steps}=>{
                                     if case.experiment=="conversation_recall" {reads.store(steps.iter().filter(|s|s.success&&matches!(s.tool_name.as_str(),"recall_conversation"|"read_conversation")).count(),Ordering::SeqCst);}
                                     if durable.is_some() {reads.store(steps.iter().filter(|s|s.success&&matches!(s.tool_name.as_str(),"inspect_task_receipt"|"read_tool_result")).count(),Ordering::SeqCst);}
                                     row["sourceReads"]=serde_json::json!(steps.iter().filter(|s|s.success&&matches!(s.tool_name.as_str(),"read_receipt_fields"|"read_tool_result")).count());

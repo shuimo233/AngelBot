@@ -716,7 +716,8 @@ impl Reader<'_> {
             };
             row["status"] = json!(status);
             match response {
-                AgentResponse::TextWithToolCalls { text, steps } => {
+                AgentResponse::TextWithToolCalls { text, steps }
+                | AgentResponse::Paused { text, steps } => {
                     row["text"] = json!(text);
                     row["steps"] = json!(steps);
                 }

@@ -33,7 +33,7 @@ use crate::commands::foreground_history::{
     hydrate_agent_steps, hydrate_task_facts_from_db, hydrate_task_runs, hydrate_task_runs_from_db,
     parse_inline_tool_calls, persist_task_run, persist_tool_results,
     refresh_persisted_task_run_from_steps, refresh_private_transcript_tool_result,
-    summarize_task_run, table_exists,
+    summarize_legacy_task_run, summarize_task_run, table_exists,
 };
 pub use crate::commands::foreground_message_contracts::{
     AgentTaskRun, EditAndResendMessageRequest, ForegroundInteractionPayload,
@@ -6206,7 +6206,7 @@ data: [DONE]
     }
 
     #[test]
-    fn soft_paused_tool_batch_remains_resumable() {
+    fn soft_pause_text_only_controls_legacy_task_runs() {
         let message = Message {
             id: "assistant-paused".to_string(),
             session_id: "session-1".to_string(),
@@ -6234,7 +6234,11 @@ data: [DONE]
             task_facts: None,
         };
 
-        let task_run = summarize_task_run(&message, "Create fifty files".to_string()).unwrap();
+        let current_run = summarize_task_run(&message, "Create fifty files".into()).unwrap();
+        assert_eq!(current_run.status, "completed");
+        assert!(!current_run.resumable);
+
+        let task_run = summarize_legacy_task_run(&message, "Create fifty files".into()).unwrap();
 
         assert_eq!(task_run.status, "needs_attention");
         assert_eq!(task_run.confirmation_state, "none");

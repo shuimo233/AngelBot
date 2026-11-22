@@ -366,11 +366,11 @@ pub(super) fn admit(
                  executor_kind,script_path,script_args,working_dir,timeout_seconds,next_run_at,last_run_at,workspace_id
                  FROM automations WHERE id=?1",
                 [id],
-                automation_from_row,
+                automation_from_row_with_process_validation,
             )
             .optional()
             .map_err(|error| error.to_string())?;
-        let Some(automation) = automation else {
+        let Some((automation, process_config_error)) = automation else {
             return if scheduled_at.is_some() {
                 Ok(Admission::NotDue)
             } else {
@@ -422,6 +422,29 @@ pub(super) fn admit(
         }
         if scheduled_at.is_none() && execution_is_busy(&transaction, id)? {
             return Err("该自动化已在执行，不会重复启动".to_string());
+        }
+        if let Some(error) = process_config_error {
+            let Some(at) = scheduled_at else {
+                return Err(format!("已保存的执行配置无效：{error}"));
+            };
+            let summary = format!("已保存的执行配置无效：{error}。已暂停计划，请重新配置任务");
+            transaction
+                .execute(
+                    "INSERT INTO automation_runs(id,automation_id,status,summary,started_at,finished_at,scheduled_at)
+                     VALUES(?1,?2,'needs_attention',?3,?4,?4,?5)",
+                    params![Uuid::new_v4().to_string(), id, summary, now, at],
+                )
+                .map_err(|error| error.to_string())?;
+            transaction
+                .execute(
+                    "UPDATE automations SET enabled=0,next_run_at=NULL,updated_at=?2 WHERE id=?1",
+                    params![id, now],
+                )
+                .map_err(|error| error.to_string())?;
+            transaction.commit().map_err(|error| error.to_string())?;
+            drop(conn);
+            on_update();
+            return Ok(Admission::Consumed);
         }
         if pause_unsupported_schedule_in_tx(&transaction, &automation, now, None)? {
             transaction.commit().map_err(|error| error.to_string())?;

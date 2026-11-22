@@ -411,6 +411,96 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[test]
+    fn chat_usage_queries_match_native_ipc_and_dev_http() {
+        use serde_json::{json, Value};
+        use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
+
+        let state = test_app_state();
+        {
+            let conn = state.db.lock().unwrap();
+            db::migrate(&conn).unwrap();
+            conn.execute_batch(
+                "INSERT INTO sessions (id, title, created_at, updated_at)
+                 VALUES ('usage-session', 'Usage test', 1, 1);
+                 INSERT INTO usage_stats
+                    (id, session_id, provider, model, prompt_tokens, completion_tokens, total_tokens, created_at)
+                 VALUES ('usage-row', 'usage-session', 'test', 'test', 37, 3, 40, 2);",
+            )
+            .unwrap();
+        }
+        let app = mock_builder()
+            .manage(state)
+            .invoke_handler(tauri::generate_handler![
+                commands::session::get_context_usage,
+                commands::usage::get_session_usage,
+            ])
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let native = |cmd: &str, args| {
+            get_ipc_response(
+                &webview,
+                tauri::webview::InvokeRequest {
+                    cmd: cmd.into(),
+                    callback: tauri::ipc::CallbackFn(0),
+                    error: tauri::ipc::CallbackFn(1),
+                    url: if cfg!(any(windows, target_os = "android")) {
+                        "http://tauri.localhost"
+                    } else {
+                        "tauri://localhost"
+                    }
+                    .parse()
+                    .unwrap(),
+                    body: tauri::ipc::InvokeBody::Json(args),
+                    headers: Default::default(),
+                    invoke_key: INVOKE_KEY.into(),
+                },
+            )
+        };
+        let state = app.state::<AppState>();
+
+        for (cmd, usage_pointer) in [
+            ("get_context_usage", "/estimatedTokens"),
+            ("get_session_usage", "/0/prompt_tokens"),
+        ] {
+            let args = json!({"sessionId": "usage-session"});
+            let result = native(cmd, args.clone())
+                .unwrap()
+                .deserialize::<Value>()
+                .unwrap();
+            assert_eq!(result.pointer(usage_pointer), Some(&json!(37)), "{cmd}");
+            assert_eq!(
+                handle_dev_command(cmd, &args, &state),
+                json!({"ok": true, "data": result})
+            );
+
+            let legacy_args = json!({"session_id": "usage-session"});
+            assert!(native(cmd, legacy_args.clone()).is_err(), "{cmd}");
+            assert_eq!(
+                handle_dev_command(cmd, &legacy_args, &state),
+                json!({"ok": true, "data": result})
+            );
+
+            for invalid in [
+                json!({}),
+                json!({"sessionId": null, "session_id": "usage-session"}),
+                json!({"sessionId": 1}),
+                json!({"sessionId": " "}),
+            ] {
+                assert!(native(cmd, invalid.clone()).is_err(), "{cmd}: {invalid}");
+                assert_eq!(
+                    handle_dev_command(cmd, &invalid, &state)["ok"],
+                    false,
+                    "{cmd}: {invalid}"
+                );
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
     fn dev_http_round_trips_notification_prefs_without_native_dispatch() {
         let state = test_app_state();
         db::migrate(&state.db.lock().unwrap()).unwrap();
@@ -430,6 +520,43 @@ mod tests {
                 false
             );
         }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn dev_automation_settings_reject_invalid_fields_before_changing_schedules() {
+        use serde_json::json;
+
+        let state = test_app_state();
+        db::migrate(&state.db.lock().unwrap()).unwrap();
+        let call = |cmd, args| handle_dev_command(cmd, &args, &state);
+        let definition = json!({
+            "title": "Existing reminder", "prompt": "", "triggerKind": "schedule",
+            "triggerValue": "每天 09:00", "permissionSummary": "", "executorKind": "notification"
+        });
+        let created = call("create_automation", definition.clone());
+        assert_eq!(created["ok"], true, "{created}");
+        let id = &created["data"]["id"];
+        for invalid in [json!({"id": id}), json!({"id": id, "enabled": "false"})] {
+            assert_eq!(call("set_automation_enabled", invalid)["ok"], false);
+        }
+        for (field, value) in [("scriptArgs", json!([42])), ("timeoutSeconds", json!(-1))] {
+            let mut invalid = definition.clone();
+            invalid[field] = value;
+            assert_eq!(call("create_automation", invalid)["ok"], false, "{field}");
+        }
+        let dashboard = call("get_automation_dashboard", json!({}));
+        let items = dashboard["data"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["enabled"], true);
+        assert_eq!(items[0]["nextRunAt"], created["data"]["nextRunAt"]);
+        assert_eq!(
+            call(
+                "set_automation_enabled",
+                json!({"id": id, "enabled": false})
+            )["ok"],
+            true
+        );
     }
 
     #[cfg(debug_assertions)]
@@ -860,6 +987,23 @@ mod tests {
                 );
             }
             drop(occupied);
+            for invalid in [
+                serde_json::json!({"messageId": "user"}),
+                serde_json::json!({"messageId": "user", "content": 17}),
+            ] {
+                assert_eq!(
+                    handle_dev_command("update_message_content", &invalid, &state)["ok"],
+                    false
+                );
+            }
+            assert_eq!(
+                handle_dev_command(
+                    "get_messages",
+                    &serde_json::json!({"sessionId": "session"}),
+                    &state
+                ),
+                history
+            );
             for command in ["delete_message", "update_message_content"] {
                 assert_eq!(
                     handle_dev_command(
@@ -1134,6 +1278,24 @@ fn set_json_headers(resp: &mut tiny_http::Response<std::io::Cursor<Vec<u8>>>) {
 }
 
 #[cfg(debug_assertions)]
+fn dev_field<'a, T: serde::Deserialize<'a>>(
+    args: &'a serde_json::Value,
+    key: &str,
+) -> Result<T, String> {
+    T::deserialize(&args[key]).map_err(|_| format!("参数 {key} 缺失或格式不正确"))
+}
+
+#[cfg(debug_assertions)]
+fn dev_response<T: serde::Serialize>(
+    call: impl FnOnce() -> Result<T, String>,
+) -> serde_json::Value {
+    match call() {
+        Ok(data) => serde_json::json!({ "ok": true, "data": data }),
+        Err(error) => serde_json::json!({ "ok": false, "error": error }),
+    }
+}
+
+#[cfg(debug_assertions)]
 fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> serde_json::Value {
     use rusqlite::params;
 
@@ -1313,25 +1475,18 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
         "get_sessions" => commands::session::get_sessions_impl(state)
             .map(|sessions| serde_json::json!({"ok": true, "data": sessions}))
             .unwrap_or_else(|error| serde_json::json!({"ok": false, "error": error})),
-        "get_context_usage" => {
-            let session_id = args
-                .get("session_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            commands::session::get_context_usage_impl(state, session_id)
-                .map(|usage| serde_json::json!({"ok": true, "data": usage}))
-                .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
-        }
-        "get_session_usage" => {
-            let session_id = args
-                .get("session_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let tracker = crate::llm::UsageTracker::new(state.db.clone());
-            tracker
-                .get_session_usage(session_id)
-                .map(|usage| serde_json::json!({"ok": true, "data": usage}))
-                .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e.to_string()}))
+        "get_context_usage" | "get_session_usage" => {
+            let key = if args.get("sessionId").is_none() && args.get("session_id").is_some() {
+                "session_id"
+            } else {
+                "sessionId"
+            };
+            let session_id = dev_field::<&str>(args, key);
+            if cmd == "get_context_usage" {
+                dev_response(|| commands::session::get_context_usage_impl(state, session_id?))
+            } else {
+                dev_response(|| commands::usage::get_session_usage_impl(state, session_id?))
+            }
         }
         "update_session_title" => {
             let id = args
@@ -1501,19 +1656,14 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
                 .map(|_| serde_json::json!({"ok": true}))
                 .unwrap_or_else(|error| serde_json::json!({"ok": false, "error": error}))
         }
-        "update_message_content" => {
-            let message_id = args
-                .get("messageId")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let content = args
-                .get("content")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            commands::message::update_message_content_impl(state, None, message_id, content)
-                .map(|_| serde_json::json!({"ok": true}))
-                .unwrap_or_else(|error| serde_json::json!({"ok": false, "error": error}))
-        }
+        "update_message_content" => dev_response(|| {
+            commands::message::update_message_content_impl(
+                state,
+                None,
+                dev_field(args, "messageId")?,
+                dev_field(args, "content")?,
+            )
+        }),
         "resolve_agent_confirmation" => {
             // Production Tauri IPC passes the typed request as `{ req: ... }`.
             // Accept that shape here as well, while retaining compatibility
@@ -2163,197 +2313,81 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
                 .map(|_| serde_json::json!({"ok": true}))
                 .unwrap_or_else(|error| serde_json::json!({"ok": false, "error": error}))
         }
-        "get_automation_dashboard" => {
-            let pending = args
-                .get("pendingRequests")
-                .filter(|value| !value.is_null())
-                .map(|value| {
-                    serde_json::from_value::<Vec<commands::automation::AutomationRunRequest>>(
-                        value.clone(),
-                    )
-                })
-                .transpose();
-            pending
-                .map_err(|error| error.to_string())
-                .and_then(|pending| {
-                    commands::automation::get_automation_dashboard_with_requests(
-                        state,
-                        pending.as_deref().unwrap_or_default(),
-                    )
-                })
-                .map(|v| serde_json::json!({"ok": true, "data": v}))
-                .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
-        }
-        "get_automations" => commands::automation::get_automations_impl(state)
-            .map(|v| serde_json::json!({"ok": true, "data": v}))
-            .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e})),
-        "get_workspace_automation_overview" => {
-            let workspace_id = args
-                .get("workspaceId")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            commands::automation::get_workspace_automation_overview_impl(state, workspace_id)
-                .map(|v| serde_json::json!({"ok": true, "data": v}))
-                .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
-        }
-        "set_automation_enabled" => {
-            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or_default();
-            let enabled = args
-                .get("enabled")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            commands::automation::set_automation_enabled_impl(state, id, enabled)
-                .map(|_| serde_json::json!({"ok": true, "data": null}))
-                .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
-        }
-        "update_automation_daily_time" => {
-            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or_default();
-            let expected_trigger_value = args
-                .get("expectedTriggerValue")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let time = args
-                .get("time")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
+        "get_automation_dashboard" => dev_response(|| {
+            commands::automation::get_automation_dashboard_with_requests(
+                state,
+                &dev_field::<Option<Vec<_>>>(args, "pendingRequests")?.unwrap_or_default(),
+            )
+        }),
+        "get_automations" => dev_response(|| commands::automation::get_automations_impl(state)),
+        "get_workspace_automation_overview" => dev_response(|| {
+            commands::automation::get_workspace_automation_overview_impl(
+                state,
+                dev_field(args, "workspaceId")?,
+            )
+        }),
+        "set_automation_enabled" => dev_response(|| {
+            commands::automation::set_automation_enabled_impl(
+                state,
+                dev_field(args, "id")?,
+                dev_field(args, "enabled")?,
+            )
+        }),
+        "update_automation_daily_time" => dev_response(|| {
             commands::automation::update_automation_daily_time_impl(
                 state,
-                id,
-                expected_trigger_value,
-                time,
+                dev_field(args, "id")?,
+                dev_field(args, "expectedTriggerValue")?,
+                dev_field(args, "time")?,
             )
-            .map(|_| serde_json::json!({"ok": true, "data": null}))
-            .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
-        }
-        "create_maa_automation" => {
-            let timeout_seconds = match args.get("timeoutSeconds") {
-                None | Some(serde_json::Value::Null) => Ok(None),
-                Some(value) => value
-                    .as_u64()
-                    .map(Some)
-                    .ok_or_else(|| "MAA 超时时间必须是正整数秒".to_string()),
-            };
-            timeout_seconds
-                .and_then(|timeout_seconds| {
-                    commands::automation::create_maa_automation_impl(
-                        state,
-                        args.get("title")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default()
-                            .to_string(),
-                        args.get("triggerValue")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default()
-                            .to_string(),
-                        args.get("workspaceId")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default()
-                            .to_string(),
-                        args.get("appId")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default()
-                            .to_string(),
-                        args.get("launchEmulator")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false),
-                        timeout_seconds,
-                    )
-                })
-                .map(|v| serde_json::json!({"ok": true, "data": v}))
-                .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
-        }
+        }),
+        "create_maa_automation" => dev_response(|| {
+            commands::automation::create_maa_automation_impl(
+                state,
+                dev_field(args, "title")?,
+                dev_field(args, "triggerValue")?,
+                dev_field(args, "workspaceId")?,
+                dev_field(args, "appId")?,
+                dev_field(args, "launchEmulator")?,
+                dev_field(args, "timeoutSeconds")?,
+            )
+        }),
         "get_autostart" | "set_autostart" => {
             serde_json::json!({"ok": false, "error": "开机启动设置仅可在桌面应用中使用；开发 HTTP 不访问或修改系统自启。"})
         }
-        "create_automation" => {
-            let title = args
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let prompt = args
-                .get("prompt")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let trigger_kind = args
-                .get("triggerKind")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let trigger_value = args
-                .get("triggerValue")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let permission_summary = args
-                .get("permissionSummary")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let executor_kind = args
-                .get("executorKind")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            let workspace_id = args
-                .get("workspaceId")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            let script_path = args
-                .get("scriptPath")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            let script_args = args
-                .get("scriptArgs")
-                .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok());
-            let working_dir = args
-                .get("workingDir")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            let timeout_seconds = args.get("timeoutSeconds").and_then(|v| v.as_u64());
+        "create_automation" => dev_response(|| {
             commands::automation::create_automation_impl(
                 state,
-                title,
-                prompt,
-                trigger_kind,
-                trigger_value,
-                permission_summary,
-                executor_kind,
-                workspace_id,
-                script_path,
-                script_args,
-                working_dir,
-                timeout_seconds,
+                dev_field(args, "title")?,
+                dev_field(args, "prompt")?,
+                dev_field(args, "triggerKind")?,
+                dev_field(args, "triggerValue")?,
+                dev_field(args, "permissionSummary")?,
+                dev_field(args, "executorKind")?,
+                dev_field(args, "workspaceId")?,
+                dev_field(args, "scriptPath")?,
+                dev_field(args, "scriptArgs")?,
+                dev_field(args, "workingDir")?,
+                dev_field(args, "timeoutSeconds")?,
             )
-            .map(|v| serde_json::json!({"ok": true, "data": v}))
-            .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
-        }
-        "delete_automation" => {
-            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or_default();
-            commands::automation::delete_automation_impl(state, id)
-                .map(|_| serde_json::json!({"ok": true, "data": null}))
-                .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
-        }
-        "stop_automation_run" => {
-            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or_default();
-            let run_id = args
-                .get("runId")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            commands::automation::stop_automation_run_impl(state, id, run_id)
-                .map(|_| serde_json::json!({"ok": true, "data": null}))
-                .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
-        }
-        "restore_automation_schedule" => {
-            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or_default();
-            let run_id = args
-                .get("runId")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            commands::automation::restore_automation_schedule_impl(state, id, run_id)
-                .map(|_| serde_json::json!({"ok": true, "data": null}))
-                .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
-        }
+        }),
+        "delete_automation" => dev_response(|| {
+            commands::automation::delete_automation_impl(state, dev_field(args, "id")?)
+        }),
+        "stop_automation_run" => dev_response(|| {
+            commands::automation::stop_automation_run_impl(
+                state,
+                dev_field(args, "id")?,
+                dev_field(args, "runId")?,
+            )
+        }),
+        "restore_automation_schedule" => dev_response(|| {
+            commands::automation::restore_automation_schedule_impl(
+                state,
+                dev_field(args, "id")?,
+                dev_field(args, "runId")?,
+            )
+        }),
         "run_due_automations" => {
             // Dev HTTP has no AppHandle/native notification host. Never consume
             // an occurrence through the test-only, non-delivering core seam.
@@ -2366,15 +2400,9 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
             };
             serde_json::json!({"ok": true, "data": start})
         }
-        "get_automation_runs" => {
-            let id = args
-                .get("automationId")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            commands::automation::get_automation_runs_impl(state, id)
-                .map(|v| serde_json::json!({"ok": true, "data": v}))
-                .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
-        }
+        "get_automation_runs" => dev_response(|| {
+            commands::automation::get_automation_runs_impl(state, dev_field(args, "automationId")?)
+        }),
         "get_channel_connections" => commands::channel::get_channel_connections_impl(state)
             .map(|v| serde_json::json!({"ok": true, "data": v}))
             .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e})),

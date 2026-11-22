@@ -163,6 +163,81 @@ fn manual_request_receipt_is_persisted_before_launch_and_duplicate_cannot_relaun
     );
 }
 
+#[test]
+fn invalid_saved_process_config_rejects_manual_runs_and_pauses_only_affected_schedules() {
+    let state = setup();
+    {
+        let conn = state.db.lock().unwrap();
+        conn.execute(
+            "UPDATE automations SET script_args='[1]' WHERE id='script'",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO automations(id,title,prompt,trigger_kind,trigger_value,enabled,permission_summary,
+             executor_kind,script_args,timeout_seconds,next_run_at,created_at,updated_at)
+             VALUES('negative','Negative','','schedule','每天 09:00',1,'','script','[]',-1,10,1,1),
+                   ('valid','Valid','','schedule','每天 09:00',1,'','script','[\"--dry-run\"]',30,10,1,1);",
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        get_automation_dashboard_impl(&state).unwrap().items.len(),
+        3
+    );
+
+    let bad_configurations = [("script", "脚本参数"), ("negative", "脚本超时")];
+    for (id, reason) in bad_configurations {
+        assert!(matches!(
+            run_automation_now_with_events_impl(
+                &state,
+                id,
+                Some("a509f7f8-846e-43c2-9cef-39bfd9a430e1"),
+                &|| {},
+                &|_| panic!("the invalid script must not receive an execution ticket"),
+            ),
+            Err(ManualRunError::NotStarted(error)) if error.contains(reason)
+        ));
+        assert!(get_automation_runs_impl(&state, id).unwrap().is_empty());
+    }
+
+    let batch = dispatch_due_automations(&state, 15, &|| {}, &|ticket| {
+        assert_eq!(ticket.automation.id, "valid");
+        assert_eq!(ticket.automation.script_args, ["--dry-run"]);
+        assert_eq!(ticket.automation.timeout_seconds, 30);
+        execute_ticket(&state, ticket, &|| {}, &|state, automation, _, _| {
+            completed(state, automation)
+        })
+        .map(|_| ())
+    })
+    .unwrap();
+    assert!(!batch.failed);
+    assert_eq!(
+        get_automation_runs_impl(&state, "valid").unwrap()[0].status,
+        "completed"
+    );
+    let dashboard = get_automation_dashboard_impl(&state).unwrap();
+    for (id, reason) in bad_configurations {
+        let item = dashboard
+            .items
+            .iter()
+            .find(|item| item.automation.id == id)
+            .unwrap();
+        assert!(!item.automation.enabled);
+        assert_eq!(item.automation.next_run_at, None);
+        let runs = get_automation_runs_impl(&state, id).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, "needs_attention");
+        assert_eq!(runs[0].scheduled_at, Some(10));
+        assert!(runs[0].summary.contains(reason));
+        delete_automation_impl(&state, id).unwrap();
+    }
+    assert_eq!(
+        get_automation_dashboard_impl(&state).unwrap().items.len(),
+        1
+    );
+}
+
 fn owner(state: &AppState) -> Option<String> {
     state
         .db

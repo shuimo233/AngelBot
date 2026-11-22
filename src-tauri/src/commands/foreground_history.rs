@@ -8,7 +8,7 @@
 use crate::agent::task_facts::{
     persist_task_facts, PlanStepFact, PlanStepStatus, TaskFacts, TaskTerminalReason,
 };
-use crate::agent::{derive_run_state, RunStateInput};
+use crate::agent::{derive_run_state, AgentRunStatus, ConfirmationState, RunStateInput};
 use crate::commands::foreground_message_contracts::{
     AgentTaskRun, Message, ToolCallInfo, ToolResultInfo,
 };
@@ -785,10 +785,6 @@ fn is_provider_terminal_failure(tool_name: &str, output: &str) -> bool {
         && (output.starts_with("模型连续") || output.starts_with("模型请求未完成"))
 }
 
-fn is_soft_paused_agent_response(content: &str) -> bool {
-    content.starts_with("已暂停，等待用户介入（")
-}
-
 fn has_unknown_result(message: &Message) -> bool {
     message.tool_results.iter().flatten().any(|result| {
         crate::agent::ToolResult::is_result_unknown(
@@ -897,48 +893,58 @@ fn receipt_run_state(
 }
 
 pub(crate) fn summarize_task_run(message: &Message, goal: String) -> Option<AgentTaskRun> {
-    let stopped = message.task_facts.as_ref().is_some_and(|facts| {
-        facts.terminal_reason == Some(crate::agent::task_facts::TaskTerminalReason::Stopped)
-    });
+    let terminal_reason = message
+        .task_facts
+        .as_ref()
+        .and_then(|facts| facts.terminal_reason.as_ref());
     let tool_calls = message.tool_calls.as_deref().unwrap_or(&[]);
-    if tool_calls.is_empty() && !stopped {
+    if tool_calls.is_empty()
+        && !matches!(
+            terminal_reason,
+            Some(TaskTerminalReason::Stopped | TaskTerminalReason::NeedsAttention)
+        )
+    {
         return None;
     }
     let results = message.tool_results.as_deref().unwrap_or(&[]);
     let has_unknown_result = has_unknown_result(message);
-    let completed_step_count = results.iter().filter(|r| r.success).count();
-    let run_state = receipt_run_state(tool_calls, results, false);
-    let (status, confirmation_state, resumable) = if stopped {
-        (
-            crate::agent::AgentRunStatus::Stopped.as_str().to_string(),
-            crate::agent::ConfirmationState::None.as_str().to_string(),
-            false,
-        )
-    } else if is_soft_paused_agent_response(&message.content) {
-        (
-            crate::agent::AgentRunStatus::NeedsAttention
-                .as_str()
-                .to_string(),
-            crate::agent::ConfirmationState::None.as_str().to_string(),
-            true,
-        )
-    } else {
-        (
-            run_state.status.as_str().to_string(),
-            run_state.confirmation.as_str().to_string(),
-            run_state.resumable,
-        )
-    };
+    let mut run_state = receipt_run_state(tool_calls, results, false);
+    match terminal_reason {
+        Some(TaskTerminalReason::Stopped) => {
+            run_state.status = AgentRunStatus::Stopped;
+            run_state.confirmation = ConfirmationState::None;
+            run_state.resumable = false;
+        }
+        Some(TaskTerminalReason::NeedsAttention)
+            if run_state.status == AgentRunStatus::Completed =>
+        {
+            run_state.status = AgentRunStatus::NeedsAttention;
+            run_state.resumable = true;
+        }
+        _ => {}
+    }
     Some(AgentTaskRun {
         id: message.id.clone(),
         goal,
-        status,
+        status: run_state.status.as_str().into(),
         plan: tool_calls.iter().map(|call| call.name.clone()).collect(),
-        confirmation_state,
-        resumable: resumable && !has_unknown_result,
+        confirmation_state: run_state.confirmation.as_str().into(),
+        resumable: run_state.resumable && !has_unknown_result,
         step_count: tool_calls.len(),
-        completed_step_count,
+        completed_step_count: results.iter().filter(|result| result.success).count(),
     })
+}
+
+/// Reconstruct older history entries that predate durable pause facts.
+pub(super) fn summarize_legacy_task_run(message: &Message, goal: String) -> Option<AgentTaskRun> {
+    let mut summary = summarize_task_run(message, goal)?;
+    if summary.status == AgentRunStatus::Completed.as_str()
+        && message.content.starts_with("已暂停，等待用户介入（")
+    {
+        summary.status = AgentRunStatus::NeedsAttention.as_str().into();
+        summary.resumable = !has_unknown_result(message);
+    }
+    Some(summary)
 }
 
 pub(crate) fn hydrate_task_runs(messages: &mut [Message]) {
@@ -952,7 +958,7 @@ pub(crate) fn hydrate_task_runs(messages: &mut [Message]) {
             continue;
         }
         if let Some(goal) = last_user_goal.clone() {
-            message.task_run = summarize_task_run(message, goal);
+            message.task_run = summarize_legacy_task_run(message, goal);
         }
     }
 }
@@ -1413,7 +1419,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_tool_outcomes_are_not_resumable_in_current_or_legacy_history() {
+    fn soft_pause_and_legacy_history_preserve_specific_receipt_outcomes() {
         let conn = Connection::open_in_memory().unwrap();
         crate::db::migrate(&conn).unwrap();
         conn.execute_batch("INSERT INTO sessions(id,title,work_dir,created_at,updated_at) VALUES('s','test','.',1,1);
@@ -1479,15 +1485,84 @@ mod tests {
         assert!(!history[0].task_run.as_ref().unwrap().resumable);
 
         let mut message = history.remove(0);
-        for (success, output, expected) in [
-            (false, "Temporary failure before dispatch", true),
-            (true, r#"{"code":"RESULT_UNKNOWN"}"#, false),
+        let mut facts = TaskFacts::new("Save draft");
+        facts.terminal_reason = Some(TaskTerminalReason::NeedsAttention);
+        message.task_facts = Some(facts);
+        message.content = "已暂停，等待用户介入（等待下一步）。".into();
+        for (name, success, output, confirmation, status, expected) in [
+            (
+                "mcp_owned_write",
+                false,
+                "Temporary failure before dispatch",
+                None,
+                "needs_attention",
+                true,
+            ),
+            (
+                "mcp_owned_write",
+                false,
+                r#"Error: {"code":"RESULT_UNKNOWN","message":"inspect first"}"#,
+                None,
+                "needs_attention",
+                false,
+            ),
+            (
+                "mcp_owned_write",
+                true,
+                r#"{"code":"RESULT_UNKNOWN"}"#,
+                None,
+                "needs_attention",
+                true,
+            ),
+            (
+                "agent_loop",
+                false,
+                "模型请求未完成。请检查模型连接，恢复后可继续任务。此前已完成的操作结果已保留，不会自动重做。",
+                None,
+                "provider_unavailable",
+                false,
+            ),
+            (
+                "mcp_owned_write",
+                false,
+                "Confirmation rejected by user",
+                Some("rejected"),
+                "needs_attention",
+                true,
+            ),
+            (
+                "mcp_owned_write",
+                false,
+                "Confirmation required",
+                Some("pending"),
+                "awaiting_confirmation",
+                true,
+            ),
+            (
+                "mcp_owned_write",
+                true,
+                "Confirmation approved and saved",
+                Some("approved"),
+                "needs_attention",
+                true,
+            ),
         ] {
+            message.tool_calls.as_mut().unwrap()[0].name = name.into();
             let result = &mut message.tool_results.as_mut().unwrap()[0];
+            result.tool_name = name.into();
             result.success = success;
             result.output = output.into();
-            let run = summarize_task_run(&message, "Save draft".into()).unwrap();
-            assert_eq!(run.resumable, expected);
+            result.confirmation_required = confirmation.is_some();
+            result.confirmation_status = confirmation.map(str::to_owned);
+            let current = summarize_task_run(&message, "Save draft".into()).unwrap();
+            let current_facts = message.task_facts.take();
+            let legacy = summarize_legacy_task_run(&message, "Save draft".into()).unwrap();
+            message.task_facts = current_facts;
+            for run in [current, legacy] {
+                assert_eq!(run.status, status, "{output}");
+                assert_eq!(run.confirmation_state, confirmation.unwrap_or("none"), "{output}");
+                assert_eq!(run.resumable, expected, "{output}");
+            }
         }
     }
 

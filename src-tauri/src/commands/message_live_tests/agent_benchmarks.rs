@@ -2067,7 +2067,7 @@ fn configured_agent_benchmarks() {
                 };
                 row["status"]=serde_json::json!(status);
                 match response {
-                    AgentResponse::TextWithToolCalls {text,steps}=>{row["text"]=serde_json::json!(text);row["steps"]=serde_json::json!(steps);},
+                    AgentResponse::TextWithToolCalls {text,steps}|AgentResponse::Paused {text,steps}=>{row["text"]=serde_json::json!(text);row["steps"]=serde_json::json!(steps);},
                     AgentResponse::Text(text)=>row["text"]=serde_json::json!(text),
                     AgentResponse::Error(_)=>row["status"]=serde_json::json!("runner_error"),
                 }

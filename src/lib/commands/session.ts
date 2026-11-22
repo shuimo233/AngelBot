@@ -64,5 +64,5 @@ export async function updateSessionModel(sessionId: string, agentProvider: strin
 }
 
 export async function getContextUsage(sessionId: string): Promise<ContextUsage> {
-  return invoke<ContextUsage>('get_context_usage', { session_id: sessionId });
+  return invoke<ContextUsage>('get_context_usage', { sessionId });
 }

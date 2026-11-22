@@ -688,24 +688,49 @@ pub fn get_automation_dashboard_with_requests(
 }
 
 fn automation_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Automation> {
-    let raw_args: String = row.get(9)?;
-    Ok(Automation {
-        id: row.get(0)?,
-        title: row.get(1)?,
-        prompt: row.get(2)?,
-        trigger_kind: row.get(3)?,
-        trigger_value: row.get(4)?,
-        enabled: row.get::<_, i64>(5)? != 0,
-        permission_summary: row.get(6)?,
-        executor_kind: row.get(7)?,
-        script_path: row.get(8)?,
-        script_args: parse_script_args(&raw_args).unwrap_or_default(),
-        working_dir: row.get(10)?,
-        timeout_seconds: row.get::<_, i64>(11)? as u64,
-        next_run_at: row.get(12)?,
-        last_run_at: row.get(13)?,
-        workspace_id: row.get(14)?,
-    })
+    automation_from_row_with_process_validation(row).map(|(automation, _)| automation)
+}
+
+fn automation_from_row_with_process_validation(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(Automation, Option<String>)> {
+    let executor_kind: String = row.get(7)?;
+    let script_args = row
+        .get::<_, String>(9)
+        .map_err(|_| "脚本参数必须是字符串数组".to_string())
+        .and_then(|raw| parse_script_args(&raw));
+    let timeout_seconds = row
+        .get::<_, u64>(11)
+        .map_err(|_| "脚本超时必须是非负整数".to_string())
+        .and_then(|seconds| normalize_timeout(Some(seconds)));
+    let process_config_error = script_args
+        .as_ref()
+        .err()
+        .filter(|_| executor_kind == "script")
+        .or_else(|| timeout_seconds.as_ref().err())
+        .cloned();
+    // Keep the definition visible and removable even if its process settings
+    // cannot be read. Admission checks the error before issuing a ticket.
+    Ok((
+        Automation {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            prompt: row.get(2)?,
+            trigger_kind: row.get(3)?,
+            trigger_value: row.get(4)?,
+            enabled: row.get::<_, i64>(5)? != 0,
+            permission_summary: row.get(6)?,
+            executor_kind,
+            script_path: row.get(8)?,
+            script_args: script_args.unwrap_or_default(),
+            working_dir: row.get(10)?,
+            timeout_seconds: timeout_seconds.unwrap_or_default(),
+            next_run_at: row.get(12)?,
+            last_run_at: row.get(13)?,
+            workspace_id: row.get(14)?,
+        },
+        process_config_error,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]

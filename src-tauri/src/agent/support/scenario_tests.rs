@@ -784,7 +784,9 @@ mod scenario_tests {
 
         // Should complete (not panic) even when hitting iteration limit
         match result {
-            AgentResponse::Text(_) | AgentResponse::TextWithToolCalls { .. } => {
+            AgentResponse::Text(_)
+            | AgentResponse::TextWithToolCalls { .. }
+            | AgentResponse::Paused { .. } => {
                 // Should produce some result, not hang
             }
             AgentResponse::Error(e) => {
