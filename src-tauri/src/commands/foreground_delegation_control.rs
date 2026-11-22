@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use crate::agent::{
     delegation_service::{DelegationServiceError, DelegationServiceHandle},
     delivery_inbox::{DecisionOutcome, ParentDecision},
+    materializer::MaterializationError,
     tool::{Tool, ToolExecutionContext, ToolHandler, ToolResult},
     ToolRegistry,
 };
@@ -258,7 +259,7 @@ impl MaterializeDelegatedChange {
                 "materialize_delegated_change",
                 decision_result_json(delivery_id, outcome, "canonical_workspace"),
             ),
-            Err(error) => ToolResult::error("materialize_delegated_change", decision_error(error)),
+            Err(error) => materialization_error_result(error),
         }
     }
 }
@@ -386,6 +387,19 @@ fn decision_result_json(
     .unwrap_or_else(|_| "{\"status\":\"recorded\"}".to_string())
 }
 
+fn materialization_error_result(error: DelegationServiceError) -> ToolResult {
+    let indeterminate = error == DelegationServiceError::MaterializationInProgress;
+    let message = decision_error(error);
+    if indeterminate {
+        ToolResult::terminate_batch(
+            "materialize_delegated_change",
+            json!({"code": "RESULT_UNKNOWN", "message": message}).to_string(),
+        )
+    } else {
+        ToolResult::error("materialize_delegated_change", message)
+    }
+}
+
 fn decision_error(error: DelegationServiceError) -> String {
     match error {
         DelegationServiceError::Inbox => {
@@ -409,6 +423,15 @@ fn decision_error(error: DelegationServiceError) -> String {
             "canonical write outcome is unknown; inspect the project before retrying, cancelling or discarding its recovery evidence".to_string(),
         DelegationServiceError::WorkspaceBusy =>
             "another reviewed change is being applied to this project; this request performed no canonical write and its candidate remains available; wait for the active operation to finish".to_string(),
+        DelegationServiceError::MaterializationRefused(reason) => {
+            let detail = match reason {
+                MaterializationError::WorkspaceDirty => "the project checkout has local changes",
+                MaterializationError::WorkspaceDrift => "the project HEAD changed since the candidate was reviewed",
+                MaterializationError::GitFailed => "Git could not complete the apply",
+                _ => "the approved attempt has a terminal refusal receipt",
+            };
+            format!("The reviewed change was not applied because {detail}. Its approval ended. The candidate can still be inspected or discarded.")
+        }
         DelegationServiceError::Stopped => "delegated delivery control is stopped".to_string(),
         _ => "delegated delivery decision failed".to_string(),
     }
@@ -434,6 +457,19 @@ mod tests {
         let unknown = decision_error(DelegationServiceError::MaterializationInProgress);
         assert!(unknown.contains("outcome is unknown"));
         assert!(unknown.contains("before retrying"));
+        let refused = decision_error(DelegationServiceError::MaterializationRefused(
+            MaterializationError::WorkspaceDirty,
+        ));
+        assert!(refused.contains("checkout has local changes"));
+        assert!(refused.contains("approval ended"));
+        assert!(
+            materialization_error_result(DelegationServiceError::MaterializationInProgress)
+                .requires_user_review()
+        );
+        assert!(
+            !materialization_error_result(DelegationServiceError::WorkspaceBusy)
+                .requires_user_review()
+        );
     }
 
     #[test]

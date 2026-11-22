@@ -1521,12 +1521,25 @@ fn run_automation_now_with_events_impl(
     on_update: &dyn Fn(),
     on_complete: &dyn Fn(script_admission::OwnedRunOutcome),
 ) -> Result<Option<ReminderNotification>, ManualRunError> {
-    let automation = get_automations_impl(state)?
-        .into_iter()
-        .find(|item| item.id == id)
+    let mut conn = state.db.lock().map_err(|error| error.to_string())?;
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| error.to_string())?;
+    let automation = transaction
+        .query_row(
+            &format!("SELECT {AUTOMATION_COLUMNS_SQL} FROM automations a WHERE a.id=?1"),
+            [id],
+            automation_from_row,
+        )
+        .optional()
+        .map_err(|error| error.to_string())?
         .ok_or_else(|| ManualRunError::NotStarted("未找到自动化任务".into()))?;
     let now = Utc::now().timestamp();
     if is_owned_executor(&automation.executor_kind) {
+        // The process executor has its own durable admission and rechecks the
+        // stored definition before a ticket can start.
+        drop(transaction);
+        drop(conn);
         let origin = manual_run_id.map_or(
             script_admission::Origin::Manual,
             script_admission::Origin::ManualRequest,
@@ -1548,50 +1561,39 @@ fn run_automation_now_with_events_impl(
         }
         return Ok(None);
     }
-    {
-        let mut conn = state.db.lock().map_err(|error| error.to_string())?;
-        let transaction = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| error.to_string())?;
-        if let Some(run_id) = manual_run_id {
-            if manual_run_exists(&transaction, id, run_id)? {
-                return Ok(None);
-            }
-        }
-        if pause_unsupported_schedule_in_tx(&transaction, &automation, now, None)? {
-            transaction.commit().map_err(|error| error.to_string())?;
-            return Err(ManualRunError::NotStarted(
-                "自动化使用了不支持的定时频率，已暂停；请重新配置为每日定时或一次性提醒"
-                    .to_string(),
-            ));
-        }
-        if automation.executor_kind == "agent" {
-            persist_agent_automation_run_in_tx(
-                &transaction,
-                &automation,
-                now,
-                None,
-                manual_run_id,
-            )?;
-            transaction.commit().map_err(|error| error.to_string())?;
+    // Keep the selected schedule and its update in one transaction so a
+    // concurrent schedule edit cannot be overwritten with the old next time.
+    if let Some(run_id) = manual_run_id {
+        if manual_run_exists(&transaction, id, run_id)? {
             return Ok(None);
         }
-        if automation.executor_kind == "notification" {
-            let run_id = persist_automation_run_in_conn(
-                &transaction,
-                &automation,
-                notification_run_result(),
-                now,
-                None,
-                manual_run_id,
-            )?;
-            transaction.commit().map_err(|error| error.to_string())?;
-            return Ok(notification_for_automation(&automation, run_id, None));
-        }
-        Err(ManualRunError::NotStarted(
-            "该执行方式必须通过受控的自动化派发路径运行".into(),
-        ))
     }
+    if pause_unsupported_schedule_in_tx(&transaction, &automation, now, None)? {
+        transaction.commit().map_err(|error| error.to_string())?;
+        return Err(ManualRunError::NotStarted(
+            "自动化使用了不支持的定时频率，已暂停；请重新配置为每日定时或一次性提醒".to_string(),
+        ));
+    }
+    if automation.executor_kind == "agent" {
+        persist_agent_automation_run_in_tx(&transaction, &automation, now, None, manual_run_id)?;
+        transaction.commit().map_err(|error| error.to_string())?;
+        return Ok(None);
+    }
+    if automation.executor_kind == "notification" {
+        let run_id = persist_automation_run_in_conn(
+            &transaction,
+            &automation,
+            notification_run_result(),
+            now,
+            None,
+            manual_run_id,
+        )?;
+        transaction.commit().map_err(|error| error.to_string())?;
+        return Ok(notification_for_automation(&automation, run_id, None));
+    }
+    Err(ManualRunError::NotStarted(
+        "该执行方式必须通过受控的自动化派发路径运行".into(),
+    ))
 }
 
 fn execute_owned_automation(
@@ -3047,6 +3049,92 @@ mod tests {
 
     use crate::agent::shared_db::SharedDb;
     use crate::db::migrate;
+
+    #[test]
+    fn manual_run_preserves_a_schedule_edit_committed_during_admission() {
+        use std::cell::RefCell;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        thread_local! {
+            static BUSY_HANDSHAKE: RefCell<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> =
+                const { RefCell::new(None) };
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("automation.db");
+        let connection = Connection::open(&path).unwrap();
+        migrate(&connection).unwrap();
+        connection.execute_batch(
+            "INSERT INTO projects(id,name,path,kind,created_at,updated_at)
+             VALUES ('project-schedule','Project','C:/fixture','project',1,1);
+             INSERT INTO automations(id,title,prompt,trigger_kind,trigger_value,enabled,permission_summary,
+                                     executor_kind,workspace_id,script_args,timeout_seconds,next_run_at,created_at,updated_at)
+             VALUES ('daily','Review progress','Summarize pending notes','schedule','每天 08:00',1,'',
+                     'agent','project-schedule','[]',300,1,1,1);",
+        ).unwrap();
+        let mut state = crate::tests::test_app_state();
+        state.db = Arc::new(Mutex::new(connection));
+        let mut editor = Connection::open(&path).unwrap();
+        let edit = editor
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        // The pending edit lets an out-of-transaction SELECT see the old
+        // schedule, then blocks the manual run's write admission.
+        edit.execute(
+            "UPDATE automations SET trigger_value='每天 09:00',next_run_at=?1 WHERE id='daily'",
+            [next_run_at(
+                "schedule",
+                "每天 09:00",
+                Utc::now().timestamp(),
+            )],
+        )
+        .unwrap();
+
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let (committed_tx, committed_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let manual = scope.spawn(|| {
+                BUSY_HANDSHAKE.with(|handshake| {
+                    handshake.replace(Some((waiting_tx, committed_rx)));
+                });
+                state
+                    .db
+                    .lock()
+                    .unwrap()
+                    .busy_handler(Some(|_| {
+                        BUSY_HANDSHAKE.with(|handshake| {
+                            handshake
+                                .borrow_mut()
+                                .take()
+                                .is_some_and(|(waiting, committed)| {
+                                    waiting.send(()).is_ok()
+                                        && committed.recv_timeout(Duration::from_secs(5)).is_ok()
+                                })
+                        })
+                    }))
+                    .unwrap();
+                run_automation_now_impl(&state, "daily").unwrap();
+            });
+            waiting_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            edit.commit().unwrap();
+            committed_tx.send(()).unwrap();
+            manual.join().unwrap();
+        });
+
+        let conn = state.db.lock().unwrap();
+        let (time, next, started_at): (String, Option<i64>, i64) = conn
+            .query_row(
+                "SELECT automation.trigger_value,automation.next_run_at,run.started_at
+             FROM automations automation JOIN automation_runs run ON run.automation_id=automation.id
+             WHERE automation.id='daily'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(time, "每天 09:00");
+        assert_eq!(next, next_run_at("schedule", &time, started_at));
+    }
 
     #[test]
     fn startup_agent_is_inert_until_login_and_uses_the_existing_main_queue() {

@@ -501,6 +501,61 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[test]
+    fn file_commands_preserve_configured_roots_and_reject_incomplete_updates() {
+        use serde_json::json;
+        let state = test_app_state();
+        let temp = tempfile::tempdir().unwrap();
+        let global = temp.path().join("global");
+        let selected = temp.path().join("selected");
+        std::fs::create_dir(&global).unwrap();
+        std::fs::write(global.join("note.txt"), "global").unwrap();
+        {
+            let conn = state.db.lock().unwrap();
+            db::migrate(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO sessions (id, title, created_at, updated_at, work_dir) VALUES ('file-test', '', 1, 1, ?1)",
+                [selected.to_str().unwrap()],
+            ).unwrap();
+            conn.execute("INSERT OR REPLACE INTO settings (key,value,updated_at) VALUES ('work_directory',?1,1)", [global.to_str().unwrap()]).unwrap();
+        }
+        let call = |name: &str, args| handle_dev_command(name, &args, &state);
+        let file = json!({"session_id":"file-test","path":"note.txt"});
+        assert_eq!(
+            call("read_file", json!({"path":"note.txt"}))["data"],
+            "global"
+        );
+        assert_eq!(call("read_session_file", file.clone())["ok"], false);
+        assert_eq!(call("get_work_dir", json!({"sessionId":42}))["ok"], false);
+        std::fs::create_dir(&selected).unwrap();
+        std::fs::write(selected.join("note.txt"), "selected").unwrap();
+        assert_eq!(call("read_session_file", file.clone())["data"], "selected");
+        assert_eq!(call("write_session_file", file.clone())["ok"], false);
+        assert_eq!(
+            call("set_work_dir", json!({"sessionId":"file-test"}))["ok"],
+            false
+        );
+        assert_eq!(call("read_session_file", file)["data"], "selected");
+        let dirs = json!({"sessionId":"file-test","directories":[global]});
+        assert_eq!(call("set_session_read_dirs", dirs)["ok"], true);
+        let invalid = json!({"sessionId":"file-test","directories":[true]});
+        assert_eq!(call("set_session_read_dirs", invalid)["ok"], false);
+        let access = call("get_session_file_access", json!({"sessionId":"file-test"}));
+        assert_eq!(
+            access["data"]["additionalReadDirs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        // A configured root can disappear or be replaced by a regular file.
+        std::fs::rename(&global, temp.path().join("moved")).unwrap();
+        std::fs::write(&global, "offline").unwrap();
+        assert_eq!(call("read_file", json!({"path":"Cargo.toml"}))["ok"], false);
+        assert_eq!(call("get_work_dir", json!({}))["ok"], false);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
     fn dev_http_round_trips_notification_prefs_without_native_dispatch() {
         let state = test_app_state();
         db::migrate(&state.db.lock().unwrap()).unwrap();
@@ -714,6 +769,67 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[test]
+    fn dev_http_memory_library_persists_confirmation_content_and_retention() {
+        use serde_json::{json, Value};
+
+        let state = test_app_state();
+        let invoke = |command, args: Value| handle_dev_command(command, &args, &state);
+        assert_eq!(invoke("get_memory_stats", Value::Null)["ok"], false);
+        db::migrate(&state.db.lock().unwrap()).unwrap();
+
+        let mut memory = json!({
+            "id": "library-entry", "scope": "global", "category": "knowledge",
+            "content": "月报草稿", "importance": 3, "source": "user", "isPermanent": true
+        });
+        assert_eq!(
+            invoke("save_memory", json!({"memory": memory}))["ok"],
+            false
+        );
+        memory["userConfirmed"] = json!(true);
+        assert_eq!(
+            invoke("save_memory", json!({"memory": memory}))["data"],
+            "library-entry"
+        );
+        assert_eq!(
+            invoke("get_memory_stats", Value::Null)["data"],
+            json!({"total": 1, "active": 1, "summarized": 0, "archived": 0,
+                   "deleted": 0, "permanent": 1, "withEmbeddings": 0})
+        );
+
+        let update = invoke(
+            "update_memory",
+            json!({"req": {
+                "id": "library-entry", "scope": "global", "category": "knowledge",
+                "content": "月报原件", "importance": 4, "isPermanent": true
+            }}),
+        );
+        assert_eq!(update["ok"], true, "{update}");
+        let list = invoke("get_memories", Value::Null);
+        assert_eq!(list["data"][0]["content"], "月报原件");
+        assert_eq!(list["data"][0]["is_permanent"], true);
+        assert_eq!(
+            invoke("get_memories", json!({"includeReplaced": "true"}))["ok"],
+            false
+        );
+        let history = invoke("get_memory_history", json!({"memory_id": "library-entry"}));
+        assert!(history["data"].as_array().unwrap().iter().any(|entry| {
+            entry["operation"] == "update" && entry["previousContent"] == "月报草稿"
+        }));
+        assert_eq!(
+            invoke(
+                "set_memory_permanent",
+                json!({"id": "library-entry", "permanent": false})
+            )["ok"],
+            true
+        );
+        assert_eq!(
+            invoke("get_memory_stats", Value::Null)["data"]["permanent"],
+            0
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
     fn dev_http_learned_habits_share_the_owner_memory_store() {
         let state = test_app_state();
         {
@@ -880,6 +996,125 @@ mod tests {
         );
         assert_eq!(loaded["ok"], true);
         assert_eq!(loaded["data"], "full_access");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn execution_permission_expiry_matches_native_ipc_and_dev_http() {
+        use serde_json::{json, Value};
+        use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
+
+        let state = test_app_state();
+        db::migrate(&state.db.lock().unwrap()).unwrap();
+        let app = mock_builder()
+            .manage(state)
+            .invoke_handler(tauri::generate_handler![
+                commands::message::get_agent_execution_permission,
+                commands::message::get_agent_execution_permission_expiry,
+                commands::message::set_agent_execution_permission,
+            ])
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let state = app.state::<AppState>();
+        let invoke = |cmd: &str, args: Value| {
+            let dev = handle_dev_command(cmd, &args, &state);
+            let native = get_ipc_response(
+                &webview,
+                tauri::webview::InvokeRequest {
+                    cmd: cmd.into(),
+                    callback: tauri::ipc::CallbackFn(0),
+                    error: tauri::ipc::CallbackFn(1),
+                    url: if cfg!(any(windows, target_os = "android")) {
+                        "http://tauri.localhost"
+                    } else {
+                        "tauri://localhost"
+                    }
+                    .parse()
+                    .unwrap(),
+                    body: tauri::ipc::InvokeBody::Json(args),
+                    headers: Default::default(),
+                    invoke_key: INVOKE_KEY.into(),
+                },
+            );
+            let native = match native {
+                Ok(body) => json!({"ok":true,"data":body.deserialize::<Value>().unwrap()}),
+                Err(error) => json!({"ok":false,"error":error}),
+            };
+            assert_eq!(native, dev, "{cmd}");
+            native
+        };
+        let expire_at = chrono::Utc::now().timestamp() + 3600;
+        let set = "set_agent_execution_permission";
+        let get = "get_agent_execution_permission";
+        let expiry = "get_agent_execution_permission_expiry";
+
+        assert_eq!(
+            invoke(set, json!({"permission":"workspace_auto"}))["data"],
+            "workspace_auto"
+        );
+        assert_eq!(invoke(expiry, json!({}))["data"], Value::Null);
+        assert_eq!(
+            invoke(
+                set,
+                json!({"permission":"full_access","expiresAt":expire_at})
+            )["data"],
+            "full_access"
+        );
+        assert_eq!(invoke(expiry, json!({}))["data"], expire_at);
+        for args in [
+            json!({"permission":"ask","permanent":false}),
+            json!({"permission":"ask","permanent":true,"expiresAt":expire_at}),
+            json!({"permission":"ask","expiresAt":1}),
+            json!({"permission":"ask","expiresAt":"tomorrow"}),
+            json!({"permission":"ask","expiresAt":null}),
+            json!({"permission":"ask","permanent":null}),
+            json!({"permission":"ask","expiresAt":expire_at,"expires_at":expire_at}),
+        ] {
+            assert_eq!(invoke(set, args)["ok"], false);
+            assert_eq!(invoke(expiry, json!({}))["data"], expire_at);
+        }
+
+        state
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_settings_permission BEFORE INSERT ON settings
+             WHEN NEW.key='agent_execution_permission'
+             BEGIN SELECT RAISE(ABORT,'synthetic settings failure'); END;",
+            )
+            .unwrap();
+        assert_eq!(
+            invoke(set, json!({"permission":"ask","permanent":true}))["ok"],
+            false
+        );
+        assert_eq!(invoke(get, json!({}))["data"], "full_access");
+        assert_eq!(invoke(expiry, json!({}))["data"], expire_at);
+        let conn = state.db.lock().unwrap();
+        assert_eq!(
+            conn.query_row::<String, _, _>(
+                "SELECT value FROM settings WHERE key='agent_execution_permission'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap(),
+            "ask"
+        );
+        conn.execute_batch(
+            "DROP TRIGGER reject_settings_permission;
+             UPDATE agent_permission_grants SET expires_at=1 WHERE scope='global';",
+        )
+        .unwrap();
+        drop(conn);
+        assert_eq!(invoke(get, json!({}))["data"], "ask");
+        assert_eq!(
+            invoke(set, json!({"permission":"workspace_auto","permanent":true}))["data"],
+            "workspace_auto"
+        );
+        assert_eq!(invoke(expiry, json!({}))["data"], Value::Null);
     }
 
     #[cfg(debug_assertions)]
@@ -1283,6 +1518,22 @@ fn dev_field<'a, T: serde::Deserialize<'a>>(
     key: &str,
 ) -> Result<T, String> {
     T::deserialize(&args[key]).map_err(|_| format!("参数 {key} 缺失或格式不正确"))
+}
+
+#[cfg(debug_assertions)]
+fn dev_field_alias<'a, T: serde::Deserialize<'a>>(
+    args: &'a serde_json::Value,
+    key: &str,
+    alias: &str,
+) -> Result<T, String> {
+    dev_field(
+        args,
+        if args.get(key).is_none() && args.get(alias).is_some() {
+            alias
+        } else {
+            key
+        },
+    )
 }
 
 #[cfg(debug_assertions)]
@@ -1719,25 +1970,20 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
         "check_ollama" => crate::commands::check_ollama()
             .map(|v| serde_json::json!({"ok": true, "data": v}))
             .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e})),
-        "test_api_connection" => {
-            let url = args
-                .get("url")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let api_key = args
-                .get("apiKey")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-            let provider = args
-                .get("provider")
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            crate::commands::mcp::test_api_connection_core(url, api_key, provider)
-                .map(|v| serde_json::json!({"ok": true, "data": v}))
-                .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
-        }
+        "test_api_connection" => dev_response(|| {
+            commands::mcp::test_api_connection_impl(
+                None,
+                dev_field(args, "url")?,
+                dev_field(args, "apiKey")?,
+                dev_field(args, "provider")?,
+            )
+        }),
+        "test_model_connection" => dev_response(|| {
+            tauri::async_runtime::block_on(commands::model_connection::test_model_connection_impl(
+                None,
+                dev_field(args, "config")?,
+            ))
+        }),
         "match_personality_direction" => {
             let description = args
                 .get("description")
@@ -1782,16 +2028,7 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
             serde_json::json!({"ok": false, "error": "清空数据仅可在桌面应用中操作。"})
         }
         "read_file" => {
-            let path = args
-                .get("path")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let work_dir = crate::commands::file::resolve_work_dir(state, None)
-                .unwrap_or_else(|_| std::path::PathBuf::from("."));
-            crate::commands::file::read_file_core(&work_dir, &path)
-                .map(|v| serde_json::json!({"ok": true, "data": v}))
-                .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
+            dev_response(|| commands::file::read_scoped_file(state, None, dev_field(args, "path")?))
         }
         "search_messages" => {
             let query = args
@@ -1854,54 +2091,27 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
                 .map(|_| serde_json::json!({"ok": true}))
                 .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
         }
-        "get_work_dir" => {
-            let session_id = args
-                .get("sessionId")
-                .or_else(|| args.get("session_id"))
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            commands::file::resolve_work_dir(state, session_id.as_deref())
-                .map(|v| serde_json::json!({"ok": true, "data": commands::file::display_work_dir(&v)}))
-                .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
+        "get_work_dir" => dev_response(|| {
+            let session = dev_field_alias(args, "sessionId", "session_id")?;
+            commands::file::resolve_work_dir(state, session)
+                .map(|dir| commands::file::display_work_dir(&dir))
+        }),
+        "get_agent_execution_permission" => {
+            dev_response(|| commands::message::agent_execution_permission(state))
         }
-        "get_agent_execution_permission" => commands::message::agent_execution_permission(state)
-            .map(|v| serde_json::json!({"ok": true, "data": v}))
-            .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e})),
-        "set_agent_execution_permission" => {
-            let permission = args
-                .get("permission")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let expires_at = args
-                .get("expiresAt")
-                .or_else(|| args.get("expires_at"))
-                .and_then(|v| v.as_i64());
-            let permanent = args
-                .get("permanent")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            commands::message::set_agent_execution_permission_impl_with_expiry(
-                state, permission, expires_at, permanent,
+        "get_agent_execution_permission_expiry" => {
+            dev_response(|| commands::message::agent_execution_permission_expiry(state))
+        }
+        "set_agent_execution_permission" => dev_response(|| {
+            commands::message::set_agent_execution_permission_from_payload(state, args)
+        }),
+        "read_session_file" => dev_response(|| {
+            commands::file::read_scoped_file(
+                state,
+                Some(dev_field_alias(args, "sessionId", "session_id")?),
+                dev_field(args, "path")?,
             )
-            .map(|v| serde_json::json!({"ok": true, "data": v}))
-            .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
-        }
-        "read_session_file" => {
-            let session_id = args
-                .get("sessionId")
-                .or_else(|| args.get("session_id"))
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let path = args
-                .get("path")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            crate::commands::file::resolve_work_dir(state, Some(session_id))
-                .and_then(|work_dir| crate::commands::file::read_file_core(&work_dir, &path))
-                .map(|v| serde_json::json!({"ok": true, "data": v}))
-                .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
-        }
+        }),
         "save_session_file" => {
             // The Dev HTTP gateway has no parent native window/picker. Never
             // accept a destination path or pretend a browser download saved it.
@@ -1931,153 +2141,112 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
                 .map(|data| serde_json::json!({"ok": true, "data": data}))
                 .unwrap_or_else(|error| serde_json::json!({"ok": false, "error": error}))
         }
-        "list_work_dir" => {
-            let session_id = args
-                .get("sessionId")
-                .or_else(|| args.get("session_id"))
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let path = args
-                .get("path")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            crate::commands::file::list_work_dir_impl(state, session_id, &path)
-                .map(|v| serde_json::json!({"ok": true, "data": v}))
-                .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
-        }
-        "write_session_file" => {
-            let session_id = args
-                .get("sessionId")
-                .or_else(|| args.get("session_id"))
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let path = args
-                .get("path")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let content = args
-                .get("content")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            crate::commands::file::resolve_work_dir(state, Some(session_id))
-                .and_then(|work_dir| {
-                    crate::commands::file::write_file_core(&work_dir, path, content)
-                })
-                .map(|_| serde_json::json!({"ok": true, "data": null}))
-                .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
-        }
-        "load_api_config" => {
-            let config =
-                crate::commands::api_config::load_api_config_internal().unwrap_or_else(|| {
-                    crate::llm::ProviderConfig {
-                        protocol: None,
-                        auth_mode: crate::llm::ModelAuthMode::ApiKey,
-                        credential_ref: None,
-                        provider: "anthropic".to_string(),
-                        model: "claude-sonnet-4-20250514".to_string(),
-                        base_url: "https://api.anthropic.com".to_string(),
-                        api_key: String::new(),
-                        max_tokens: 4096,
-                        temperature: 0.7,
-                    }
-                });
-            serde_json::json!({"ok": true, "data": {
+        "list_work_dir" => dev_response(|| {
+            commands::file::list_work_dir_impl(
+                state,
+                dev_field_alias(args, "sessionId", "session_id")?,
+                dev_field(args, "path")?,
+            )
+        }),
+        "write_session_file" => dev_response(|| {
+            commands::file::write_session_file_impl(
+                state,
+                dev_field_alias(args, "sessionId", "session_id")?,
+                dev_field(args, "path")?,
+                dev_field(args, "content")?,
+            )
+        }),
+        "load_api_config" => dev_response(|| {
+            let config = crate::commands::api_config::load_api_config_internal()?
+                .ok_or_else(|| "模型配置无法读取或不完整。".to_owned())?;
+            let environment_key = !config.api_key.is_empty();
+            Ok(serde_json::json!({
                 "provider": config.provider,
                 "model": config.model,
                 "base_url": config.base_url,
                 "api_key": "",
                 "max_tokens": config.max_tokens,
                 "temperature": config.temperature,
-                "has_api_key": false,
-                "credential_source": "none",
+                "has_api_key": environment_key,
+                "credential_source": if environment_key { "environment" } else { "none" },
                 "auth_mode": config.auth_mode,
                 "protocol": config.protocol,
                 "plan_status_error": (config.auth_mode == crate::llm::ModelAuthMode::ChatgptPlan)
                     .then_some("浏览器开发模式无法读取 ChatGPT 授权，请在桌面应用中检查。"),
-            }})
-        }
+            }))
+        }),
         "chatgpt_plan_status" => serde_json::json!({
             "ok": false, "error": "浏览器开发模式无法读取 ChatGPT 授权，请在桌面应用中检查。"
         }),
-        "initialize_memory_controls" => {
-            serde_json::from_value(args.get("legacy").cloned().unwrap_or_default())
-                .map_err(|error| error.to_string())
-                .and_then(|legacy| commands::memory::initialize_memory_controls_impl(state, legacy))
-                .map(|data| serde_json::json!({"ok": true, "data": data}))
-                .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
+        "initialize_memory_controls" => dev_response(|| {
+            commands::memory::initialize_memory_controls_impl(state, dev_field(args, "legacy")?)
+        }),
+        "set_memory_controls" => dev_response(|| {
+            commands::memory::set_memory_controls_impl(state, dev_field(args, "update")?)
+        }),
+        "get_learned_preferences" => {
+            dev_response(|| commands::memory::get_learned_preferences_impl(state))
         }
-        "set_memory_controls" => {
-            serde_json::from_value(args.get("update").cloned().unwrap_or_default())
-                .map_err(|error| error.to_string())
-                .and_then(|update| commands::memory::set_memory_controls_impl(state, update))
-                .map(|data| serde_json::json!({"ok": true, "data": data}))
-                .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
+        "dismiss_learned_preference" => dev_response(|| {
+            commands::memory::dismiss_learned_preference_impl(state, dev_field(args, "id")?)
+        }),
+        "get_memories" => dev_response(|| {
+            let include_replaced: Option<bool> = dev_field(args, "includeReplaced")?;
+            commands::memory::get_memories_impl(state, include_replaced.unwrap_or(false))
+        }),
+        "save_memory" => dev_response(|| {
+            commands::memory::save_memory_for_state(state, dev_field(args, "memory")?)
+        }),
+        "update_memory" => dev_response(|| {
+            commands::memory::update_memory_for_state(state, dev_field(args, "req")?)
+        }),
+        "set_memory_permanent" => dev_response(|| {
+            commands::memory::set_memory_permanent_impl(
+                state,
+                dev_field(args, "id")?,
+                dev_field(args, "permanent")?,
+            )
+        }),
+        "delete_memory" => {
+            dev_response(|| commands::memory::delete_memory_impl(state, dev_field(args, "id")?))
         }
-        "get_learned_preferences" => commands::memory::get_learned_preferences_impl(state)
-            .map(|v| serde_json::json!({"ok": true, "data": v}))
-            .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e})),
-        "dismiss_learned_preference" => commands::memory::dismiss_learned_preference_impl(
-            state,
-            args.get("id").and_then(|v| v.as_str()).unwrap_or_default(),
-        )
-        .map(|_| serde_json::json!({"ok": true, "data": null}))
-        .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e})),
-        "get_memories" => commands::memory::get_memories_impl(
-            state,
-            args.get("includeReplaced")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-        )
-        .map(|v| serde_json::json!({"ok": true, "data": v}))
-        .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e})),
-        "delete_memory" => args
-            .get("id")
-            .and_then(|id| id.as_str())
-            .ok_or_else(|| "需要记忆 ID。".to_string())
-            .and_then(|id| commands::memory::delete_memory_impl(state, id))
-            .map(|_| serde_json::json!({"ok": true, "data": null}))
-            .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e})),
-        "set_memory_paused" => args
-            .get("id")
-            .and_then(|id| id.as_str())
-            .zip(args.get("paused").and_then(|paused| paused.as_bool()))
-            .ok_or_else(|| "需要记忆 ID 和暂停状态。".to_string())
-            .and_then(|(id, paused)| commands::memory::set_memory_paused_impl(state, id, paused))
-            .map(|_| serde_json::json!({"ok": true, "data": null}))
-            .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e})),
-        "find_related_memories" => args
-            .get("memory_id")
-            .and_then(|id| id.as_str())
-            .ok_or_else(|| "需要记忆 ID。".to_string())
-            .and_then(|id| commands::memory::find_related_memories_impl(state, id))
-            .map(|v| serde_json::json!({"ok": true, "data": v}))
-            .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e})),
-        "get_memory_history" => args
-            .get("memory_id")
-            .and_then(|id| id.as_str())
-            .ok_or_else(|| "需要记忆 ID。".to_string())
-            .and_then(|id| commands::memory::get_memory_history_impl(state, id))
-            .map(|v| serde_json::json!({"ok": true, "data": v}))
-            .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e})),
-        "replace_memory" => serde_json::from_value(args.get("req").cloned().unwrap_or_default())
-            .map_err(|e| e.to_string())
-            .and_then(|req| commands::memory::replace_memory_impl(state, req))
-            .map(|_| serde_json::json!({"ok": true, "data": null}))
-            .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e})),
-        "restore_replaced_memory" => args
-            .get("id")
-            .and_then(|v| v.as_str())
-            .zip(args.get("replacementId").and_then(|v| v.as_str()))
-            .ok_or_else(|| "需要记忆 ID 和替代记录 ID。".to_string())
-            .and_then(|(id, replacement_id)| {
-                commands::memory::restore_replaced_memory_impl(state, id, replacement_id)
-            })
-            .map(|_| serde_json::json!({"ok": true, "data": null}))
-            .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e})),
-        "get_memory_stats" => commands::memory::get_memory_stats_impl(state)
-            .map(|v| serde_json::json!({"ok": true, "data": v}))
-            .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e})),
+        "set_memory_paused" => dev_response(|| {
+            commands::memory::set_memory_paused_impl(
+                state,
+                dev_field(args, "id")?,
+                dev_field(args, "paused")?,
+            )
+        }),
+        "find_related_memories" => dev_response(|| {
+            commands::memory::find_related_memories_impl(state, dev_field(args, "memory_id")?)
+        }),
+        "get_memory_history" => dev_response(|| {
+            commands::memory::get_memory_history_impl(state, dev_field(args, "memory_id")?)
+        }),
+        "replace_memory" => {
+            dev_response(|| commands::memory::replace_memory_impl(state, dev_field(args, "req")?))
+        }
+        "restore_replaced_memory" => dev_response(|| {
+            commands::memory::restore_replaced_memory_impl(
+                state,
+                dev_field(args, "id")?,
+                dev_field(args, "replacementId")?,
+            )
+        }),
+        "get_memory_stats" => dev_response(|| commands::memory::get_memory_stats_impl(state)),
+        "get_evolution_proposals" => dev_response(|| {
+            commands::memory::get_evolution_proposals_impl(state, dev_field(args, "status")?)
+        }),
+        "accept_evolution_proposal" => dev_response(|| {
+            commands::memory::accept_evolution_proposal_for_state(state, dev_field(args, "req")?)
+        }),
+        "reject_evolution_proposal" => dev_response(|| {
+            commands::memory::reject_evolution_proposal_for_state(state, dev_field(args, "id")?)
+        }),
+        "run_evolution_review" => serde_json::json!({
+            "ok": false,
+            "error": "手动学习回顾仅可在桌面应用中运行。"
+        }),
         "get_activity" => {
             let limit = args.get("limit").and_then(|value| value.as_i64());
             state
@@ -2209,51 +2378,27 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
                 .map(|count| serde_json::json!({"ok": true, "data": count}))
                 .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
         }
-        "set_work_dir" => {
-            let session_id = args
-                .get("sessionId")
-                .or_else(|| args.get("session_id"))
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let work_dir = args
-                .get("workDir")
-                .or_else(|| args.get("work_dir"))
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            commands::file::set_work_dir_impl(state, session_id, work_dir)
-                .map(|_| serde_json::json!({"ok": true}))
-                .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
-        }
-        "get_session_file_access" => {
-            let session_id = args
-                .get("sessionId")
-                .or_else(|| args.get("session_id"))
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            commands::file::get_session_file_access_impl(state, session_id)
-                .map(|v| serde_json::json!({"ok": true, "data": v}))
-                .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
-        }
-        "set_session_read_dirs" => {
-            let session_id = args
-                .get("sessionId")
-                .or_else(|| args.get("session_id"))
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let directories = args
-                .get("directories")
-                .and_then(|v| v.as_array())
-                .map(|values| {
-                    values
-                        .iter()
-                        .filter_map(|value| value.as_str().map(String::from))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            commands::file::set_session_read_dirs_impl(state, session_id, &directories)
-                .map(|_| serde_json::json!({"ok": true}))
-                .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
-        }
+        "set_work_dir" => dev_response(|| {
+            commands::file::set_work_dir_impl(
+                state,
+                dev_field_alias(args, "sessionId", "session_id")?,
+                dev_field_alias(args, "workDir", "work_dir")?,
+            )
+        }),
+        "get_session_file_access" => dev_response(|| {
+            commands::file::get_session_file_access_impl(
+                state,
+                dev_field_alias(args, "sessionId", "session_id")?,
+            )
+        }),
+        "set_session_read_dirs" => dev_response(|| {
+            let directories: Vec<String> = dev_field(args, "directories")?;
+            commands::file::set_session_read_dirs_impl(
+                state,
+                dev_field_alias(args, "sessionId", "session_id")?,
+                &directories,
+            )
+        }),
         "get_desktop_trusted_apps" => commands::desktop::get_desktop_trusted_apps_impl(state)
             .map(|value| serde_json::json!({"ok": true, "data": value}))
             .unwrap_or_else(|error| serde_json::json!({"ok": false, "error": error})),

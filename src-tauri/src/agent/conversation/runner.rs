@@ -2196,6 +2196,7 @@ pub struct AgentRunner {
     thinking_settings: Option<ThinkingSettings>,
     tools_enabled: bool,
     execution_permission: String,
+    execution_permission_reader: Option<Box<dyn Fn() -> Result<String, String> + Send + Sync>>,
     control_states: Option<Arc<Mutex<HashMap<String, AgentControlState>>>>,
     lifecycle_hook: Arc<dyn AgentLifecycleHook>,
     compaction_hook: Arc<dyn CompactionHook>,
@@ -2852,6 +2853,7 @@ impl AgentRunner {
             thinking_settings: None,
             tools_enabled: true,
             execution_permission: "ask".to_string(),
+            execution_permission_reader: None,
             control_states: None,
             lifecycle_hook: Arc::new(DefaultLifecycleHook),
             compaction_hook: Arc::new(DefaultCompactionHook::new(provider.clone())),
@@ -2887,6 +2889,7 @@ impl AgentRunner {
             thinking_settings: None,
             tools_enabled: true,
             execution_permission: "ask".to_string(),
+            execution_permission_reader: None,
             control_states: None,
             lifecycle_hook: Arc::new(DefaultLifecycleHook),
             compaction_hook: Arc::new(DefaultCompactionHook::new(provider.clone())),
@@ -3037,6 +3040,21 @@ impl AgentRunner {
         self
     }
 
+    pub(crate) fn with_execution_permission_reader(
+        mut self,
+        read: impl Fn() -> Result<String, String> + Send + Sync + 'static,
+    ) -> Self {
+        self.execution_permission_reader = Some(Box::new(read));
+        self
+    }
+
+    fn current_execution_permission(&self) -> String {
+        match &self.execution_permission_reader {
+            Some(read) => read().unwrap_or_else(|_| "ask".to_string()),
+            None => self.execution_permission.clone(),
+        }
+    }
+
     /// Set the Tauri event emitter for frontend event emission
     pub fn with_emitter(
         mut self,
@@ -3159,7 +3177,7 @@ impl AgentRunner {
         if requires_immediate_confirmation(tool_name) {
             return true;
         }
-        match self.execution_permission.as_str() {
+        match self.current_execution_permission().as_str() {
             // Full access applies to every tool already admitted to this
             // session's surface. MCP admission is still independently limited
             // to explicitly enabled servers in the current workspace.
@@ -3289,7 +3307,7 @@ impl AgentRunner {
                 iteration,
                 turn_wall_clock_elapsed: turn_wall_clock_start.elapsed(),
                 side_effect_count,
-                full_access: self.execution_permission == "full_access",
+                full_access: self.current_execution_permission() == "full_access",
                 no_progress_streak,
                 last_response_was_progress,
             };
@@ -3952,17 +3970,20 @@ impl AgentRunner {
 
                             let foreground_batch_host =
                                 ForegroundToolBatchHost::new(&self.tool_registry);
-                            let foreground_batch_plan = foreground_batch_host
-                                .prepare(&tool_calls, |tool_name, args| {
-                                    self.requires_confirmation(tool_name, args)
-                                });
+                            let foreground_batch_plan = foreground_batch_host.prepare(&tool_calls);
                             let mut confirmation_pending = false;
                             let mut requires_user_review = false;
                             let mut failure_limit_reached = false;
                             let mut skip_remaining = None;
 
                             for group in foreground_batch_plan.execution_groups() {
-                                let disposition = &group[0];
+                                // Re-read authorization after each earlier group
+                                // has settled, including within one model batch.
+                                let confirmation =
+                                    group[0].confirmation_at_dispatch(|tool_name, args| {
+                                        self.requires_confirmation(tool_name, args)
+                                    });
+                                let disposition = confirmation.as_ref().unwrap_or(&group[0]);
                                 if self.cancellation.is_cancelled() {
                                     skip_remaining = Some("运行已停止，本工具调用已跳过。");
                                 } else if confirmation_pending

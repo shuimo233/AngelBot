@@ -213,7 +213,7 @@ struct PendingConfirmation {
 }
 
 const DESKTOP_ACTION_PREVIEW_TTL: Duration = Duration::from_secs(60);
-const CONFIRMED_ACTION_INTERRUPTED: &str = r#"{"code":"RESULT_UNKNOWN","message":"The external operation may have been interrupted before its receipt was saved. Inspect the target before starting a new attempt; do not approve this call again."}"#;
+const CONFIRMED_ACTION_INTERRUPTED: &str = r#"{"code":"RESULT_UNKNOWN","message":"The operation may have been interrupted before its receipt was saved. Inspect the target before starting a new attempt; do not approve this call again."}"#;
 
 enum DesktopActionPreviewTarget {
     Action(crate::desktop_control::DesktopDraftTargetIdentity),
@@ -1376,7 +1376,7 @@ fn resolve_confirmation_execution_with_app(
     let tool_name = pending.tool_name.clone();
     let tool_input = pending.tool_input.clone();
     let mcp_schema_version = pending.mcp_schema_version.clone();
-    let mut external_action_armed = false;
+    let mut confirmed_action_armed = false;
     let mut output = None;
 
     let (new_success, new_output): (bool, String) = if decision == "rejected" {
@@ -1500,11 +1500,11 @@ fn resolve_confirmation_execution_with_app(
                     let execution_permission = if desktop_scope.is_some() || tool_name.starts_with("mcp_") {
                         agent_execution_permission(state)?
                     } else { String::new() };
-                    if desktop_target.is_some()
-                        || desktop_image_click.is_some()
-                        || tool_name.starts_with("mcp_")
-                        || tool_name == "run_project_command"
-                    {
+                    // A confirmed operation can change project files, local
+                    // records, or an external target before its receipt is
+                    // saved. Consume the approval before any such dispatch.
+                    // The image-only approval reads pixels into memory.
+                    if !image_approval {
                         let mut conn = state.db.lock().map_err(|error| error.to_string())?;
                         let tx = conn.unchecked_transaction().map_err(|error| error.to_string())?;
                         arm_confirmed_action_in_tx(
@@ -1515,7 +1515,7 @@ fn resolve_confirmation_execution_with_app(
                             &pending,
                         )?;
                         tx.commit().map_err(|error| error.to_string())?;
-                        external_action_armed = true;
+                        confirmed_action_armed = true;
                     }
                     let tool_call = ToolCall::new(tool_name.clone(), arguments.clone());
                     let _ = AgentRunJournal::new(state.db.clone(), req.message_id.clone()).append(
@@ -1627,7 +1627,7 @@ fn resolve_confirmation_execution_with_app(
     {
         let mut conn = state.db.lock().map_err(|e| e.to_string())?;
         let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-        if external_action_armed {
+        if confirmed_action_armed {
             finish_confirmed_action_in_tx(
                 &tx,
                 &req.session_id,
@@ -2830,46 +2830,106 @@ pub fn get_agent_execution_permission(state: State<AppState>) -> Result<String, 
 #[tauri::command]
 pub fn set_agent_execution_permission(
     state: State<AppState>,
-    permission: String,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<String, String> {
-    set_agent_execution_permission_impl_with_expiry(&state, &permission, None, true)
+    let tauri::ipc::InvokeBody::Json(args) = request.body() else {
+        return Err("Execution permission must be supplied as JSON.".to_string());
+    };
+    set_agent_execution_permission_from_payload(&state, args)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExecutionPermissionRequest {
+    permission: String,
+    #[serde(
+        default,
+        alias = "expires_at",
+        deserialize_with = "present_permission_field"
+    )]
+    expires_at: Option<i64>,
+    #[serde(default, deserialize_with = "present_permission_field")]
+    permanent: Option<bool>,
+}
+
+fn present_permission_field<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+pub(crate) fn set_agent_execution_permission_from_payload(
+    state: &AppState,
+    args: &serde_json::Value,
+) -> Result<String, String> {
+    let request =
+        ExecutionPermissionRequest::deserialize(args).map_err(|error| error.to_string())?;
+    set_agent_execution_permission_impl_with_expiry(
+        state,
+        &request.permission,
+        request.expires_at,
+        request.permanent,
+    )
 }
 
 pub(crate) fn set_agent_execution_permission_impl(
     state: &AppState,
     permission: &str,
 ) -> Result<String, String> {
-    set_agent_execution_permission_impl_with_expiry(state, permission, None, true)
+    set_agent_execution_permission_impl_with_expiry(state, permission, None, Some(true))
 }
 
-pub(crate) fn set_agent_execution_permission_impl_with_expiry(
+fn set_agent_execution_permission_impl_with_expiry(
     state: &AppState,
     permission: &str,
     expires_at: Option<i64>,
-    permanent: bool,
+    permanent: Option<bool>,
 ) -> Result<String, String> {
     let permission = normalize_agent_execution_permission(permission)?;
-    let effective_expiry = if permanent { None } else { expires_at };
-    if let Some(expiry) = effective_expiry {
-        if expiry <= Utc::now().timestamp() {
-            return Err("execution permission expiry must be in the future".to_string());
+    let mut conn = state.db.lock().map_err(|e| e.to_string())?;
+    let tx = conn.transaction().map_err(|error| error.to_string())?;
+    let now = Utc::now().timestamp();
+    match (permanent, expires_at) {
+        (Some(true), Some(_)) => {
+            return Err("Permanent execution permission cannot include an expiry.".to_string());
         }
+        (Some(false), None) => {
+            return Err("Temporary execution permission requires an expiry.".to_string());
+        }
+        (_, Some(expiry)) if expiry <= now => {
+            return Err("Execution permission expiry must be in the future.".to_string());
+        }
+        _ => {}
     }
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    conn.execute(
+    tx.execute(
         "INSERT INTO agent_permission_grants (scope, permission, expires_at, updated_at)
          VALUES ('global', ?1, ?2, ?3)
          ON CONFLICT(scope) DO UPDATE SET permission=excluded.permission,
            expires_at=excluded.expires_at, updated_at=excluded.updated_at",
-        params![permission, effective_expiry, Utc::now().timestamp()],
+        params![permission, expires_at, now],
     )
     .map_err(|e| e.to_string())?;
-    crate::settings_cache::save_setting(
-        &conn,
+    // The legacy setting cannot represent a temporary grant. A backup or
+    // install reading only that setting must never inherit permanent access.
+    let legacy_permission = if expires_at.is_some() {
+        "ask"
+    } else {
+        permission
+    };
+    crate::settings_cache::write_setting(
+        &tx,
+        AGENT_EXECUTION_PERMISSION_KEY,
+        legacy_permission,
+        now,
+    )?;
+    tx.commit().map_err(|error| error.to_string())?;
+    crate::settings_cache::cache_setting(
         &state.cached_settings,
         AGENT_EXECUTION_PERMISSION_KEY,
-        permission,
-    )?;
+        legacy_permission,
+    );
     Ok(permission.to_string())
 }
 
@@ -2877,6 +2937,10 @@ pub(crate) fn set_agent_execution_permission_impl_with_expiry(
 pub fn get_agent_execution_permission_expiry(
     state: State<AppState>,
 ) -> Result<Option<i64>, String> {
+    agent_execution_permission_expiry(&state)
+}
+
+pub(crate) fn agent_execution_permission_expiry(state: &AppState) -> Result<Option<i64>, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     conn.query_row(
         "SELECT expires_at FROM agent_permission_grants WHERE scope = 'global'",
@@ -3030,9 +3094,16 @@ pub(crate) async fn continue_agent_task_impl(
 #[tauri::command]
 pub async fn cancel_agent_task(
     state: State<'_, AppState>,
+    app: AppHandle,
     req: CancelAgentTaskRequest,
 ) -> Result<(), String> {
-    cancel_agent_task_impl(&state, &req.session_id, &req.message_id)
+    let result = cancel_agent_task_impl(&state, &req.session_id, &req.message_id);
+    if !state.steering.has_active_run(&req.session_id)? {
+        state
+            .foreground_automation_pump
+            .wake_after_session_release(app, &req.session_id);
+    }
+    result
 }
 
 #[tauri::command]
@@ -9714,10 +9785,13 @@ rl.on('line', (line) => {{
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::db::migrate(&conn).unwrap();
         let when = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
-        conn.execute(
+        conn.execute_batch(
             "INSERT INTO messages (id,session_id,role,content,created_at)
-             VALUES ('personal-reminder-message','personal-main','assistant','Needs approval',11)",
-            [],
+             VALUES ('personal-reminder-message','personal-main','assistant','Needs approval',11);
+             INSERT INTO messages (id,session_id,role,content,tool_call_id,tool_name,created_at)
+             VALUES ('personal-reminder-receipt','personal-main','tool',
+                     'Confirmation required before executing side-effect tool ''schedule_reminder''.',
+                     'personal-reminder-call','schedule_reminder',11);",
         )
         .unwrap();
         conn.execute(
@@ -11233,6 +11307,45 @@ Path('late.txt').touch()
         assert_eq!(stored.3, 1);
 
         state.mcp_manager.stop("mcp-test").unwrap();
+    }
+
+    #[test]
+    fn file_confirmation_lost_receipt_cannot_replay_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = setup_confirmation_state(dir.path());
+        let db_path = dir.path().join("confirmation.db");
+        {
+            let mut conn = state.db.lock().unwrap();
+            conn.execute("VACUUM INTO ?1", params![db_path.to_string_lossy()])
+                .unwrap();
+            *conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER lose_file_receipt BEFORE UPDATE ON agent_steps
+                 WHEN NEW.tool_output LIKE 'Confirmation approved:%'
+                 BEGIN SELECT RAISE(ABORT, 'synthetic receipt persistence failure'); END;",
+            )
+            .unwrap();
+        }
+        let approve = || ResolveAgentConfirmationRequest {
+            session_id: "s1".into(),
+            message_id: "msg-1".into(),
+            call_id: "call-1".into(),
+            decision: "approved".into(),
+            preview_id: None,
+        };
+        let error = resolve_agent_confirmation_impl(&state, approve()).unwrap_err();
+        assert!(error.contains("synthetic receipt persistence failure"));
+        let written_file = dir.path().join("approved.txt");
+        assert_eq!(fs::read_to_string(&written_file).unwrap(), "hello");
+
+        *state.db.lock().unwrap() = Connection::open(&db_path).unwrap();
+        fs::write(&written_file, "user inspected and updated the file").unwrap();
+        let replay = resolve_agent_confirmation_impl(&state, approve());
+        assert_eq!(
+            fs::read_to_string(&written_file).unwrap(),
+            "user inspected and updated the file"
+        );
+        assert!(replay.unwrap_err().contains("unknown result"));
     }
 
     #[test]

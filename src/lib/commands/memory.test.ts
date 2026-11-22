@@ -24,6 +24,10 @@ import {
   replaceMemory,
   findRelevantMemories,
   findRelevantMemoriesByTime,
+  updateMemoryEmbedding,
+  summarizeMemoryContent,
+  truncateMemoryContent,
+  processForgettingStage,
   runBatchForgetting,
   getMemoryStats,
   runEvolutionReview,
@@ -60,12 +64,13 @@ describe('Memory Commands', () => {
           importance: 5,
           source: 'test',
           frequency: 3,
-          lastMentioned: Date.now(),
-          isPermanent: false,
+          last_mentioned: Date.now(),
+          is_permanent: false,
           embedding: null,
-          decayFactor: 1.0,
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
+          decay_factor: 1,
+          forget_stage: 'active',
+          created_at: Date.now(),
+          updated_at: Date.now(),
         },
       ];
 
@@ -77,18 +82,19 @@ describe('Memory Commands', () => {
     });
 
     it('should save memory', async () => {
-      (invoke as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
-
       const memory = {
         id: 'mem-new',
         scope: 'global',
         category: 'fact',
         content: 'New memory',
         importance: 5,
-        source: 'test',
+        source: 'user',
+        isPermanent: true,
+        userConfirmed: true,
       };
 
-      await saveMemory(memory);
+      vi.mocked(invoke).mockResolvedValueOnce(memory.id);
+      expect(await saveMemory(memory)).toBe(memory.id);
       expect(invoke).toHaveBeenCalledWith('save_memory', { memory });
     });
 
@@ -176,8 +182,8 @@ describe('Memory Commands', () => {
       const result = await findRelevantMemories('test query', 10, 0.7);
       expect(result).toEqual(mockResults);
       expect(invoke).toHaveBeenCalledWith('find_relevant_memories', {
-        query_text: 'test query',
-        top_k: 10,
+        queryText: 'test query',
+        topK: 10,
         threshold: 0.7,
       });
     });
@@ -189,11 +195,31 @@ describe('Memory Commands', () => {
 
       const result = await findRelevantMemoriesByTime(5);
       expect(result).toEqual(mockResults);
-      expect(invoke).toHaveBeenCalledWith('find_relevant_memories_by_time', { top_k: 5 });
+      expect(invoke).toHaveBeenCalledWith('find_relevant_memories_by_time', { topK: 5 });
+    });
+
+    it('passes the memory ID to the native embedding command', async () => {
+      await updateMemoryEmbedding('mem-1', 'Tea');
+      expect(invoke).toHaveBeenCalledWith('update_memory_embedding', { memoryId: 'mem-1', content: 'Tea' });
     });
   });
 
   describe('Batch Operations', () => {
+    it('passes the native named arguments for individual forgetting operations', async () => {
+      await summarizeMemoryContent('mem-1', 'Tea');
+      await truncateMemoryContent('mem-1', 'Tea', 0.5);
+      await processForgettingStage('mem-1', 'archived', false);
+      expect(invoke).toHaveBeenNthCalledWith(1, 'summarize_memory_content', {
+        memoryId: 'mem-1', currentContent: 'Tea',
+      });
+      expect(invoke).toHaveBeenNthCalledWith(2, 'truncate_memory_content', {
+        memoryId: 'mem-1', currentContent: 'Tea', keepRatio: 0.5,
+      });
+      expect(invoke).toHaveBeenNthCalledWith(3, 'process_forgetting_stage', {
+        memoryId: 'mem-1', targetStage: 'archived', useLlm: false,
+      });
+    });
+
     it('should run batch forgetting', async () => {
       const mockResult = {
         decayed: 10,
@@ -207,8 +233,8 @@ describe('Memory Commands', () => {
       const result = await runBatchForgetting(30, 90);
       expect(result).toEqual(mockResult);
       expect(invoke).toHaveBeenCalledWith('run_batch_forgetting', {
-        archive_threshold: 30,
-        delete_threshold: 90,
+        archiveThreshold: 30,
+        deleteThreshold: 90,
       });
     });
 
@@ -245,8 +271,8 @@ describe('Memory Commands', () => {
       const result = await runEvolutionReview('session-1', 20);
       expect(result).toEqual(mockResult);
       expect(invoke).toHaveBeenCalledWith('run_evolution_review', {
-        session_id: 'session-1',
-        message_count: 20,
+        sessionId: 'session-1',
+        messageCount: 20,
       });
     });
 

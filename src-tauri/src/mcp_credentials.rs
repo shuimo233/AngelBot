@@ -5,7 +5,7 @@
 //! written to an ordinary backup. The store seam has a keyring adapter in the
 //! desktop and an in-memory adapter in tests.
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use tauri_plugin_keyring_store::KeyringExt;
@@ -285,6 +285,61 @@ fn verify_write(
     }
 }
 
+/// New vault values can be staged without modifying a live server. The
+/// cleanup row survives a stopped process until the restore commits its link.
+pub(crate) struct RestoreEnvironment {
+    reference: String,
+    keys: String,
+    blob: String,
+}
+
+impl RestoreEnvironment {
+    pub(crate) fn prepare(conn: &Connection, vars: &[McpEnvVar]) -> Result<Self, String> {
+        let vars = validate_vars(vars)?;
+        let staged = Self {
+            reference: new_reference(),
+            keys: key_json(&vars)?,
+            blob: encode_blob(&vars)?,
+        };
+        conn.execute(
+            "INSERT INTO mcp_credential_gc (env_ref) VALUES (?1)",
+            [&staged.reference],
+        )
+        .map_err(|_| "无法登记待恢复的 MCP 凭据".to_string())?;
+        Ok(staged)
+    }
+
+    pub(crate) fn restore(
+        &self,
+        tx: &Transaction<'_>,
+        store: &impl McpCredentialStore,
+        server_id: &str,
+        enabled: bool,
+    ) -> Result<(), String> {
+        // The restore already holds SQLite's write reservation. If another
+        // process collected the staging row in the meantime, safely abort.
+        let reserved = tx
+            .execute(
+                "DELETE FROM mcp_credential_gc WHERE env_ref=?1",
+                [&self.reference],
+            )
+            .map_err(|_| "无法核对待恢复的 MCP 凭据".to_string())?;
+        if reserved != 1 {
+            return Err("MCP 凭据恢复登记已失效，请重新恢复。".to_string());
+        }
+        store.write(&self.reference, &self.blob)?;
+        verify_write(store, &self.reference, &self.blob)?;
+        let changed = tx.execute(
+            "UPDATE mcp_servers SET env='',env_ref=?2,env_keys=?3,enabled=?4 WHERE id=?1 AND env_ref IS NULL",
+            params![server_id, self.reference, self.keys, enabled],
+        ).map_err(|_| "无法关联已恢复的 MCP 凭据".to_string())?;
+        if changed != 1 {
+            return Err("恢复的 MCP 服务缺失或已更改。".to_string());
+        }
+        Ok(())
+    }
+}
+
 /// Resolve a server's launch environment, lazily migrating legacy plaintext.
 /// Missing or unreadable referenced credentials fail closed; never fall back
 /// to a possibly stale SQLite value.
@@ -474,22 +529,29 @@ pub(crate) fn reap_old_references(
     drop(statement);
     for reference in refs {
         validate_reference(&reference)?;
-        let active: bool = conn
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+            .map_err(|_| "无法保留 MCP 凭据清理操作".to_string())?;
+        // A restore may have consumed this cleanup row while we waited for
+        // its transaction. Check eligibility again under the write lock.
+        let eligible: bool = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM mcp_servers WHERE env_ref = ?1)",
+                "SELECT EXISTS(SELECT 1 FROM mcp_credential_gc WHERE env_ref=?1)
+                    AND NOT EXISTS(SELECT 1 FROM mcp_servers WHERE env_ref=?1)",
                 [&reference],
                 |row| row.get(0),
             )
             .map_err(|_| "无法检查 MCP 凭据引用".to_string())?;
-        if active {
+        if !eligible {
             continue;
         }
         store.delete(&reference)?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM mcp_credential_gc WHERE env_ref = ?1",
             [&reference],
         )
         .map_err(|_| "无法完成 MCP 凭据清理".to_string())?;
+        tx.commit()
+            .map_err(|_| "无法提交 MCP 凭据清理".to_string())?;
     }
     Ok(())
 }

@@ -3,7 +3,10 @@
 //! Confirmation and registry validation are foreground policy. They remain
 //! outside `ExecutionKernel`, which only owns the model/batch control flow.
 
-use crate::agent::registry::ToolRegistry;
+use crate::agent::registry::{
+    is_side_effect_tool, requires_argument_confirmation, requires_immediate_confirmation,
+    ToolRegistry,
+};
 use crate::agent::tool::{ToolCall as AgentToolCall, ToolExecutionMode};
 use crate::llm::ToolCall as LlmToolCall;
 use serde_json::Value;
@@ -36,9 +39,28 @@ impl ForegroundToolCallDisposition {
             Self::Execute(call) if matches!(call.execution_mode, ToolExecutionMode::Parallel)
         )
     }
+
+    pub(crate) fn confirmation_at_dispatch(
+        &self,
+        requires_confirmation: impl FnOnce(&str, &Value) -> bool,
+    ) -> Option<Self> {
+        let Self::Execute(call) = self else {
+            return None;
+        };
+        if self.runs_in_parallel() || !requires_confirmation(&call.name, &call.arguments) {
+            return None;
+        }
+        Some(Self::NeedsConfirmation {
+            call: call.clone(),
+            output: format!(
+                "Confirmation required before executing side-effect tool '{}'.",
+                call.name
+            ),
+        })
+    }
 }
 
-/// A foreground batch after validation and confirmation gating.
+/// A validated foreground batch. Permission is resolved at dispatch.
 #[derive(Debug, Clone)]
 pub(crate) struct ForegroundToolBatchPlan {
     dispositions: Vec<ForegroundToolCallDisposition>,
@@ -65,29 +87,27 @@ impl<'a> ForegroundToolBatchHost<'a> {
         Self { registry }
     }
 
-    /// Classify calls without executing them. The confirmation policy is an
-    /// explicit foreground callback because it depends on user-granted
-    /// execution permission, never on model-supplied arguments.
-    pub(crate) fn prepare<F>(
-        &self,
-        tool_calls: &[LlmToolCall],
-        mut requires_confirmation: F,
-    ) -> ForegroundToolBatchPlan
-    where
-        F: FnMut(&str, &Value) -> bool,
-    {
+    /// Validate calls and group only calls that can execute without an
+    /// individual approval decision. Sequential calls are gated one at a time.
+    pub(crate) fn prepare(&self, tool_calls: &[LlmToolCall]) -> ForegroundToolBatchPlan {
         let dispositions = tool_calls
             .iter()
             .map(|tool_call| {
+                let tool = self.registry.get(&tool_call.name);
+                let execution_mode = if is_side_effect_tool(&tool_call.name)
+                    || requires_immediate_confirmation(&tool_call.name)
+                    || requires_argument_confirmation(&tool_call.name, &tool_call.arguments)
+                    || tool.as_ref().is_some_and(|tool| tool.requires_confirmation)
+                {
+                    ToolExecutionMode::Sequential
+                } else {
+                    tool.map(|tool| tool.execution_mode).unwrap_or_default()
+                };
                 let call = AgentToolCall {
                     name: tool_call.name.clone(),
                     arguments: tool_call.arguments.clone(),
                     id: Some(tool_call.id.clone()),
-                    execution_mode: self
-                        .registry
-                        .get(&tool_call.name)
-                        .map(|tool| tool.execution_mode)
-                        .unwrap_or_default(),
+                    execution_mode,
                 };
                 if let Err(error) = self
                     .registry
@@ -100,14 +120,6 @@ impl<'a> ForegroundToolBatchHost<'a> {
                             &call.name,
                             &call.arguments,
                             &error,
-                        ),
-                        call,
-                    }
-                } else if requires_confirmation(&call.name, &call.arguments) {
-                    ForegroundToolCallDisposition::NeedsConfirmation {
-                        output: format!(
-                            "Confirmation required before executing side-effect tool '{}'.",
-                            call.name
                         ),
                         call,
                     }
@@ -137,15 +149,17 @@ mod tests {
     fn invalid_calls_stay_ordered_and_do_not_reach_confirmation_policy() {
         let registry = ToolRegistry::new();
         let host = ForegroundToolBatchHost::new(&registry);
-        let plan = host.prepare(
-            &[
-                call("first", "missing_tool"),
-                call("second", "also_missing"),
-            ],
-            |_, _| panic!("invalid calls must not reach confirmation policy"),
-        );
+        let plan = host.prepare(&[
+            call("first", "missing_tool"),
+            call("second", "also_missing"),
+        ]);
 
         let groups: Vec<_> = plan.execution_groups().collect();
+        for group in &groups {
+            assert!(group[0]
+                .confirmation_at_dispatch(|_, _| panic!("invalid call reached approval policy"))
+                .is_none());
+        }
         assert!(matches!(
             groups.as_slice(),
             [[ForegroundToolCallDisposition::Invalid { call: first, .. }],
@@ -167,18 +181,15 @@ mod tests {
             arguments: json!({"path": "report.txt", "content": "report"}),
             ..call("write", "write_file")
         };
-        let plan = host.prepare(
-            &[
-                read("read-before"),
-                call("list-before", "list_workspace_items"),
-                write,
-                read("read-after"),
-                call("list-after", "list_workspace_items"),
-                call("invalid", "missing"),
-                read("read-last"),
-            ],
-            |_, _| false,
-        );
+        let plan = host.prepare(&[
+            read("read-before"),
+            call("list-before", "list_workspace_items"),
+            write,
+            read("read-after"),
+            call("list-after", "list_workspace_items"),
+            call("invalid", "missing"),
+            read("read-last"),
+        ]);
 
         assert_eq!(
             plan.execution_groups()

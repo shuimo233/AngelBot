@@ -432,7 +432,7 @@ pub(crate) fn agent_execution_permission_from_conn(conn: &Connection) -> Result<
             [],
             |row| row.get::<_, i64>(0),
         )
-        .unwrap_or(0)
+        .map_err(|error| error.to_string())?
         != 0;
     let grant = if has_grants_table {
         conn.query_row(

@@ -898,8 +898,11 @@ pub fn create_provider_from_config(
 ) -> Result<Box<dyn LlmProvider>, String> {
     let mut config = config.clone();
     if config.requires_api_key() && config.api_key.is_empty() {
-        config.api_key = crate::commands::api_config::api_key_from_environment(&config.provider)
-            .unwrap_or_default();
+        config.api_key = crate::commands::api_config::configured_environment_key(
+            &config.provider,
+            &config.base_url,
+        )?
+        .unwrap_or_default();
     }
     create_provider_with_credentials(&config, None)
 }

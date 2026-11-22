@@ -268,15 +268,18 @@ fn model_identity(config: &ProviderConfig) -> ForegroundModelIdentity {
 pub(crate) fn resolve_model_config(
     app: Option<&AppHandle>,
 ) -> Result<ProviderConfig, ModelResolutionError> {
-    crate::commands::api_config::load_config_from_file_checked()
+    let _config_guard = crate::commands::api_config::lock_model_config()
         .map_err(|_| ModelResolutionError::InvalidConfiguration)?;
-    let file_config = crate::commands::api_config::load_api_config_internal();
-    let credentials =
-        if requires_keychain_api_credentials(&file_config, crate::manual_desktop_acceptance())? {
-            read_credentials_safely(app)
-        } else {
-            Ok(None)
-        };
+    let snapshot = crate::commands::api_config::ModelConfigSnapshot::load()
+        .map_err(|_| ModelResolutionError::InvalidConfiguration)?;
+    let file_config = snapshot.effective();
+    let use_keychain =
+        requires_keychain_api_credentials(&file_config, crate::manual_desktop_acceptance())?;
+    let credentials = if let (true, Some(config), Some(app)) = (use_keychain, &file_config, app) {
+        snapshot.credentials(config, app).map(Some).map_err(|_| ())
+    } else {
+        Ok(None)
+    };
     resolve_config_from_sources(file_config, credentials)
 }
 
@@ -293,9 +296,9 @@ fn requires_keychain_api_credentials(
     {
         return Err(ModelResolutionError::InvalidConfiguration);
     }
-    Ok(!config
-        .as_ref()
-        .is_some_and(|value| value.auth_mode != ModelAuthMode::ApiKey))
+    Ok(config.as_ref().map_or(true, |value| {
+        value.requires_api_key() && value.api_key.is_empty()
+    }))
 }
 
 /// Resolve the same source precedence used by the previous message command.
@@ -306,8 +309,10 @@ pub(crate) fn resolve_config_from_sources(
     credentials: Result<Option<ApiCredentials>, ()>,
 ) -> Result<ProviderConfig, ModelResolutionError> {
     if let Some(mut config) = file_config {
-        if config.auth_mode == ModelAuthMode::ApiKey && config.api_key.is_empty() {
-            if let Ok(Some(creds)) = credentials {
+        if config.requires_api_key() && config.api_key.is_empty() {
+            if let Some(creds) =
+                credentials.map_err(|_| ModelResolutionError::CredentialStoreUnavailable)?
+            {
                 if !creds.api_key.is_empty()
                     && (config.provider.is_empty()
                         || creds.provider.is_empty()
@@ -341,17 +346,6 @@ pub(crate) fn resolve_config_from_sources(
         Ok(Some(_)) => Err(ModelResolutionError::MissingCredentials),
         Ok(None) => Err(ModelResolutionError::MissingCredentials),
         Err(()) => Err(ModelResolutionError::CredentialStoreUnavailable),
-    }
-}
-
-fn read_credentials_safely(app: Option<&AppHandle>) -> Result<Option<ApiCredentials>, ()> {
-    let Some(app) = app else {
-        return Ok(None);
-    };
-    match crate::keychain::read_credentials(app) {
-        Ok(credentials) if !credentials.api_key.is_empty() => Ok(Some(credentials)),
-        Ok(_) => Ok(None),
-        Err(_) => Err(()),
     }
 }
 
@@ -560,6 +554,22 @@ mod tests {
         assert_eq!(resolved.provider, "deepseek");
         assert_eq!(resolved.model, "deepseek-v4-pro");
         assert_eq!(resolved.api_key, "file-key");
+    }
+
+    #[test]
+    fn unavailable_credentials_are_distinct_from_an_empty_store_in_runtime() {
+        let selected = config("openai", "fixture", "");
+        assert!(matches!(
+            resolve_config_from_sources(Some(selected.clone()), Err(())),
+            Err(ModelResolutionError::CredentialStoreUnavailable)
+        ));
+        assert!(resolve_config_from_sources(Some(selected), Ok(None))
+            .unwrap()
+            .api_key
+            .is_empty());
+        let environment = config("openai", "fixture", "synthetic-env-key");
+        assert!(!requires_keychain_api_credentials(&Some(environment.clone()), false).unwrap());
+        assert!(resolve_config_from_sources(Some(environment), Err(())).is_ok());
     }
 
     #[test]

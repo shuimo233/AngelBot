@@ -330,8 +330,23 @@ impl WorkPackageRepository {
 
     /// Records a user decision only when every immutable binding is still
     /// current.  `approved` is deliberately not materialization authority.
+    #[cfg(test)]
     pub fn confirm(
         conn: &mut Connection,
+        scope: &WorkPackageScope,
+        change_set_id: &str,
+        approve: bool,
+        ttl_secs: i64,
+        now: i64,
+    ) -> Result<Confirmation, WorkPackageError> {
+        let tx = conn.transaction().map_err(storage)?;
+        let confirmation = Self::confirm_in(&tx, scope, change_set_id, approve, ttl_secs, now)?;
+        tx.commit().map_err(storage)?;
+        Ok(confirmation)
+    }
+
+    pub(crate) fn confirm_in(
+        tx: &Transaction<'_>,
         scope: &WorkPackageScope,
         change_set_id: &str,
         approve: bool,
@@ -343,8 +358,7 @@ impl WorkPackageRepository {
                 "confirmation TTL must be positive".into(),
             ));
         }
-        let tx = conn.transaction().map_err(storage)?;
-        let (package, change) = load_change_tx(&tx, scope, change_set_id)?;
+        let (package, change) = load_change_tx(tx, scope, change_set_id)?;
         if package.status != WorkPackageStatus::Frozen {
             return Err(WorkPackageError::BindingInvalid);
         }
@@ -365,7 +379,7 @@ impl WorkPackageRepository {
         let expires_at = now + ttl_secs;
         tx.execute("INSERT INTO work_package_confirmations (id,work_package_id,change_set_id,status,scope_digest,candidate_hash,base_revision,change_set_hash,expires_at,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10)",params![id,package.id,change_set_id,status.as_str(),change.scope_digest,change.candidate_hash,change.base_revision,change.change_set_hash,expires_at,now]).map_err(storage)?;
         transition(
-            &tx,
+            tx,
             &package.id,
             WorkPackageStatus::Frozen,
             if approve {
@@ -375,7 +389,6 @@ impl WorkPackageRepository {
             },
             now,
         )?;
-        tx.commit().map_err(storage)?;
         Ok(Confirmation {
             id,
             change_set_id: change_set_id.into(),

@@ -12,7 +12,7 @@ use super::lifecycle::{BeforeToolCallResult, ToolCallContext, ToolLifecycleHook}
 
 /// Owns external dispatch reservations and terminal durability for one run.
 ///
-/// The tool hook reserves MCP and project command dispatches in the same journal;
+/// The tool hook reserves side-effecting dispatches in the same journal;
 /// ordinary progress remains best-effort. Callers stream through
 /// `AgentEventEmitter`, persist the reply/projection, then call
 /// `commit_terminal`. A failed commit keeps terminal events hidden and leaves
@@ -83,7 +83,7 @@ impl ForegroundLifecycleControl {
 
 impl ToolLifecycleHook for ForegroundLifecycleControl {
     fn before_tool_call(&self, ctx: &ToolCallContext) -> BeforeToolCallResult {
-        if ctx.tool_name != "run_project_command" && !ctx.tool_name.starts_with("mcp_") {
+        if !crate::agent::is_side_effect_tool(&ctx.tool_name) {
             return BeforeToolCallResult::default();
         }
         let reserved = match (ctx.session_id.as_deref(), ctx.tool_call.id.as_deref()) {
@@ -169,6 +169,40 @@ mod tests {
             total_turns: 1,
             total_tool_calls: 0,
         }
+    }
+
+    #[test]
+    fn workspace_write_requires_a_durable_dispatch_reservation() {
+        let db = database();
+        let control = ForegroundLifecycleControl::new(
+            Arc::new(RecordingEmitter::default()),
+            db.clone(),
+            "run-1".into(),
+        );
+        let mut tool_call = crate::agent::ToolCall::new("write_file".into(), serde_json::json!({}));
+        tool_call.id = Some("call-1".into());
+        let context = ToolCallContext {
+            tool_name: tool_call.name.clone(),
+            args: tool_call.arguments.clone(),
+            tool_call,
+            session_id: Some("s".into()),
+            iteration: 0,
+        };
+
+        assert!(!control.before_tool_call(&context).block);
+        let conn = db.lock().unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM agent_run_events WHERE run_id='run-1' AND session_id='s'
+                 AND event_type='ExternalToolDispatchReserved'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        conn.execute("DROP TABLE agent_run_events", []).unwrap();
+        drop(conn);
+        assert!(control.before_tool_call(&context).block);
     }
 
     #[test]

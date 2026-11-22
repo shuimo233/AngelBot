@@ -175,6 +175,33 @@ describe('ApiSettings', () => {
     expect(screen.getByLabelText('API Key')).toHaveAccessibleDescription(/当前由环境变量 ANTHROPIC_API_KEY 管理/);
   });
 
+  it('requires a new key after changing the endpoint in a configured form', async () => {
+    const user = userEvent.setup();
+    useSettingsStore.setState((state) => ({
+      apiConfig: { ...state.apiConfig, hasApiKey: true, credentialSource: 'environment' },
+    }));
+    render(<ApiSettings />);
+    const endpoint = screen.getByLabelText('API 地址');
+    const key = screen.getByLabelText('API Key');
+    const test = screen.getByRole('button', { name: '测试连接' });
+    expect(key).toBeDisabled();
+
+    await user.clear(endpoint);
+    await user.type(endpoint, 'https://new-endpoint.example/v1');
+    expect(key).toBeEnabled();
+    expect(test).toBeDisabled();
+    await user.type(key, 'synthetic-new-key');
+    await user.click(test);
+    expect(testModelConnection).toHaveBeenCalledWith(expect.objectContaining({
+      base_url: 'https://new-endpoint.example/v1',
+      api_key: 'synthetic-new-key',
+    }));
+
+    await user.type(endpoint, '/alternate');
+    expect(key).toHaveValue('');
+    expect(test).toBeDisabled();
+  });
+
   it('tests the current unsaved form without exposing a stored key', async () => {
     const user = userEvent.setup();
     useSettingsStore.setState((state) => ({

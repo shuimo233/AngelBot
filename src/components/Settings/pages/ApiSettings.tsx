@@ -23,21 +23,32 @@ const TOOL_CHECK_DETAIL: Record<ToolRoundTrip, string> = {
   timedOut: '工具验证在 60 秒内未完成。可稍后重试。',
 };
 
-function credentialSummary(config: ApiConfig, requiresKey: boolean): string {
+function normalizedApiEndpoint(value: string, defaultUrl: string): string | null {
+  try {
+    const url = new URL(value.trim() || defaultUrl);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.hash) return null;
+    url.pathname = url.pathname.replace(/\/+$/, '');
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
+function credentialSummary(config: ApiConfig, requiresKey: boolean, savedCredentialApplies: boolean): string {
   if (config.authMode === 'chatgpt_plan') {
     if (config.planStatusError) return 'ChatGPT 授权状态未知';
     return config.planEnabled ? 'ChatGPT 套餐授权（无 API Key）' : '尚未授权 ChatGPT 套餐用量';
   }
   if (config.authMode === 'none') return '显式免认证，无需 API Key';
   if (!requiresKey) return '本地服务，无需 API Key';
-  if (config.credentialSource === 'environment') return '由环境变量提供';
-  if (config.hasApiKey) return '已保存在系统凭据库';
+  if (savedCredentialApplies && config.credentialSource === 'environment') return '由环境变量提供';
+  if (savedCredentialApplies && config.hasApiKey) return '已保存在系统凭据库';
   if (config.apiKey.trim()) return '已填写，保存后写入系统凭据库';
   return '尚未配置';
 }
 
 export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {}) {
-  const { apiConfig, apiConfigLoaded, updateApiConfig, loadApiConfig } = useSettingsStore();
+  const { apiConfig, activeApiConfig, apiConfigLoaded, updateApiConfig, loadApiConfig } = useSettingsStore();
   const [generationOpen, setGenerationOpen] = useState(false);
   const [showApiKey, setShowApiKey] = useState(false);
   const [testState, setTestState] = useState<TestState>('idle');
@@ -66,13 +77,17 @@ export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {
   const isPlan = authMode === 'chatgpt_plan';
   const models = isPlan ? planModels.map((model) => ({ value: model.id, label: model.name })) : getModelsForProvider(provider);
   const listedModel = models.some((model) => model.value === apiConfig.model);
-  const hasCredentials = Boolean(apiConfig.apiKey.trim() || apiConfig.hasApiKey);
-  const environmentManaged = apiConfig.credentialSource === 'environment';
+  const draftEndpoint = normalizedApiEndpoint(apiConfig.baseUrl, meta.defaultBaseUrl);
+  const savedCredentialApplies = provider === activeApiConfig.provider && draftEndpoint !== null
+    && draftEndpoint === normalizedApiEndpoint(activeApiConfig.baseUrl, meta.defaultBaseUrl);
+  const hasSavedCredentials = savedCredentialApplies && Boolean(apiConfig.hasApiKey);
+  const hasCredentials = Boolean(apiConfig.apiKey.trim() || hasSavedCredentials);
+  const environmentManaged = savedCredentialApplies && apiConfig.credentialSource === 'environment';
   const endpointHint = isPlan ? '固定为 OpenAI 官方地址。'
     : provider === 'azure' ? '使用 Azure 资源的 /openai/v1 端点。'
       : meta.isLocal ? '请先启动本地模型服务。' : undefined;
   const keyHint = environmentManaged ? `当前由环境变量 ${meta.envKey} 管理。`
-    : apiConfig.hasApiKey && !apiConfig.apiKey ? '留空保留现有密钥。' : '密钥保存在系统凭据库。';
+    : hasSavedCredentials && !apiConfig.apiKey ? '留空保留现有密钥。' : '密钥保存在系统凭据库。';
   const endpointRequired = meta.endpointMode === 'required';
   const missingModel = !apiConfig.model.trim();
   const missingEndpoint = endpointRequired && !apiConfig.baseUrl.trim();
@@ -184,6 +199,11 @@ export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {
     resetTest();
   };
 
+  const updateEndpoint = (baseUrl: string) => {
+    const next = normalizedApiEndpoint(baseUrl, meta.defaultBaseUrl);
+    updateConnection(next !== null && next === draftEndpoint ? { baseUrl } : { baseUrl, apiKey: '' });
+  };
+
   const handleProviderChange = (nextProvider: ApiProvider) => {
     const nextMeta = getProviderMeta(nextProvider);
     updateConnection({
@@ -268,7 +288,7 @@ export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {
           <h3 id="model-connection-overview-title">{meta.name}</h3>
           <p className="model-connection-id">{apiConfig.model || '尚未选择模型'}</p>
           <ul className="model-connection-facts">
-            <li>{credentialSummary(apiConfig, meta.requiresKey)}</li>
+            <li>{credentialSummary(apiConfig, meta.requiresKey, savedCredentialApplies)}</li>
             <li>{providerProtocolLabel(provider, apiConfig.protocol)}</li>
             <li>{meta.isLocal ? '本机' : '外部模型服务'}</li>
           </ul>
@@ -352,13 +372,13 @@ export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {
                 id="model-api-endpoint"
                 type="url"
                 value={apiConfig.baseUrl}
-                onChange={(event) => updateConnection({ baseUrl: event.target.value })}
+                onChange={(event) => updateEndpoint(event.target.value)}
                 placeholder={meta.defaultBaseUrl || 'https://example.com/v1'}
                 aria-describedby={endpointHint ? 'model-endpoint-help' : undefined}
                 readOnly={isPlan}
               />
               {!isPlan && meta.defaultBaseUrl && apiConfig.baseUrl !== meta.defaultBaseUrl && (
-                <Button variant="ghost" className="model-secondary-action" onClick={() => updateConnection({ baseUrl: meta.defaultBaseUrl })}>
+                <Button variant="ghost" className="model-secondary-action" onClick={() => updateEndpoint(meta.defaultBaseUrl)}>
                   恢复默认
                 </Button>
               )}
@@ -377,7 +397,7 @@ export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {
                   type={showApiKey ? 'text' : 'password'}
                   value={apiConfig.apiKey}
                   onChange={(event) => updateConnection({ apiKey: event.target.value })}
-                  placeholder={apiConfig.hasApiKey ? '已设置' : '输入 API Key'}
+                  placeholder={hasSavedCredentials ? '已设置' : '输入 API Key'}
                   disabled={environmentManaged}
                   autoComplete="off"
                   aria-describedby="model-key-help"

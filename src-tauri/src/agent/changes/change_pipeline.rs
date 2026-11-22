@@ -26,8 +26,8 @@ use super::{
     reviewer_attempt::{ReviewerAttemptError, ReviewerAttemptRequest, ReviewerAttemptService},
     shared_db::SharedDb,
     work_package::{
-        CandidateArtifact, ChangeSet, Confirmation, WorkPackageError, WorkPackageRepository,
-        WorkPackageScope, WorkPackageStatus,
+        CandidateArtifact, ChangeSet, Confirmation, ConfirmationStatus, WorkPackageError,
+        WorkPackageRepository, WorkPackageScope, WorkPackageStatus,
     },
     workspace_isolation::{
         GitWorktreeProvider, ProcessGitCommandRunner, ReviewArtifact, ReviewCaptureRequest,
@@ -61,6 +61,8 @@ pub enum ChangePipelineError {
     MaterializationIndeterminate,
     #[error("another reviewed change is being applied to this workspace")]
     WorkspaceBusy,
+    #[error("canonical materialization was refused: {0}")]
+    MaterializationRefused(MaterializationError),
     #[error("delegated Change storage failed")]
     Storage,
     #[error("delegated Change workflow rejected the request")]
@@ -256,22 +258,6 @@ impl ChangeWorkflow {
             .map_err(ChangeWorkflowError::Reviewer)
     }
 
-    fn confirm_change(
-        &self,
-        scope: &WorkPackageScope,
-        change_set_id: &str,
-        approve: bool,
-        ttl_secs: i64,
-        now: i64,
-    ) -> Result<Confirmation, ChangeWorkflowError> {
-        self.db
-            .with_conn_mut(|conn| {
-                WorkPackageRepository::confirm(conn, scope, change_set_id, approve, ttl_secs, now)
-                    .map_err(ChangeWorkflowError::WorkPackage)
-            })
-            .map_err(|_| ChangeWorkflowError::Storage)?
-    }
-
     fn materialize<R, L>(
         &self,
         materializer: &Materializer<R, L>,
@@ -325,6 +311,24 @@ impl ChangePipeline {
     pub fn recover(&self, now: i64) -> Result<(), ChangePipelineError> {
         self.db.with_conn_mut(|conn| {
             let tx = conn.transaction().map_err(|_| ChangePipelineError::Storage)?;
+            // Older builds committed the package decision before its handoff.
+            // Link only an unambiguous persisted decision for this exact change.
+            tx.execute("UPDATE delegation_change_handoffs AS handoff
+                        SET status=CASE confirmation.status WHEN 'declined' THEN 'cancelled' ELSE 'confirmation_pending' END,
+                            confirmation_id=confirmation.id,updated_at=?1
+                        FROM work_package_confirmations confirmation
+                        JOIN work_package_change_sets change ON change.id=confirmation.change_set_id
+                        JOIN work_packages package ON package.id=change.work_package_id
+                        WHERE handoff.confirmation_id IS NULL AND handoff.change_set_id=change.id
+                          AND handoff.work_package_id=package.id AND confirmation.work_package_id=package.id
+                          AND confirmation.scope_digest=change.scope_digest AND change.scope_digest=package.scope_digest
+                          AND confirmation.candidate_hash=change.candidate_hash
+                          AND confirmation.base_revision=change.base_revision AND change.base_revision=handoff.base_revision
+                          AND confirmation.change_set_hash=change.change_set_hash
+                          AND (SELECT COUNT(*) FROM work_package_confirmations decision WHERE decision.change_set_id=change.id)=1
+                          AND ((confirmation.status='approved' AND package.status='accepted' AND handoff.status='ready')
+                            OR (confirmation.status='declined' AND package.status='declined' AND handoff.status IN ('ready','cancelled')))", [now])
+                .map_err(|_| ChangePipelineError::Storage)?;
             tx.execute("UPDATE delegation_materialization_receipts
                         SET status='unknown',error_class='application_interrupted',updated_at=?1
                         WHERE status='applying'", [now])
@@ -431,18 +435,47 @@ impl ChangePipeline {
         ttl_secs: i64,
         now: i64,
     ) -> Result<(), ChangePipelineError> {
-        self.workflow
-            .confirm_change(
-                &prepared.scope,
-                &prepared.change_set_id,
-                false,
-                ttl_secs,
-                now,
-            )
-            .map_err(|_| ChangePipelineError::Workflow)?;
-        self.handoffs
-            .mark_cancelled(&prepared.delivery_id, now)
-            .map_err(|_| ChangePipelineError::Storage)
+        self.record_confirmation(prepared, false, ttl_secs, now)?;
+        Ok(())
+    }
+
+    fn record_confirmation(
+        &self,
+        prepared: &PreparedChange,
+        approve: bool,
+        ttl_secs: i64,
+        now: i64,
+    ) -> Result<Confirmation, ChangePipelineError> {
+        self.db
+            .with_conn_mut(|conn| {
+                let tx = conn
+                    .transaction()
+                    .map_err(|_| ChangePipelineError::Storage)?;
+                let confirmation = WorkPackageRepository::confirm_in(
+                    &tx,
+                    &prepared.scope,
+                    &prepared.change_set_id,
+                    approve,
+                    ttl_secs,
+                    now,
+                )
+                .map_err(|_| ChangePipelineError::Workflow)?;
+                if confirmation.status == ConfirmationStatus::Invalidated {
+                    return Err(ChangePipelineError::Workflow);
+                }
+                ChangeHandoffStore::record_confirmation(
+                    &tx,
+                    &prepared.delivery_id,
+                    &prepared.change_set_id,
+                    &confirmation.id,
+                    approve,
+                    now,
+                )
+                .map_err(|_| ChangePipelineError::Storage)?;
+                tx.commit().map_err(|_| ChangePipelineError::Storage)?;
+                Ok(confirmation)
+            })
+            .map_err(|_| ChangePipelineError::Storage)?
     }
 
     /// Prepare a candidate after the independent semantic Reviewer passed.
@@ -724,7 +757,6 @@ impl ChangePipeline {
     pub fn confirm_and_materialize(
         &self,
         prepared: &PreparedChange,
-        approve: bool,
         ttl_secs: i64,
         now: i64,
     ) -> Result<MaterializationReceipt, ChangePipelineError> {
@@ -758,28 +790,12 @@ impl ChangePipeline {
         }
         let confirmation_id = match handoff.status {
             ChangeHandoffStatus::Ready => {
-                let confirmation = self
-                    .workflow
-                    .confirm_change(
-                        &prepared.scope,
-                        &prepared.change_set_id,
-                        approve,
-                        ttl_secs,
-                        now,
-                    )
-                    .map_err(|_| ChangePipelineError::Workflow)?;
-                if !approve {
-                    return Err(ChangePipelineError::MaterializationUnavailable);
-                }
-                self.handoffs
-                    .mark_confirmation_pending(&prepared.delivery_id, &confirmation.id, now)
-                    .map_err(|_| ChangePipelineError::Storage)?;
-                confirmation.id
+                self.record_confirmation(prepared, true, ttl_secs, now)?.id
             }
             // An explicit new call may follow a busy/pre-write failure. Reuse
             // the exact approval; Materializer rechecks its original expiry and
             // bindings. Never issue another approval or replay unknown effects.
-            ChangeHandoffStatus::ConfirmationPending if approve => handoff
+            ChangeHandoffStatus::ConfirmationPending => handoff
                 .confirmation_id
                 .ok_or(ChangePipelineError::Workflow)?,
             _ => return Err(ChangePipelineError::Workflow),
@@ -809,6 +825,12 @@ impl ChangePipeline {
                 ChangeWorkflowError::Materialization(MaterializationError::WorkspaceBusy) => {
                     ChangePipelineError::WorkspaceBusy
                 }
+                ChangeWorkflowError::Materialization(
+                    error @ (MaterializationError::WorkspaceDirty
+                    | MaterializationError::WorkspaceDrift
+                    | MaterializationError::GitFailed
+                    | MaterializationError::AlreadyTerminal),
+                ) => ChangePipelineError::MaterializationRefused(error),
                 _ => ChangePipelineError::MaterializationUnavailable,
             })?;
         self.handoffs
@@ -1363,7 +1385,7 @@ mod tests {
     fn reviewed_change_requires_parent_confirmation_before_exact_materialization() {
         let (canonical, _storage, pipeline, prepared) = prepared_change_fixture(None);
         let receipt = pipeline
-            .confirm_and_materialize(&prepared, true, 3600, NOW)
+            .confirm_and_materialize(&prepared, 3600, NOW)
             .expect("only a parent-confirmed reviewed artifact may materialize");
         assert_eq!(receipt.status, MaterializationStatus::Applied);
         assert_eq!(
@@ -1372,6 +1394,89 @@ mod tests {
                 .replace("\r\n", "\n"),
             "updated\n"
         );
+    }
+
+    #[test]
+    fn failed_change_handoff_write_rolls_back_the_package_decision() {
+        let (canonical, _storage, pipeline, prepared) = prepared_change_fixture(None);
+        let canonical_file = canonical.path().join("src/feature.txt");
+        let before = fs::read(&canonical_file).unwrap();
+        pipeline.db.with_conn(|conn| conn.execute_batch(
+            "CREATE TEMP TRIGGER reject_confirmation BEFORE UPDATE OF confirmation_id ON delegation_change_handoffs
+             BEGIN SELECT RAISE(ABORT, 'synthetic handoff failure'); END;",
+        )).unwrap().unwrap();
+        for approve in [false, true] {
+            assert!(matches!(
+                pipeline.record_confirmation(&prepared, approve, 3600, NOW),
+                Err(ChangePipelineError::Storage)
+            ));
+        }
+        let (status, count): (String, i64) = pipeline.db.with_conn(|conn| conn.query_row(
+            "SELECT status,(SELECT COUNT(*) FROM work_package_confirmations WHERE work_package_id=p.id)
+             FROM work_packages p WHERE id=?1", [&prepared.work_package_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )).unwrap().unwrap();
+        assert_eq!(status, "frozen");
+        assert_eq!(count, 0);
+        assert_eq!(fs::read(canonical_file).unwrap(), before);
+        assert_eq!(
+            pipeline
+                .handoffs
+                .load(&prepared.delivery_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            ChangeHandoffStatus::Ready
+        );
+    }
+
+    #[test]
+    fn recovery_links_prior_approval_without_writing_and_dirty_refusal_stays_known() {
+        let (canonical, _storage, pipeline, prepared) = prepared_change_fixture(None);
+        let canonical_file = canonical.path().join("src/feature.txt");
+        let before = fs::read(&canonical_file).unwrap();
+        let approval = pipeline
+            .db
+            .with_conn_mut(|conn| {
+                WorkPackageRepository::confirm(
+                    conn,
+                    &prepared.scope,
+                    &prepared.change_set_id,
+                    true,
+                    3600,
+                    NOW,
+                )
+            })
+            .unwrap()
+            .unwrap();
+        pipeline.recover(NOW + 1).unwrap();
+        let handoff = pipeline
+            .handoffs
+            .load(&prepared.delivery_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(handoff.status, ChangeHandoffStatus::ConfirmationPending);
+        assert_eq!(
+            handoff.confirmation_id.as_deref(),
+            Some(approval.id.as_str())
+        );
+        assert_eq!(fs::read(&canonical_file).unwrap(), before);
+
+        let local_edit = canonical.path().join("local-notes.txt");
+        fs::write(&local_edit, "keep my local editing session").unwrap();
+        for now in [NOW + 2, NOW + 3] {
+            assert!(matches!(
+                pipeline.confirm_and_materialize(&prepared, 3600, now),
+                Err(ChangePipelineError::MaterializationRefused(
+                    MaterializationError::WorkspaceDirty
+                ))
+            ));
+        }
+        assert_eq!(
+            fs::read_to_string(local_edit).unwrap(),
+            "keep my local editing session"
+        );
+        assert_eq!(fs::read(canonical_file).unwrap(), before);
     }
 
     fn sibling_materialize_request(
@@ -1481,8 +1586,7 @@ mod tests {
         let (canonical, _storage, pipeline, prepared) =
             prepared_change_fixture(Some(fixture.path()));
         let confirmation = pipeline
-            .workflow
-            .confirm_change(&prepared.scope, &prepared.change_set_id, true, 3600, NOW)
+            .record_confirmation(&prepared, true, 3600, NOW)
             .unwrap();
         let request = MaterializeRequest {
             scope: prepared.scope,
@@ -1586,7 +1690,7 @@ mod tests {
                 blocker.artifact.commit_sha,blocker.artifact.diff_hash,NOW],
         )).unwrap().unwrap();
         assert!(matches!(
-            pipeline.confirm_and_materialize(&prepared, true, 3600, NOW),
+            pipeline.confirm_and_materialize(&prepared, 3600, NOW),
             Err(ChangePipelineError::WorkspaceBusy)
         ));
         let waiting = pipeline
@@ -1603,7 +1707,7 @@ mod tests {
             "UPDATE delegation_materialization_receipts SET status='unknown' WHERE id='blocking-receipt'", [],
         )).unwrap().unwrap();
         assert!(matches!(
-            pipeline.confirm_and_materialize(&prepared, true, 7200, NOW + 1),
+            pipeline.confirm_and_materialize(&prepared, 7200, NOW + 1),
             Err(ChangePipelineError::MaterializationIndeterminate)
         ));
         // Fixture-only resolution of a known non-executed write; production
@@ -1612,7 +1716,7 @@ mod tests {
             "UPDATE delegation_materialization_receipts SET status='refused' WHERE id='blocking-receipt'", [],
         )).unwrap().unwrap();
         let receipt = pipeline
-            .confirm_and_materialize(&prepared, true, 7200, NOW + 2)
+            .confirm_and_materialize(&prepared, 7200, NOW + 2)
             .unwrap();
         assert_eq!(receipt.status, MaterializationStatus::Applied);
         assert_eq!(Some(receipt.confirmation_id), waiting.confirmation_id);
@@ -1677,8 +1781,7 @@ mod tests {
         for (conflict, seal) in [(true, false), (false, false), (false, true)] {
             let (canonical, _storage, pipeline, prepared) = prepared_change_fixture(None);
             let confirmation = pipeline
-                .workflow
-                .confirm_change(&prepared.scope, &prepared.change_set_id, true, 3600, NOW)
+                .record_confirmation(&prepared, true, 3600, NOW)
                 .unwrap();
             let artifact = pipeline
                 .workflow
@@ -1800,12 +1903,7 @@ mod tests {
             let root = std::path::PathBuf::from(root);
             let (canonical, storage, pipeline, prepared) = prepared_change_fixture(Some(&root));
             let confirmation = pipeline
-                .workflow
-                .confirm_change(&prepared.scope, &prepared.change_set_id, true, 3600, NOW)
-                .unwrap();
-            pipeline
-                .handoffs
-                .mark_confirmation_pending(&prepared.delivery_id, &confirmation.id, NOW)
+                .record_confirmation(&prepared, true, 3600, NOW)
                 .unwrap();
             let runner = Arc::new(CrashGit {
                 root: root.clone(),
@@ -1956,7 +2054,7 @@ mod tests {
                     )
                     .unwrap();
                 assert!(matches!(
-                    pipeline.confirm_and_materialize(&prepared, true, 3600, NOW + 2),
+                    pipeline.confirm_and_materialize(&prepared, 3600, NOW + 2),
                     Err(ChangePipelineError::MaterializationIndeterminate)
                 ));
                 let count: i64 = db

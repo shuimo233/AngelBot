@@ -428,6 +428,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn later_write_in_same_batch_requires_approval_after_expiry_or_downgrade() {
+        use crate::agent::lifecycle::{
+            AfterToolCallContext, AfterToolCallResult, ToolLifecycleHook,
+        };
+
+        struct ChangeGrantAfterFirstWrite {
+            db: Arc<Mutex<rusqlite::Connection>>,
+            update: &'static str,
+        }
+
+        impl ToolLifecycleHook for ChangeGrantAfterFirstWrite {
+            fn after_tool_call(&self, context: &AfterToolCallContext) -> AfterToolCallResult {
+                if context.tool_call.id.as_deref() == Some("first-write") {
+                    assert!(context.result.success);
+                    self.db.lock().unwrap().execute(self.update, []).unwrap();
+                }
+                AfterToolCallResult::default()
+            }
+        }
+
+        for update in [
+            "UPDATE agent_permission_grants SET expires_at=1 WHERE scope='global'",
+            "UPDATE agent_permission_grants SET permission='ask' WHERE scope='global'",
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let db = rusqlite::Connection::open_in_memory().unwrap();
+            crate::db::migrate(&db).unwrap();
+            db.execute(
+                "INSERT INTO agent_permission_grants(scope,permission,expires_at,updated_at)
+                 VALUES ('global','full_access',?1,1)",
+                [chrono::Utc::now().timestamp() + 3600],
+            )
+            .unwrap();
+            let db = Arc::new(Mutex::new(db));
+            let calls = [("first-write", "first.txt"), ("second-write", "second.txt")]
+                .into_iter()
+                .map(|(id, path)| crate::llm::ToolCall {
+                    id: id.into(),
+                    name: "write_file".into(),
+                    arguments: serde_json::json!({"path":path,"content":id}),
+                })
+                .collect();
+            let mut registry = crate::agent::ToolRegistry::new();
+            crate::agent::handlers::register_workspace_file_handlers(&mut registry);
+            let runner = AgentRunner::with_registry(
+                Box::new(FileBatchProvider {
+                    calls,
+                    requests: Arc::default(),
+                }),
+                AgentConfig {
+                    work_dir: Some(directory.path().into()),
+                    ..Default::default()
+                },
+                registry,
+            )
+            .with_tool_lifecycle_hook(Arc::new(ChangeGrantAfterFirstWrite {
+                db: db.clone(),
+                update,
+            }))
+            .with_execution_permission_reader(move || {
+                crate::commands::foreground_tool_surface::agent_execution_permission_from_conn(
+                    &db.lock().unwrap(),
+                )
+            });
+            let result = runner
+                .run_slice_with_private_transcript("Write both files", &[], None)
+                .await;
+            let AgentSliceOutcome::AwaitingConfirmation(AgentResponse::TextWithToolCalls {
+                steps,
+                ..
+            }) = result.outcome
+            else {
+                panic!("later write must wait for an explicit approval");
+            };
+            assert_eq!(steps.len(), 2);
+            assert!(steps[0].success && steps[0].call_id == "first-write");
+            assert!(steps[1].confirmation_required && steps[1].call_id == "second-write");
+            assert_eq!(
+                std::fs::read_to_string(directory.path().join("first.txt")).unwrap(),
+                "first-write"
+            );
+            assert!(!directory.path().join("second.txt").exists());
+        }
+    }
+
+    #[tokio::test]
     async fn file_batch_preserves_adjacent_approvals_before_dependent_execution() {
         for with_intervening_read in [false, true] {
             let directory = tempfile::tempdir().unwrap();

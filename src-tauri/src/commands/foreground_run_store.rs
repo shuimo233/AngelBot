@@ -1046,24 +1046,31 @@ fn promote_interrupted_run(
     // argument/confirmation gating, before external execution. Until the reply
     // and its protocol commit, replaying the original goal is not safe even if
     // some best-effort tool receipts reached the journal.
-    let external_reserved = if table_exists(tx, "agent_run_events")? {
-        tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_run_events
+    let mut external_reserved = false;
+    if table_exists(tx, "agent_run_events")? {
+        let mut statement = tx
+            .prepare_cached(
+                "SELECT json_extract(payload, '$.data.tool_name') FROM agent_run_events
              WHERE run_id=?1 AND session_id=?2 AND event_type='ExternalToolDispatchReserved'
                AND CASE WHEN json_valid(payload) THEN
                  json_extract(payload, '$.type')='ExternalToolDispatchReserved'
                  AND json_type(payload, '$.data.call_id')='text'
                  AND length(json_extract(payload, '$.data.call_id'))>0
-                 AND (json_extract(payload, '$.data.tool_name')='run_project_command'
-                      OR substr(json_extract(payload, '$.data.tool_name'), 1, 4)='mcp_')
-               ELSE 0 END)",
-            params![run_id, session_id],
-            |row| row.get::<_, bool>(0),
-        )
-        .map_err(|error| error.to_string())?
-    } else {
-        false
-    };
+                 AND json_type(payload, '$.data.tool_name')='text'
+               ELSE 0 END",
+            )
+            .map_err(|error| error.to_string())?;
+        let mut rows = statement
+            .query(params![run_id, session_id])
+            .map_err(|error| error.to_string())?;
+        while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+            let tool_name: String = row.get(0).map_err(|error| error.to_string())?;
+            if crate::agent::is_side_effect_tool(&tool_name) {
+                external_reserved = true;
+                break;
+            }
+        }
+    }
     // Project only the trusted event kind/code, never its diagnostic message.
     // Older databases without a journal retain the interruption fallback.
     let model_failure = if table_exists(tx, "agent_run_events")? {
@@ -1101,7 +1108,7 @@ fn promote_interrupted_run(
                  resumable = CASE WHEN EXISTS(
                      SELECT 1 FROM messages WHERE id=?2 AND session_id=?3 AND is_provisional=1
                  ) THEN ?4 ELSE 0 END,
-                 updated_at = ?1
+                 updated_at = MAX(updated_at, ?1)
              WHERE id = ?2 AND session_id = ?3",
         params![
             now,
@@ -1111,21 +1118,24 @@ fn promote_interrupted_run(
         ],
     )
     .map_err(|e| e.to_string())?;
-    tx.execute(
-        "UPDATE messages
-             SET content = ?1, is_provisional = 0, created_at = ?2
-             WHERE id = ?3 AND session_id = ?4 AND role = 'assistant' AND is_provisional = 1",
-        params![content, now, run_id, session_id],
-    )
-    .map_err(|e| e.to_string())?;
-    if let Some(parent_id) = parent_id {
+    // Keep the same logical reply timestamp normal completion would use. A
+    // wall-clock value can collide with another turn's timestamp and receipts.
+    let promoted = tx
+        .execute(
+            "UPDATE messages
+             SET content = ?1, is_provisional = 0, created_at = created_at + 1
+             WHERE id = ?2 AND session_id = ?3 AND role = 'assistant' AND is_provisional = 1",
+            params![content, run_id, session_id],
+        )
+        .map_err(|e| e.to_string())?;
+    if promoted == 1 {
         // Never steal a branch that advanced after this run was reserved. The
         // common send-message path points the leaf at its parent until the
-        // reply is promoted.
+        // reply is promoted. A first supervised reply has a null parent.
         tx.execute(
             "UPDATE sessions
-                 SET leaf_message_id = ?1, updated_at = ?2
-                 WHERE id = ?3 AND leaf_message_id = ?4",
+                 SET leaf_message_id = ?1, updated_at = MAX(updated_at, ?2)
+                 WHERE id = ?3 AND leaf_message_id IS ?4",
             params![run_id, now, session_id, parent_id],
         )
         .map_err(|e| e.to_string())?;
@@ -2487,11 +2497,56 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_run_recovers_its_own_reply_position_on_an_empty_or_active_branch() {
+        for has_existing_receipt in [false, true] {
+            let store = store();
+            if has_existing_receipt {
+                store.db.lock().unwrap().execute_batch(
+                    "INSERT INTO messages (id, session_id, role, content, created_at)
+                     VALUES ('prior', 's', 'assistant', 'earlier result', 10);
+                     INSERT INTO agent_steps (id, session_id, tool_name, tool_output, success, seq, created_at)
+                     VALUES ('prior-step', 's', 'read_file', 'earlier receipt', 1, 1, 10);
+                     UPDATE sessions SET leaf_message_id='prior' WHERE id='s';",
+                ).unwrap();
+            }
+            let run = store
+                .begin(BeginForegroundTurn {
+                    session_id: "s".into(),
+                    user_message_id: "unused".into(),
+                    reply_id: "interrupted".into(),
+                    role: "user".into(),
+                    text_attachments: Vec::new(),
+                    content: "check the project".into(),
+                    user_turn: ForegroundUserTurn::Preserve,
+                    now: 10,
+                })
+                .unwrap();
+
+            assert_eq!(store.recover_interrupted_runs(10).unwrap(), 1);
+            let messages = store.project_session("s").unwrap();
+            if has_existing_receipt {
+                assert_eq!(
+                    messages[0].tool_results.as_ref().unwrap()[0].output,
+                    "earlier receipt"
+                );
+            }
+            let recovered = messages
+                .last()
+                .expect("interrupted reply should be visible");
+            assert_eq!(recovered.id, run.reply_id);
+            assert_eq!(recovered.created_at, run.now + 1);
+            assert!(recovered.tool_results.is_none());
+        }
+    }
+
+    #[test]
     fn interrupted_run_preserves_visible_replies_and_external_dispatch_review_on_restart() {
         for (case, visible) in [
             "none",
             "reserved",
             "command-reserved",
+            "file-reserved",
+            "readonly-reserved",
             "other-run",
             "other-session",
             "malformed",
@@ -2500,7 +2555,8 @@ mod tests {
         .into_iter()
         .flat_map(|case| [false, true].map(|visible| (case, visible)))
         {
-            let external_reserved = matches!(case, "reserved" | "command-reserved");
+            let external_reserved =
+                matches!(case, "reserved" | "command-reserved" | "file-reserved");
             let store = store();
             store
                 .begin(BeginForegroundTurn {
@@ -2520,10 +2576,11 @@ mod tests {
                     "invalid-json".to_string()
                 } else {
                     serde_json::json!({"type":"ExternalToolDispatchReserved", "data":{
-                        "call_id":"external-1", "tool_name": if case == "command-reserved" {
-                            "run_project_command"
-                        } else {
-                            "mcp_test__echo_1234abcd"
+                        "call_id":"external-1", "tool_name": match case {
+                            "command-reserved" => "run_project_command",
+                            "file-reserved" => "write_file",
+                            "readonly-reserved" => "read_file",
+                            _ => "mcp_test__echo_1234abcd",
                         }
                     }})
                     .to_string()

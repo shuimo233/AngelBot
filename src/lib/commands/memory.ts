@@ -290,8 +290,8 @@ export async function findRelevantMemories(
   threshold?: number
 ): Promise<SimilarityResult[]> {
   return invoke<SimilarityResult[]>('find_relevant_memories', {
-    query_text: queryText,
-    top_k: topK,
+    queryText,
+    topK,
     threshold,
   });
 }
@@ -303,7 +303,7 @@ export async function updateMemoryEmbedding(
   memoryId: string,
   content: string
 ): Promise<void> {
-  return invoke<void>('update_memory_embedding', { memory_id: memoryId, content });
+  return invoke<void>('update_memory_embedding', { memoryId, content });
 }
 
 /**
@@ -319,7 +319,7 @@ export async function batchUpdateEmbeddings(): Promise<number> {
 export async function findRelevantMemoriesByTime(
   topK?: number
 ): Promise<[string, number][]> {
-  return invoke<[string, number][]>('find_relevant_memories_by_time', { top_k: topK });
+  return invoke<[string, number][]>('find_relevant_memories_by_time', { topK });
 }
 
 // ============================================
@@ -334,8 +334,8 @@ export async function summarizeMemoryContent(
   currentContent: string
 ): Promise<ForgetAction> {
   return invoke<ForgetAction>('summarize_memory_content', {
-    memory_id: memoryId,
-    current_content: currentContent,
+    memoryId,
+    currentContent,
   });
 }
 
@@ -348,9 +348,9 @@ export async function truncateMemoryContent(
   keepRatio?: number
 ): Promise<ForgetAction> {
   return invoke<ForgetAction>('truncate_memory_content', {
-    memory_id: memoryId,
-    current_content: currentContent,
-    keep_ratio: keepRatio,
+    memoryId,
+    currentContent,
+    keepRatio,
   });
 }
 
@@ -363,9 +363,9 @@ export async function processForgettingStage(
   useLlm?: boolean
 ): Promise<ForgetAction> {
   return invoke<ForgetAction>('process_forgetting_stage', {
-    memory_id: memoryId,
-    target_stage: targetStage,
-    use_llm: useLlm,
+    memoryId,
+    targetStage,
+    useLlm,
   });
 }
 
@@ -384,8 +384,8 @@ export async function runBatchForgetting(
   deleteThreshold?: number
 ): Promise<BatchForgetResult> {
   return invoke<BatchForgetResult>('run_batch_forgetting', {
-    archive_threshold: archiveThreshold,
-    delete_threshold: deleteThreshold,
+    archiveThreshold,
+    deleteThreshold,
   });
 }
 
@@ -421,8 +421,8 @@ export async function runEvolutionReview(
   messageCount?: number
 ): Promise<EvolutionReviewResult> {
   return invoke<EvolutionReviewResult>('run_evolution_review', {
-    session_id: sessionId,
-    message_count: messageCount,
+    sessionId,
+    messageCount,
   });
 }
 

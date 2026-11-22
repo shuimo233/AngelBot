@@ -111,13 +111,6 @@ fn create_bound_provider(
     if config.base_url.is_empty() {
         config.base_url = get_default_base_url(&config.provider);
     }
-    // Compatibility with pre-profile OpenAI configs initialized from DeepSeek defaults.
-    if config.provider == "openai"
-        && config.protocol.is_none()
-        && config.base_url == "https://api.deepseek.com"
-    {
-        config.base_url = get_default_base_url("openai");
-    }
     config.validate_connection()?;
     if config.auth_mode == ModelAuthMode::ChatgptPlan && source.is_none() {
         return Err("ChatGPT plan needs sign in; API keys are never a fallback".into());

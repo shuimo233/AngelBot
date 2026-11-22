@@ -345,7 +345,7 @@ pub fn get_context_usage_impl(state: &AppState, session_id: &str) -> Result<Cont
     }
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     let provider_config =
-        crate::commands::api_config::load_api_config_internal().unwrap_or_default();
+        crate::commands::api_config::load_api_config_internal()?.unwrap_or_default();
     let context_limit = crate::llm::context_window_tokens(&provider_config)
         .try_into()
         .unwrap_or(i32::MAX);

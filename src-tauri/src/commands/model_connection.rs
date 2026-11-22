@@ -274,6 +274,13 @@ pub async fn test_model_connection(
     app: tauri::AppHandle,
     config: ApiProviderConfig,
 ) -> Result<ModelConnectionReport, String> {
+    test_model_connection_impl(Some(&app), config).await
+}
+
+pub(crate) async fn test_model_connection_impl(
+    app: Option<&tauri::AppHandle>,
+    config: ApiProviderConfig,
+) -> Result<ModelConnectionReport, String> {
     let mut profile = ProviderConfig {
         provider: config.provider,
         model: config.model,
@@ -285,19 +292,19 @@ pub async fn test_model_connection(
         auth_mode: config.auth_mode,
         credential_ref: config.credential_ref,
     };
-    if profile.auth_mode == ModelAuthMode::ApiKey && profile.api_key.trim().is_empty() {
-        profile.api_key = crate::commands::api_config::api_key_from_environment(&profile.provider)
-            .or_else(|| {
-                crate::keychain::read_credentials(&app)
-                    .ok()
-                    .filter(|credentials| {
-                        credentials.provider.is_empty() || credentials.provider == profile.provider
-                    })
-                    .map(|credentials| credentials.api_key)
-            })
-            .unwrap_or_default();
+    if app.is_none() && profile.auth_mode == ModelAuthMode::ChatgptPlan {
+        return Err("浏览器开发模式无法读取 ChatGPT 授权，请在桌面应用中检查。".into());
     }
-    let provider = crate::llm::create_foreground_provider_for_app(&profile, Some(&app))?;
+    if profile.requires_api_key() {
+        profile.api_key = crate::commands::api_config::resolve_api_probe_key(
+            app,
+            &profile.provider,
+            &profile.base_url,
+            Some(profile.api_key),
+        )?
+        .unwrap_or_default();
+    }
+    let provider = crate::llm::create_foreground_provider_for_app(&profile, app)?;
     check_model_connection(provider.as_ref(), Duration::from_secs(60)).await
 }
 

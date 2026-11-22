@@ -299,6 +299,7 @@ where
             request.now,
             Some(request.now),
         )
+        .map_err(|_| MaterializationError::Indeterminate)
     }
 
     /// Restart-safe entry point. The caller supplies only an opaque artifact
@@ -437,19 +438,15 @@ where
         request: &MaterializeRequest,
         reason: &str,
     ) -> Result<MaterializationReceipt, MaterializationError> {
-        let _ = self.update_receipt(
+        self.update_receipt(
             &receipt.id,
             MaterializationStatus::Refused,
             Some(reason),
             request.now,
             None,
-        )?;
-        Err(match reason {
-            "canonical_workspace_dirty" => MaterializationError::WorkspaceDirty,
-            "base_commit_drift" => MaterializationError::WorkspaceDrift,
-            "cherry_pick_conflict" | "pre_apply_read_failed" => MaterializationError::GitFailed,
-            _ => MaterializationError::BindingInvalid,
-        })
+        )
+        .map_err(|_| MaterializationError::Indeterminate)?;
+        Err(refusal_error(Some(reason)))
     }
 
     fn unknown(
@@ -458,13 +455,14 @@ where
         _request: &MaterializeRequest,
         reason: &str,
     ) -> Result<MaterializationReceipt, MaterializationError> {
-        let _ = self.update_receipt(
+        self.update_receipt(
             &receipt.id,
             MaterializationStatus::Unknown,
             Some(reason),
             _request.now,
             None,
-        )?;
+        )
+        .map_err(|_| MaterializationError::Indeterminate)?;
         Err(MaterializationError::Indeterminate)
     }
 
@@ -526,7 +524,16 @@ fn existing_receipt_outcome(
         MaterializationStatus::Applying | MaterializationStatus::Unknown => {
             Err(MaterializationError::Indeterminate)
         }
-        MaterializationStatus::Refused => Err(MaterializationError::AlreadyTerminal),
+        MaterializationStatus::Refused => Err(refusal_error(receipt.error_class.as_deref())),
+    }
+}
+
+fn refusal_error(reason: Option<&str>) -> MaterializationError {
+    match reason {
+        Some("canonical_workspace_dirty") => MaterializationError::WorkspaceDirty,
+        Some("base_commit_drift") => MaterializationError::WorkspaceDrift,
+        Some("cherry_pick_conflict" | "pre_apply_read_failed") => MaterializationError::GitFailed,
+        _ => MaterializationError::AlreadyTerminal,
     }
 }
 

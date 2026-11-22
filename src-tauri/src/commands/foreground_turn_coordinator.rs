@@ -23,7 +23,8 @@ use crate::commands::foreground_response_projector::{
 };
 use crate::commands::foreground_run_store::{ForegroundRun, ForegroundRunStore};
 use crate::commands::foreground_tool_surface::{
-    agent_execution_permission, ForegroundToolSurface, ESTIMATED_TOOL_COUNT,
+    agent_execution_permission, agent_execution_permission_from_conn, ForegroundToolSurface,
+    ESTIMATED_TOOL_COUNT,
 };
 use crate::AppState;
 use std::path::PathBuf;
@@ -245,7 +246,6 @@ impl<'a> ForegroundTurnCoordinator<'a> {
             ForegroundTurnToolMode::ReviewedDeliverySummary { .. } => 1,
         };
         let mut agent_config = prepared_context.agent_config;
-        let execution_permission = agent_execution_permission(self.state)?;
         let (live_compaction_threshold, live_keep_recent_tokens) =
             crate::commands::message::live_context_compaction_budget(
                 &agent_config,
@@ -284,6 +284,7 @@ impl<'a> ForegroundTurnCoordinator<'a> {
         );
         let supports_tool_images = provider.supports_tool_images();
         let context_projector = tool_surface.context_projector;
+        let permission_db = self.state.db.clone();
         let mut agent = AgentRunner::with_registry(provider, agent_config, tool_surface.registry)
             .with_emitter(emitter.clone())
             .with_tool_lifecycle_hook(emitter)
@@ -291,7 +292,10 @@ impl<'a> ForegroundTurnCoordinator<'a> {
             .with_cancellation(cancellation)
             .with_control_states(self.state.steering.control_states())
             .with_thinking_settings(thinking_settings)
-            .with_execution_permission(execution_permission)
+            .with_execution_permission_reader(move || {
+                let conn = permission_db.lock().map_err(|error| error.to_string())?;
+                agent_execution_permission_from_conn(&conn)
+            })
             .with_context_compaction_budget(live_compaction_threshold, live_keep_recent_tokens);
         if let Some(projector) = context_projector {
             agent = agent.with_tool_context_projector(projector);
