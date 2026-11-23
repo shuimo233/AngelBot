@@ -8,11 +8,6 @@
   word-break: break-word;
 }
 
-.content-block-text {
-  display: inline;
-  white-space: pre-wrap;
-}
-
 .content-block-tool {
   display: inline-flex;
   align-items: center;
@@ -178,32 +173,6 @@
   word-break: break-word;
 }
 
-.content-block-text {
-  margin: 0;
-  max-width: 68ch;
-  color: var(--color-text);
-  font-family: var(--ui-chat-font-family);
-  font-size: var(--ui-chat-font-size);
-  line-height: 1.58;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.content-block-text > :first-child {
-  margin-top: 0;
-}
-
-.content-block-text > :last-child {
-  margin-bottom: 0;
-}
-
-.content-block-text > :is(p, ul, ol, blockquote) {
-  margin-block: 0;
-}
-
-.content-block-text > * + * {
-  margin-top: 7px;
-}
 
 .content-block-tool {
   display: block;

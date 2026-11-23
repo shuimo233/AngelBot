@@ -99,11 +99,19 @@
 .automation-path { min-width: 0; margin: 0; color: var(--color-muted); overflow-wrap: anywhere; font-size: var(--ui-size-sm); line-height: 1.6; }
 .automation-path.is-file { font-family: var(--ui-font-mono); }
 .automation-card-identity .automation-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.automation-card-facts { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--ui-space-3); min-width: 0; }
-.automation-summary-facts { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); flex: 1; min-width: 0; gap: var(--ui-space-3); margin: 0; }
-.automation-summary-facts div { min-width: 0; }
+.automation-card { container-type: inline-size; }
+.automation-card-facts { display: grid; grid-template-columns: fit-content(35%) minmax(0, 1fr) auto; grid-template-areas: "schedule receipt time"; align-items: start; gap: var(--ui-space-2) var(--ui-space-4); min-width: 0; }
+.automation-summary-facts { margin: 0; min-width: 0; line-height: 1.55; font-variant-numeric: tabular-nums; }
+.automation-card-schedule { grid-area: schedule; }
+.automation-card-receipt { grid-area: receipt; }
+.automation-card-facts > :is(.automation-time-picker, .automation-trigger) { grid-area: time; justify-self: end; }
 .automation-summary-facts dt, .automation-execution-path dt { color: var(--color-muted); font-size: var(--ui-size-sm); }
 .automation-summary-facts dd, .automation-execution-path dd { margin: 2px 0 0; color: var(--color-text-secondary); overflow-wrap: anywhere; font-size: var(--ui-size-sm); }
+.automation-summary-facts dt, .automation-summary-facts .automation-receipt-note { color: var(--color-muted); font-size: var(--ui-size-caption); }
+.automation-summary-facts dd:not(.automation-receipt-note) { color: var(--color-text); font-size: var(--ui-size-base); }
+@container (max-width: 34rem) {
+  .automation-card-facts { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "schedule time" "receipt receipt"; }
+}
 .automation-card-result { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .automation-issue-guidance {
   display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px;
@@ -143,7 +151,6 @@
   .automation-page { padding: 24px 16px 48px; }
   .automation-header { gap: var(--ui-space-4); }
   .automation-form-actions { justify-content: flex-start; }
-  .automation-summary-facts { grid-template-columns: minmax(0, 1fr); gap: var(--ui-space-2); }
 }
 .automation-path-field { display: flex; min-width: 0; flex-direction: column; gap: 8px; }
 .automation-script-form { display: block; margin: 0; border: 0; min-width: 0; }

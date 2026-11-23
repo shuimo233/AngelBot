@@ -2317,17 +2317,17 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
               ) : message.timelineBlocks?.length ? (
                 <div className="message-bubble message-bubble--completed-agent-turn">
                   {message.content.trim() ? (
-                    <div className="completed-agent-final-answer">
+                    <div className="message-prose">
                       <MessageMarkdown content={message.content} deliveredFiles={delivery} />
                     </div>
                   ) : completedTimelineText(message.timelineBlocks) ? (
-                    <div className="completed-agent-final-answer">
+                    <div className="message-prose">
                       <MessageMarkdown content={completedTimelineText(message.timelineBlocks)} deliveredFiles={delivery} />
                     </div>
                   ) : null}
                 </div>
               ) : (
-                <div className="message-bubble">
+                <div className={message.role === 'assistant' ? 'message-bubble message-prose' : 'message-bubble'}>
                   <MessageMarkdown content={message.id === streamingMsgId ? streamingText : message.content} deliveredFiles={delivery} />
                 </div>
               )}

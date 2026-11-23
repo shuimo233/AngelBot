@@ -198,7 +198,7 @@ export function ContentBlockRenderer({
 
 function TextSegment({ segment }: { segment: Extract<Segment, { kind: 'text' }> }) {
   return (
-    <div className="content-block-text">
+    <div className="message-prose">
       <MessageMarkdown content={segment.content} />
     </div>
   );

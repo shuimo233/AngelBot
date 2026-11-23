@@ -286,7 +286,7 @@ export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {
       <section className="model-panel model-connection-overview" aria-labelledby="model-connection-overview-title">
         <div className="model-connection-identity">
           <h3 id="model-connection-overview-title">{meta.name}</h3>
-          <p className="model-connection-id">{apiConfig.model || '尚未选择模型'}</p>
+          <p className="model-connection-id">{apiConfig.model ? <code>{apiConfig.model}</code> : '尚未选择模型'}</p>
           <ul className="model-connection-facts">
             <li>{credentialSummary(apiConfig, meta.requiresKey, savedCredentialApplies)}</li>
             <li>{providerProtocolLabel(provider, apiConfig.protocol)}</li>

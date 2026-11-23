@@ -162,8 +162,19 @@ describe('ContentBlockRenderer', () => {
       />,
     );
     expect(screen.getByRole('table')).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: '表格' })).toHaveAttribute('tabindex', '0');
     expect(screen.getByRole('columnheader', { name: 'File' })).toBeInTheDocument();
     expect(screen.getByRole('cell', { name: 'Project guide' })).toBeInTheDocument();
+  });
+
+  it('renders highlighted and plain fences as single code blocks with their indentation intact', () => {
+    const { container } = render(<ContentBlockRenderer blocks={[
+      text(1, 0, '```python\nif ready:\n    print(1)\n```\n\n```\n    output\n```'),
+    ]} />);
+    const blocks = container.querySelectorAll('pre');
+    expect(blocks).toHaveLength(2);
+    expect(blocks[0].querySelector(':scope > code')?.textContent).toBe('if ready:\n    print(1)');
+    expect(blocks[1].querySelector(':scope > code')?.textContent).toBe('    output\n');
   });
 
   it('renders a single-tool slice as a collapsed card', () => {

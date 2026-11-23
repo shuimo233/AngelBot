@@ -31,20 +31,18 @@
 .model-connection-settings .model-connection-id {
   min-width: 0;
   margin: 0;
-  font-family: var(--ui-font-mono);
+  font-size: var(--settings-font-caption);
+  line-height: var(--settings-leading-copy);
 }
+
+.model-connection-id code { word-break: break-all; }
 
 .model-connection-settings .model-connection-facts {
   flex-basis: 100%;
   margin-block-start: var(--ui-space-1);
-  column-gap: var(--ui-space-2);
 }
 
-.model-connection-facts li + li::before {
-  padding-inline-end: var(--ui-space-2);
-  color: var(--color-border);
-  content: '·';
-}
+.model-connection-facts li { min-width: 0; overflow-wrap: anywhere; }
 
 .model-test-copy strong {
   display: inline-flex;
@@ -104,7 +102,8 @@
 .model-field-copy > label {
   color: var(--color-text);
   font-size: var(--settings-font-ui);
-  font-weight: 600;
+  line-height: var(--ui-leading-base);
+  font-weight: var(--ui-weight-title);
 }
 
 .model-credentials-panel > .model-field + .model-field {

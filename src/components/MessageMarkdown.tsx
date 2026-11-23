@@ -49,12 +49,23 @@ export function MessageMarkdown({ content, filePreview = false, deliveredFiles }
       remarkPlugins={[remarkGfm]}
       urlTransform={(url) => workspaceFilePathFromHref(url) ? url : defaultUrlTransform(url)}
       components={{
-        code({ className, children, ...props }) {
-          const match = /language-(\w+)/.exec(className || '');
-          const code = String(children).replace(/\n$/, '');
-          return match && !filePreview ? (
-            <SyntaxHighlighter style={vscDarkPlus} language={match[1]} PreTag="div">{code}</SyntaxHighlighter>
-          ) : <code className={className} {...props}>{children}</code>;
+        pre({ node, children }) {
+          const code = node?.children[0];
+          if (!filePreview && code?.type === 'element' && code.tagName === 'code') {
+            const classes = code.properties.className;
+            const language = Array.isArray(classes) && classes.map(String).find(name => name.startsWith('language-'));
+            const source = code.children[0];
+            if (language && source?.type === 'text') {
+              return <SyntaxHighlighter style={vscDarkPlus} language={language.slice(9)}
+                customStyle={{ margin: undefined, fontSize: '.96em' }}>{source.value.replace(/\n$/, '')}</SyntaxHighlighter>;
+            }
+          }
+          return <pre>{children}</pre>;
+        },
+        table({ children }) {
+          return <div className={filePreview ? 'file-preview-table' : 'message-table'} role="region" aria-label="表格" tabIndex={0}>
+            <table>{children}</table>
+          </div>;
         },
         a({ href, children, ...props }) {
           const path = workspaceFilePathFromHref(href);
@@ -65,9 +76,6 @@ export function MessageMarkdown({ content, filePreview = false, deliveredFiles }
         ...(filePreview && {
           // Opening a local document preview must not fetch embedded resources.
           img({ alt }) { return <span>{alt ? `图片：${alt}` : '图片'}</span>; },
-          table({ children }) {
-            return <div className="file-preview-table" role="region" aria-label="表格" tabIndex={0}><table>{children}</table></div>;
-          },
         }),
       }}
     >

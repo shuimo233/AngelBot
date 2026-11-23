@@ -656,17 +656,20 @@ export function AutomationPage() {
               </div>
             </div>
             <div className="automation-card-facts">
-              <dl className="automation-summary-facts">
-                <div><dt>{onceMissed ? '下次执行' : presentation.scheduleLabel}</dt><dd>{onceMissed ? '未安排' : presentation.scheduleValue}</dd></div>
-                <div><dt>{resultLabel}</dt><dd className="automation-card-result" title={resultText}>{resultText}</dd>
-                  {showPriorRun && notificationNotice && <dd>{notificationNotice}</dd>}
-                </div>
+              <dl className="automation-summary-facts automation-card-schedule">
+                <dt>{onceMissed ? '下次执行' : presentation.scheduleLabel}</dt>
+                <dd>{onceMissed ? '未安排' : presentation.scheduleValue}</dd>
               </dl>
               {dailyTime ? <AutomationTimePicker value={item.triggerValue} taskTitle={item.title} disabled={isBusy} skipIfLate={localAutomation}
                 onChange={async (time, expected) => {
                   await updateAutomationDailyTime(item.id, expected, time);
                   await load();
                 }} /> : item.triggerKind !== 'once' && <p className="automation-trigger">{item.triggerValue}</p>}
+              <dl className="automation-summary-facts automation-card-receipt">
+                <dt>{resultLabel}</dt>
+                <dd className="automation-card-result" title={resultText}>{resultText}</dd>
+                {showPriorRun && notificationNotice && <dd className="automation-receipt-note">{notificationNotice}</dd>}
+              </dl>
             </div>
             {(guidance || occurrenceNotice || plannedReminderAt || activeNotification) && <div className="automation-issue-guidance">
               {guidance && <span>{guidance}</span>}
