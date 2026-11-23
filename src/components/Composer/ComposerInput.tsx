@@ -19,6 +19,7 @@ import { useSettingsStore } from '$stores/settings';
 import { useAppearanceStore } from '$stores/appearance';
 import { usePreferencesStore } from '$stores/preferences';
 import { getModelConfigReadiness, openModelSettings } from '$lib/model-config';
+import { getThinkingChoices, resolveThinkingEffort } from '$lib/modelCapabilities';
 import type { AgentExecutionPermission } from '$lib/commands/settings';
 import { EXECUTION_PERMISSION_OPTIONS } from '$lib/execution-permission-copy';
 import { useExecutionPermissionStore } from '$stores/executionPermission';
@@ -93,14 +94,6 @@ export interface ComposerInputProps {
   sendDisabled?: boolean;
 }
 
-// ── Thinking Effort config ──────────────────────────────────────────────────────
-
-const THINKING_OPTIONS: readonly { value: ThinkingEffort; label: string }[] = [
-  { value: 'low', label: '快速' },
-  { value: 'medium', label: '平衡' },
-  { value: 'high', label: '深入' },
-];
-
 // ── Sub-components ──────────────────────────────────────────────────────────────
 
 /** 运行环境弹层里的选项分组：标题 + 单选选项列表 */
@@ -171,8 +164,9 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
     scopeKey = '',
   }, ref) {
 
-    const { effort, setEffort } = useThinkingEffortStore();
+    const { effort, legacyEffort, setEffort } = useThinkingEffortStore();
     const apiConfig = useSettingsStore((state) => state.activeApiConfig);
+    const appliedEffort = resolveThinkingEffort(apiConfig, effort, legacyEffort);
     const chatFontSize = useAppearanceStore((state) => state.chatFontSize);
     const chatFontFamily = useAppearanceStore((state) => state.chatFontFamily);
     const attachmentReaderEnabled = usePreferencesStore((state) => state.preferences.habits.useLongTermMemory ?? true);
@@ -603,13 +597,16 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
                         </span>
                         <span className="environment-panel-link">更改</span>
                       </button>
-                      <EnvironmentChoiceGroup<ThinkingEffort>
-                        label="思考强度"
-                        value={effort}
-                        options={THINKING_OPTIONS}
-                        onSelect={setEffort}
-                        disabled={disabled}
-                      />
+                      {appliedEffort ? (
+                        <EnvironmentChoiceGroup<ThinkingEffort>
+                          label="思考强度"
+                          value={appliedEffort}
+                          options={getThinkingChoices(apiConfig)}
+                          onSelect={setEffort}
+                          disabled={disabled}
+                        />
+                      ) : !apiConfig.reasoning?.notice && <div className="environment-panel-status">当前模型没有可调的思考强度。</div>}
+                      {apiConfig.reasoning?.notice && <div className="environment-panel-status">{apiConfig.reasoning.notice}</div>}
                       <EnvironmentChoiceGroup<AgentExecutionPermission>
                         label="执行权限"
                         value={executionPermission}

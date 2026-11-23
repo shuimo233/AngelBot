@@ -22,10 +22,12 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::auth::ModelCredentialSource;
 use super::protocol::{MAX_CONTINUATION_BYTES, MAX_CONTINUATION_ITEMS};
+#[cfg(test)]
+use super::ThinkingEffort;
 use super::{
     transport, LlmFailure, LlmFailureKind, LlmProtocolStage, LlmProvider, LlmResponse, Message,
     ModelAuthMode, ModelProtocol, ProtocolContinuation, ProviderConfig, ProviderUsage, StopReason,
-    ThinkingEffort, ThinkingSettings, ToolCall, ToolSchema,
+    ThinkingProtocol, ThinkingSettings, ToolCall, ToolSchema,
 };
 
 const PLAN_ENDPOINT: &str = "https://api.openai.com/v1/responses";
@@ -39,6 +41,9 @@ const INVALID_HISTORY: &str = "Responses 对话历史中的工具调用顺序或
 #[path = "openai_responses_websocket.rs"]
 mod websocket;
 pub(super) use websocket::{SessionPool, SessionSlot};
+
+#[path = "chatgpt_web_search.rs"]
+pub(crate) mod chatgpt_web_search;
 
 #[cfg(test)]
 #[derive(Default)]
@@ -265,15 +270,11 @@ impl OpenAiResponsesProvider {
                 body["temperature"] = json!(self.temperature);
             }
         }
-        if supports_reasoning(&self.model) {
-            if let Some(thinking) = thinking {
-                let effort = match thinking.effort {
-                    ThinkingEffort::Low => "low",
-                    ThinkingEffort::Medium => "medium",
-                    ThinkingEffort::High => "high",
-                };
-                body["reasoning"] = json!({"effort": effort});
-            }
+        if let Some(thinking) = thinking.filter(|thinking| {
+            thinking.protocol == ThinkingProtocol::OpenAiResponses
+                && supports_reasoning(&self.model)
+        }) {
+            body["reasoning"] = json!({"effort": thinking.effort.as_str()});
         }
         // With store:false the current API returns encrypted reasoning by
         // default. No previous_response_id or account-crossing storage is used.
@@ -299,6 +300,37 @@ impl OpenAiResponsesProvider {
             return Err("Responses 对话历史过大，请缩短上下文后再试。".into());
         }
         Ok(body)
+    }
+
+    async fn authorization(&self) -> Result<Option<HeaderValue>, LlmFailure> {
+        let authorization = if self.auth_mode != ModelAuthMode::None {
+            // Resolve on EVERY request. Refresh failures stop before inference;
+            // this adapter neither retries inference nor changes billing mode.
+            let token = self.credentials.bearer_token().await.map_err(|_| {
+                LlmFailure::from(if self.auth_mode == ModelAuthMode::ChatgptPlan {
+                    "ChatGPT 登录凭据读取或刷新失败，请检查连接状态或重新登录；本次请求未发送。"
+                } else {
+                    "Responses API 凭据读取失败；本次请求未发送。"
+                })
+                .at_protocol_stage(LlmProtocolStage::LoadCredentials, None)
+            })?;
+            if token.trim().is_empty() {
+                return Err(
+                    LlmFailure::from("Responses 缺少有效登录凭据；本次请求未发送。")
+                        .at_protocol_stage(LlmProtocolStage::LoadCredentials, None),
+                );
+            }
+            let mut authorization =
+                HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
+                    LlmFailure::from("Responses 登录凭据格式无效；本次请求未发送。")
+                        .at_protocol_stage(LlmProtocolStage::LoadCredentials, None)
+                })?;
+            authorization.set_sensitive(true);
+            Some(authorization)
+        } else {
+            None
+        };
+        Ok(authorization)
     }
 
     async fn request(
@@ -353,33 +385,7 @@ impl OpenAiResponsesProvider {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(request_fingerprint(&body)?);
         }
-        let authorization = if self.auth_mode != ModelAuthMode::None {
-            // Resolve on EVERY request. Refresh failures stop before inference;
-            // this adapter neither retries inference nor changes billing mode.
-            let token = self.credentials.bearer_token().await.map_err(|_| {
-                LlmFailure::from(if self.auth_mode == ModelAuthMode::ChatgptPlan {
-                    "ChatGPT 登录凭据读取或刷新失败，请检查连接状态或重新登录；本次请求未发送。"
-                } else {
-                    "Responses API 凭据读取失败；本次请求未发送。"
-                })
-                .at_protocol_stage(LlmProtocolStage::LoadCredentials, None)
-            })?;
-            if token.trim().is_empty() {
-                return Err(
-                    LlmFailure::from("Responses 缺少有效登录凭据；本次请求未发送。")
-                        .at_protocol_stage(LlmProtocolStage::LoadCredentials, None),
-                );
-            }
-            let mut authorization =
-                HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
-                    LlmFailure::from("Responses 登录凭据格式无效；本次请求未发送。")
-                        .at_protocol_stage(LlmProtocolStage::LoadCredentials, None)
-                })?;
-            authorization.set_sensitive(true);
-            Some(authorization)
-        } else {
-            None
-        };
+        let authorization = self.authorization().await?;
         if let (Some(slot), Some(session), Some(mut state), Some(authorization)) = (
             websocket_slot,
             websocket_session.as_deref_mut(),
@@ -1291,13 +1297,7 @@ fn cache_diagnostics(value: Option<&Value>) -> Option<super::ProviderCacheDiagno
     })
 }
 
-fn parse_completed(
-    response: &Value,
-    model: &str,
-    credential_ref: &str,
-    mode: ModelAuthMode,
-    allowed_tools: &HashSet<String>,
-) -> Result<CompletedResponse, String> {
+fn completed_output(response: &Value) -> Result<&Vec<Value>, String> {
     if response.get("object").and_then(Value::as_str) != Some("response") {
         return Err(invalid_response_at("完成对象"));
     }
@@ -1320,10 +1320,20 @@ fn parse_completed(
     {
         return Err(invalid_response_at("完成 incomplete_details"));
     }
-    let items = response
+    response
         .get("output")
         .and_then(Value::as_array)
-        .ok_or_else(|| invalid_response_at("output 容器"))?;
+        .ok_or_else(|| invalid_response_at("output 容器"))
+}
+
+fn parse_completed(
+    response: &Value,
+    model: &str,
+    credential_ref: &str,
+    mode: ModelAuthMode,
+    allowed_tools: &HashSet<String>,
+) -> Result<CompletedResponse, String> {
+    let items = completed_output(response)?;
     let protocol = ProtocolContinuation {
         protocol: ModelProtocol::OpenaiResponses,
         model: model.to_string(),
@@ -1401,6 +1411,7 @@ struct ResponsesStream {
     total_bytes: usize,
     terminal: bool,
     completed: Option<CompletedResponse>,
+    search: Option<chatgpt_web_search::SearchCompletion>,
     model: String,
     credential_ref: String,
     mode: ModelAuthMode,
@@ -1429,6 +1440,7 @@ impl ResponsesStream {
             total_bytes: 0,
             terminal: false,
             completed: None,
+            search: None,
             model: model.to_string(),
             credential_ref: credential_ref.to_string(),
             mode,
@@ -1670,6 +1682,11 @@ impl ResponsesStream {
                     }
                     response["output"] =
                         Value::Array(std::mem::take(&mut self.done_items).into_values().collect());
+                }
+                if let Some(search) = &mut self.search {
+                    search.complete(completed_output(&response)?)?;
+                    self.terminal = true;
+                    return Ok(());
                 }
                 let completed = parse_completed(
                     &response,

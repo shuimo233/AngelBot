@@ -1557,6 +1557,16 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
         "get_desktop_pet" => {
             serde_json::json!({"ok": true, "data": {"enabled": false, "supported": false}})
         }
+        "get_web_search_config" => dev_response(|| commands::web_search::load_config(state)),
+        "set_web_search_enabled" => dev_response(|| {
+            let request: commands::web_search::SetWebSearchEnabledRequest =
+                serde_json::from_value(args["request"].clone())
+                    .map_err(|error| error.to_string())?;
+            commands::web_search::set_enabled_impl(state, request.enabled)
+        }),
+        "configure_web_search" | "clear_web_search_config" => {
+            serde_json::json!({"ok": false, "error": "请在桌面应用中管理联网搜索服务和凭据。"})
+        }
         "set_desktop_pet"
         | "desktop_pet_hide"
         | "desktop_pet_open_main"
@@ -2160,6 +2170,7 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
             let config = crate::commands::api_config::load_api_config_internal()?
                 .ok_or_else(|| "模型配置无法读取或不完整。".to_owned())?;
             let environment_key = !config.api_key.is_empty();
+            let reasoning = crate::llm::thinking_capability(&config);
             Ok(serde_json::json!({
                 "provider": config.provider,
                 "model": config.model,
@@ -2171,6 +2182,7 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
                 "credential_source": if environment_key { "environment" } else { "none" },
                 "auth_mode": config.auth_mode,
                 "protocol": config.protocol,
+                "reasoning": reasoning,
                 "plan_status_error": (config.auth_mode == crate::llm::ModelAuthMode::ChatgptPlan)
                     .then_some("浏览器开发模式无法读取 ChatGPT 授权，请在桌面应用中检查。"),
             }))

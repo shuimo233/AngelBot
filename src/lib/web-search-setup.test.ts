@@ -2,10 +2,10 @@ import { describe, expect, it } from 'vitest';
 import { extractSecureWebSearchSetup } from './web-search-setup';
 
 describe('secure Web Search setup parsing', () => {
-  it('moves a credential out of the visible message', () => {
-    const result = extractSecureWebSearchSetup('配置联网搜索：tavily tvly-secret-value');
+  it.each(['tavily', 'deepseek'])('moves a %s credential out of the visible message', (provider) => {
+    const result = extractSecureWebSearchSetup(`配置联网搜索：${provider} tvly-secret-value`);
     expect(result.displayContent).not.toContain('tvly-secret-value');
-    expect(result.setup).toEqual({ provider: 'tavily', apiKey: 'tvly-secret-value' });
+    expect(result.setup).toEqual({ provider, apiKey: 'tvly-secret-value' });
   });
 
   it('leaves ordinary conversations untouched', () => {

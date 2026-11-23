@@ -88,6 +88,7 @@ export function fromRustConfig(rust: ApiProviderConfig): ApiConfig {
     planEnabled: rust.plan_enabled,
     planAccountLabel: rust.plan_account_label,
     planStatusError: rust.plan_status_error,
+    reasoning: rust.reasoning,
     maxTokens: rust.max_tokens,
     temperature: rust.temperature,
   };
@@ -244,7 +245,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     // Persistence succeeded; this provisional identity is not confirmed effective
     // until readback succeeds (environment overrides may select another profile).
     const usesApiKey = apiConfig.authMode !== 'chatgpt_plan' && apiConfig.authMode !== 'none';
-    set({ activeApiConfig: { ...apiConfig, apiKey: '', hasApiKey: usesApiKey && Boolean(apiConfig.hasApiKey || apiConfig.apiKey.trim()) } });
+    set({ activeApiConfig: { ...apiConfig, reasoning: undefined, apiKey: '', hasApiKey: usesApiKey && Boolean(apiConfig.hasApiKey || apiConfig.apiKey.trim()) } });
     let effective: ApiConfig;
     try {
       effective = fromRustConfig(await loadApiConfigCmd());

@@ -83,16 +83,18 @@ impl<'a> ForegroundToolSurface<'a> {
         // Do not advertise a disabled or unconfigured external capability to
         // the model. The handler re-checks this durable state immediately
         // before every request as well, covering revocation after assembly.
-        let web_search_enabled = matches!(
+        if let (Some(app), Ok(Some(config))) = (
+            self.app,
             crate::commands::web_search::load_config(self.state),
-            Ok(Some(config)) if config.enabled
-        );
-        if let Some(app) = self.app.filter(|_| web_search_enabled) {
-            crate::agent::handlers::register_web_search_handler(
-                registry,
-                app.clone(),
-                self.state.db.clone(),
-            );
+        ) {
+            if config.enabled {
+                crate::agent::handlers::register_web_search_handler(
+                    registry,
+                    app.clone(),
+                    self.state.db.clone(),
+                    &config.provider,
+                );
+            }
         }
     }
 

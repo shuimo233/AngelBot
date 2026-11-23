@@ -1473,8 +1473,9 @@ pub fn register_web_search_handler(
     registry: &mut ToolRegistry,
     app: tauri::AppHandle,
     db: Arc<Mutex<Connection>>,
+    provider: &str,
 ) {
-    extensions::web_search::register(registry, app, db);
+    extensions::web_search::register(registry, app, db, provider);
 }
 
 /// Register the GitHub skill importer.

@@ -21,6 +21,8 @@ interface ProviderDefinition {
 
 const PROVIDERS: ProviderDefinition[] = [
   { id: 'tavily', label: 'Tavily', trustedEndpoint: 'https://api.tavily.com/search' },
+  { id: 'deepseek', label: 'DeepSeek Search', trustedEndpoint: 'https://api.deepseek.com/v1/tools/search' },
+  { id: 'chatgpt_plan', label: 'ChatGPT 套餐', trustedEndpoint: 'https://api.openai.com/v1/responses' },
   { id: 'brave', label: 'Brave Search', trustedEndpoint: 'https://api.search.brave.com/res/v1/web/search' },
   { id: 'exa', label: 'Exa', trustedEndpoint: 'https://api.exa.ai/search' },
   { id: 'searxng', label: 'SearXNG（自托管）', trustedEndpoint: null },
@@ -51,6 +53,7 @@ export function WebSearchSettings() {
 
   const selectedProvider = providerDefinition(provider);
   const isSelfHosted = provider === 'searxng';
+  const isPlan = provider === 'chatgpt_plan';
   const savedProvider = config ? providerDefinition(config.provider) : null;
   const toggleMatchesSavedConfig = Boolean(
     config
@@ -59,7 +62,7 @@ export function WebSearchSettings() {
   );
   const canSave = !loading
     && !toggling
-    && (isSelfHosted ? Boolean(endpoint.trim()) : Boolean(apiKey.trim()));
+    && (isPlan || (isSelfHosted ? Boolean(endpoint.trim()) : Boolean(apiKey.trim())));
 
   useEffect(() => {
     let current = true;
@@ -113,7 +116,7 @@ export function WebSearchSettings() {
       const nextConfig = await configureWebSearch(
         isSelfHosted
           ? { provider, apiKey: '', endpoint: endpoint.trim() }
-          : { provider, apiKey: apiKey.trim() },
+          : { provider, apiKey: isPlan ? '' : apiKey.trim() },
       );
       setConfig(nextConfig);
       setProvider(nextConfig.provider);
@@ -186,7 +189,7 @@ export function WebSearchSettings() {
             </Select>
           </div>
 
-          {isSelfHosted ? (
+          {isPlan ? null : isSelfHosted ? (
             <div className="web-search-field">
               <label htmlFor="web-search-searxng-endpoint">SearXNG 服务地址</label>
               <Input
@@ -244,7 +247,7 @@ export function WebSearchSettings() {
           )}
 
           <div className="settings-action-line web-search-actions" aria-live="polite">
-            <p className="settings-muted">保存时启用联网搜索。</p>
+            <p className="settings-muted">{isPlan ? '使用「模型与 API」中已授权的套餐额度。可用性取决于模型和账户策略。' : provider === 'deepseek' ? '搜索按次从 DeepSeek API 余额扣费。' : '保存时启用联网搜索。'}</p>
             <Button
               variant="primary"
               busy={saveState === 'saving'}
@@ -275,7 +278,7 @@ export function WebSearchSettings() {
           />
           <SettingsRow title="移除当前配置" description={removed
             ? <p className="settings-row-description" role="status">已移除当前联网搜索配置。</p>
-            : '删除服务配置和密钥。'}>
+            : config?.provider === 'chatgpt_plan' ? '仅移除搜索配置。' : '删除服务配置和密钥。'}>
             {removeConfirmation ? (
               <>
                 <Button

@@ -1001,23 +1001,15 @@
   gap: var(--ui-space-2);
 }
 
-.personality-starters > p:first-child {
-  margin: 0;
-  font-size: 13px;
-  font-weight: 600;
-}
-
 .personality-starter-actions {
   display: flex;
   flex-wrap: wrap;
   gap: var(--ui-space-2);
 }
 .personality-starter-actions .ui-button[aria-pressed='true'] {
-  opacity: 1;
   color: var(--ui-accent-text);
   background: var(--ui-accent-soft);
   border-color: var(--ui-accent-text);
-  cursor: default;
 }
 
 .personality-preview {

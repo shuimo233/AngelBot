@@ -2,6 +2,7 @@
  * Settings commands - typed wrappers around Tauri IPC
  */
 import { invoke } from '../invoke';
+import type { ThinkingCapability } from '$stores/thinkingEffort';
 
 export const getAutostart = () => invoke<boolean>('get_autostart');
 export const setAutostart = (enabled: boolean) => invoke<void>('set_autostart', { enabled });
@@ -88,6 +89,7 @@ export interface ApiProviderConfig {
   plan_enabled?: boolean;
   plan_account_label?: string | null;
   plan_status_error?: string | null;
+  reasoning?: ThinkingCapability;
 }
 
 export interface ChatgptPlanStatus {

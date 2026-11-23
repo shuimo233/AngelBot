@@ -46,11 +46,12 @@ const conversationExamples = [
 ];
 
 function sampleReply(profile: Persona) {
+  const styleLines = profile.bio.split('\n').map((line) => line.trim());
   let lastExampleIndex = -1;
   let reply = '先歇一会儿吧。还有什么事是今天一定要做的？';
   let detail = '要是手头的事太多，我们可以把能往后放的先放一放。';
   for (const example of conversationExamples) {
-    const index = profile.bio.lastIndexOf(example.text);
+    const index = styleLines.lastIndexOf(example.text);
     if (index > lastExampleIndex) {
       lastExampleIndex = index;
       reply = example.reply;
@@ -67,8 +68,9 @@ function ConversationPreview({ profile, draft, hasDraft }: { profile: Persona; d
   const greeting = profile.greeting.trim();
   const currentReply = sampleReply(profile);
   const draftReply = hasDraft ? sampleReply(draft) : null;
+  const savedStyle = profile.bio.trim();
+  const styleChanged = savedStyle !== draft.bio.trim();
   const fields = [
-    { label: '相处方式', value: profile.bio.trim() },
     { label: '人设补充', value: profile.personaNotes?.trim() ?? '' },
     ...(profile.characterCard ? [
       { label: '角色性格', value: profile.characterCard.personality.trim() },
@@ -78,19 +80,22 @@ function ConversationPreview({ profile, draft, hasDraft }: { profile: Persona; d
   return (
     <aside className="personality-preview" aria-labelledby={headingId}>
       <h3 id={headingId}>试聊示例</h3>
-      <p className="personality-note">本地固定示例，随预设写法和回复长短变化。</p>
+      <p className="personality-note">本地固定示例，以最后一条范例为准。</p>
       <blockquote className="personality-preview-prompt">我今天有点累。</blockquote>
       <dl className="personality-preview-replies">
         <div>
-          <dt>当前生效 · {profile.name.trim() || 'AngelBot'}</dt>
+          <dt>已保存 · {profile.name.trim() || 'AngelBot'}</dt>
           <dd>{currentReply}</dd>
         </div>
         {draftReply !== null && draftReply !== currentReply && <div className="personality-preview-draft">
           <dt>未保存草稿 · {draft.name.trim() || 'AngelBot'}</dt>
           <dd>{draftReply}</dd>
         </div>}
+        {styleChanged && <div>
+          <dt>已保存的相处方式</dt>
+          <dd>{savedStyle || '未填写，沿用默认风格。'}</dd>
+        </div>}
       </dl>
-      {draftReply === currentReply && <p className="personality-note">草稿的本地示例相同。</p>}
       {hasDraft && (greeting || fields.length > 0) && <details className="personality-preview-settings">
         <summary>查看当前设定</summary>
         <dl>
@@ -163,6 +168,7 @@ export function PersonalitySettings() {
   const hasDraft = profile !== activeProfile
     && (Object.keys({ ...profile, ...activeProfile }) as (keyof Persona)[])
       .some((key) => profile[key] !== activeProfile[key]);
+  const styleLines = profile.bio.split('\n');
 
   const preferences = usePreferencesStore((s) => s.preferences);
   const memoryEnabled = preferences.habits.useLongTermMemory ?? true;
@@ -459,27 +465,31 @@ export function PersonalitySettings() {
           <TextField
             label="相处方式"
             value={profile.bio}
-            placeholder="例如：办事时先给结论；聊天时自然一点。"
+            placeholder="例如：办事先说结论，聊天时语气自然一点。"
+            hint="保存后用于后续对话。"
             multiline
             rows={4}
             onChange={(bio) => updateProfile({ bio })}
           />
           <div className="personality-starters">
-            <p>相处方式示例</p>
-            <div className="personality-starter-actions">
-              {conversationExamples.map(({ label, text }) => (
-                <Button
+            <p className="personality-note">点选加入范例，再点移除。</p>
+            <div className="personality-starter-actions" role="group" aria-label="相处方式范例">
+              {conversationExamples.map(({ label, text }) => {
+                const selected = styleLines.some((line) => line.trim() === text);
+                return <Button
                   key={label}
                   type="button"
                   variant="secondary"
                   size="small"
-                  aria-pressed={profile.bio.includes(text)}
-                  disabled={profile.bio.includes(text)}
-                  onClick={() => updateProfile({ bio: profile.bio.trim() ? `${profile.bio.trimEnd()}\n${text}` : text })}
+                  aria-pressed={selected}
+                  title={text}
+                  onClick={() => updateProfile({ bio: selected
+                    ? styleLines.filter((line) => line.trim() !== text).join('\n')
+                    : [profile.bio.trimEnd(), text].filter(Boolean).join('\n') })}
                 >
                   {label}
-                </Button>
-              ))}
+                </Button>;
+              })}
             </div>
           </div>
         </section>

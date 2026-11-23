@@ -177,7 +177,7 @@ describe('PersonalitySettings', () => {
     expect(screen.getByRole('slider', { name: '无趣 — 幽默' })).toHaveValue('2');
   });
 
-  it('separates saved dialogue settings from edits and appends a starter only to the draft', async () => {
+  it('shows the saved style while adding and removing a starter in the draft', async () => {
     const user = userEvent.setup();
     useSettingsStore.getState().updateProfile({
       name: '北辰',
@@ -194,11 +194,16 @@ describe('PersonalitySettings', () => {
     expect(current).toHaveTextContent('我今天有点累。');
     expect(current).not.toHaveTextContent('未保存草稿');
     const activeReply = within(current).getByText('先歇一会儿吧。还有什么事是今天一定要做的？');
-    await user.click(screen.getByRole('button', { name: '简洁协作' }));
+    const starter = screen.getByRole('button', { name: '简洁协作' });
+    await user.click(starter);
     const draft = useSettingsStore.getState().profile;
     expect(draft.bio).toMatch(/^先听我说。\n先说结论和下一步/);
     expect(screen.getByLabelText('相处方式')).toHaveValue(draft.bio);
+    expect(starter).toHaveAttribute('aria-pressed', 'true');
+    expect(starter).toBeEnabled();
     expect(current).toHaveTextContent('未保存草稿');
+    expect(current).toHaveTextContent('已保存的相处方式');
+    expect(within(current).getByText('先听我说。')).toBeVisible();
     expect(activeReply).toBeVisible();
     expect(within(current).getByText('先歇一会儿。今天只留一件必须做的事。')).toBeVisible();
     await user.click(within(current).getByText('查看当前设定'));
@@ -207,9 +212,30 @@ describe('PersonalitySettings', () => {
     expect(current).not.toHaveTextContent('先说结论和下一步');
     expect(matchPersonalityDirection).not.toHaveBeenCalled();
 
+    await user.click(starter);
+    expect(starter).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getByLabelText('相处方式')).toHaveValue('先听我说。');
+    expect(current).not.toHaveTextContent('已保存的相处方式');
+    await user.click(starter);
     act(() => useSettingsStore.getState().persistProfile());
     expect(current).not.toHaveTextContent('未保存草稿');
     expect(current).toHaveTextContent('先歇一会儿。今天只留一件必须做的事。');
+  });
+
+  it('treats an edited starter as custom text and preserves it during toggles', async () => {
+    const user = userEvent.setup();
+    render(<PersonalitySettings />);
+    const field = screen.getByLabelText('相处方式');
+    const starter = screen.getByRole('button', { name: '耐心陪伴' });
+    await user.click(starter);
+    const inserted = String(useSettingsStore.getState().profile.bio);
+    const custom = `${inserted} 需要时，也可以给我一个具体例子。`;
+    fireEvent.change(field, { target: { value: custom } });
+    expect(starter).toHaveAttribute('aria-pressed', 'false');
+    await user.click(starter);
+    expect(field).toHaveValue(`${custom}\n${inserted}`);
+    await user.click(starter);
+    expect(field).toHaveValue(custom);
   });
 
   it('previews model suggestions without overwriting settings and applies all traits through the existing save path', async () => {

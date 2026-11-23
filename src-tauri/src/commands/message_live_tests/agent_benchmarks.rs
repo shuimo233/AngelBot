@@ -963,17 +963,14 @@ impl LlmProvider for BoundedProvider {
             "tools":tools,
             "resolvedThinking":thinking.map(|settings| serde_json::json!({
                 "protocol":match settings.protocol {
+                    ThinkingProtocol::OpenAiChatCompletions => "openai_chat_completions",
                     ThinkingProtocol::OpenAiResponses => "openai_responses",
                     ThinkingProtocol::DeepSeek => "deepseek",
                     ThinkingProtocol::AnthropicManual => "anthropic_manual",
                     ThinkingProtocol::AnthropicAdaptive => "anthropic_adaptive",
                     ThinkingProtocol::AnthropicEffortOnly => "anthropic_effort_only",
                 },
-                "effort":match settings.effort {
-                    ThinkingEffort::Low => "low",
-                    ThinkingEffort::Medium => "medium",
-                    ThinkingEffort::High => "high",
-                },
+                "effort":settings.effort.as_str(),
                 "budgetTokens":settings.budget_tokens,
             })),
         }));

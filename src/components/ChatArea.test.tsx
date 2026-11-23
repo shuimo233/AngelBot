@@ -136,11 +136,12 @@ describe('ChatArea', () => {
     useSettingsStore.setState({
       profile,
       activeProfile: profile,
-      activeApiConfig: { provider: 'anthropic', model: 'claude-sonnet-4-20250514', baseUrl: '', apiKey: '', hasApiKey: true, maxTokens: 4096, temperature: 0.7 },
+      activeApiConfig: { provider: 'anthropic', model: 'claude-sonnet-4-20250514', baseUrl: '', apiKey: '', hasApiKey: true, maxTokens: 4096, temperature: 0.7,
+        reasoning: { options: ['low', 'medium'], default_effort: 'medium' } },
       apiConfigLoaded: true,
       apiConfigLoadError: null,
     });
-    useThinkingEffortStore.setState({ effort: 'medium' });
+    useThinkingEffortStore.setState({ effort: 'medium', legacyEffort: false });
     usePreferencesStore.setState({
       preferences: { communication: { preferredTone: [], dislikedWords: [], petPeeves: [] }, habits: { greetingStyle: '', responseLength: 'medium', responseLanguage: 'auto' }, topics: { interests: [], avoidTopics: [] }, learnedAt: Date.now(), evolutionEnabled: true },
     });
@@ -231,17 +232,17 @@ describe('ChatArea', () => {
     expect(screen.queryByText(/0 条消息/)).not.toBeInTheDocument();
   });
 
-  it('uses saved persona notes and stops carrying them after a saved clear', async () => {
+  it('uses the saved conversation style and persona notes for each new message', async () => {
     const user = userEvent.setup();
     const session = makeSession('persona-session', '日常');
     useSessionsStore.setState({ activeSessionId: session.id, activeSession: session, sessions: [session] });
-    useSettingsStore.getState().updateProfile({ personaNotes: 'SELECTED_PERSONA_NOTES', characterCard: {
+    useSettingsStore.getState().updateProfile({ bio: '先说结论。', personaNotes: 'SELECTED_PERSONA_NOTES', characterCard: {
       specVersion: '2.0', personality: '', scenario: '', mesExample: '', systemPrompt: 'RAW_SYSTEM_DO_NOT_SEND',
       postHistoryInstructions: '', alternateGreetings: [], creatorNotes: '', creator: '', tags: [],
       rawData: { character_book: { entries: [{ content: 'RAW_BOOK_DO_NOT_SEND' }] } },
     } });
     useSettingsStore.getState().persistProfile();
-    useSettingsStore.getState().updateProfile({ personaNotes: 'UNSAVED_PERSONA_NOTES' });
+    useSettingsStore.getState().updateProfile({ bio: '先听我说。', personaNotes: 'UNSAVED_PERSONA_NOTES' });
     const submitted: Record<string, unknown>[] = [];
     let durable: Message[] = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
@@ -259,7 +260,7 @@ describe('ChatArea', () => {
     await user.type(screen.getByRole('textbox'), '工作问题');
     await user.click(screen.getByRole('button', { name: '发送' }));
     await screen.findByText('回复 1');
-    expect(submitted[0]).toMatchObject({ personality: { supplement: 'SELECTED_PERSONA_NOTES' } });
+    expect(submitted[0]).toMatchObject({ personality: { description: '角色描述：\n先说结论。', supplement: 'SELECTED_PERSONA_NOTES' } });
     act(() => {
       useSettingsStore.getState().updateProfile({ personaNotes: '' });
       useSettingsStore.getState().persistProfile();
@@ -267,7 +268,7 @@ describe('ChatArea', () => {
     await user.type(screen.getByRole('textbox'), '另一个问题');
     await user.click(screen.getByRole('button', { name: '发送' }));
     await screen.findByText('回复 2');
-    expect(submitted[1]).toMatchObject({ personality: { supplement: '' } });
+    expect(submitted[1]).toMatchObject({ personality: { description: '角色描述：\n先听我说。', supplement: '' } });
     expect(JSON.stringify(submitted)).not.toMatch(/RAW_BOOK_DO_NOT_SEND|RAW_SYSTEM_DO_NOT_SEND/);
   });
 

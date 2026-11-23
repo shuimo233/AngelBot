@@ -5,6 +5,7 @@ import { initializeMemoryControls, saveMemoryControls } from '$lib/commands/memo
 import { DefaultWorkModeSettings } from './DefaultWorkModeSettings';
 import { usePreferencesStore } from '$stores/preferences';
 import { useThinkingEffortStore } from '$stores/thinkingEffort';
+import { useSettingsStore } from '$stores/settings';
 
 vi.mock('$lib/commands/memory', () => ({
   initializeMemoryControls: vi.fn(),
@@ -28,7 +29,12 @@ describe('DefaultWorkModeSettings', () => {
   beforeEach(() => {
     localStorage.clear();
     usePreferencesStore.setState({ preferences });
-    useThinkingEffortStore.setState({ effort: 'medium' });
+    useThinkingEffortStore.setState({ effort: 'medium', legacyEffort: false });
+    useSettingsStore.setState({ activeApiConfig: {
+      ...useSettingsStore.getInitialState().activeApiConfig,
+      provider: 'openai', model: 'gpt-6-luna', protocol: 'openai_responses',
+      reasoning: { options: ['none', 'low', 'medium', 'high', 'xhigh', 'max'], default_effort: 'medium' },
+    } });
     vi.mocked(initializeMemoryControls).mockImplementation(async (legacy) => legacy);
     vi.mocked(saveMemoryControls).mockResolvedValue({ useLongTermMemory: false, evolutionEnabled: true });
   });
@@ -39,7 +45,7 @@ describe('DefaultWorkModeSettings', () => {
 
     await user.click(screen.getByRole('radio', { name: '简洁' }));
     await user.click(screen.getByRole('radio', { name: 'English' }));
-    await user.click(screen.getByRole('radio', { name: '深入' }));
+    await user.click(screen.getByRole('radio', { name: '最高' }));
     await user.click(screen.getByLabelText('使用长期记忆'));
 
     await waitFor(() => expect(usePreferencesStore.getState().preferences.habits).toMatchObject({
@@ -48,9 +54,26 @@ describe('DefaultWorkModeSettings', () => {
       useLongTermMemory: false,
     }));
     expect(saveMemoryControls).toHaveBeenCalledWith({ useLongTermMemory: false });
-    expect(useThinkingEffortStore.getState().effort).toBe('high');
+    expect(useThinkingEffortStore.getState().effort).toBe('max');
     expect(JSON.parse(localStorage.getItem('angelbot_preferences') ?? '{}').habits).toMatchObject({
       responseLanguage: 'en-US',
     });
+  });
+
+  it('preserves a saved DeepSeek strength before selecting a native level', async () => {
+    useSettingsStore.setState({ activeApiConfig: {
+      ...useSettingsStore.getInitialState().activeApiConfig,
+      provider: 'deepseek', model: 'deepseek-v4-pro',
+      reasoning: { options: ['none', 'low', 'high', 'max'], default_effort: 'high' },
+    } });
+    localStorage.setItem('angelbot-thinking-effort', JSON.stringify({ state: { effort: 'high' }, version: 0 }));
+    await useThinkingEffortStore.persist.rehydrate();
+    const user = userEvent.setup();
+    render(<DefaultWorkModeSettings />);
+    expect(screen.getByRole('radio', { name: '最高' })).toBeChecked();
+    expect(screen.queryByRole('radio', { name: '平衡' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('radio', { name: '深入' }));
+    expect(useThinkingEffortStore.getState()).toMatchObject({ effort: 'high', legacyEffort: false });
+    expect(screen.getByRole('radio', { name: '深入' })).toBeChecked();
   });
 });

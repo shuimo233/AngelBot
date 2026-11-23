@@ -1492,10 +1492,12 @@ async fn natural_preference_completion_uses_the_real_threshold_and_reopens_main(
             tools: Option<&[ToolSchema]>,
             thinking: Option<&ThinkingSettings>,
         ) -> Result<LlmResponse, String> {
+            let thinking = thinking.expect("the default DeepSeek model supports reasoning");
+            assert_eq!(thinking.protocol, crate::llm::ThinkingProtocol::DeepSeek);
             assert_eq!(
-                thinking.unwrap().effort,
-                crate::llm::ThinkingEffort::Medium,
-                "Main and its completion review must honor the production default effort"
+                thinking.effort,
+                crate::llm::ThinkingEffort::High,
+                "Main and its completion review must use DeepSeek's native default effort"
             );
             if self.0
                 && tools.is_some()

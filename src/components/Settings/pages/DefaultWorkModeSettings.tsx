@@ -3,6 +3,8 @@ import { InlineNotice, RadioChoices } from '../../../ui';
 import { ToggleField } from '../components/ToggleField';
 import { usePreferencesStore } from '$stores/preferences';
 import { useThinkingEffortStore } from '$stores/thinkingEffort';
+import { useSettingsStore } from '$stores/settings';
+import { getThinkingChoices, resolveThinkingEffort } from '$lib/modelCapabilities';
 
 const responseLengthOptions = [
   { value: 'short', label: '简洁' },
@@ -16,12 +18,6 @@ const responseLanguageOptions = [
   { value: 'en-US', label: 'English' },
 ] as const;
 
-const thinkingOptions = [
-  { value: 'low', label: '快速' },
-  { value: 'medium', label: '平衡' },
-  { value: 'high', label: '深入' },
-] as const;
-
 export function DefaultWorkModeSettings() {
   const preferences = usePreferencesStore((state) => state.preferences);
   const updatePreferences = usePreferencesStore((state) => state.updatePreferences);
@@ -29,8 +25,9 @@ export function DefaultWorkModeSettings() {
   const setMemoryControls = usePreferencesStore((state) => state.setMemoryControls);
   const memoryControlsBusy = usePreferencesStore((state) => state.memoryControlsBusy);
   const memoryControlsError = usePreferencesStore((state) => state.memoryControlsError);
-  const effort = useThinkingEffortStore((state) => state.effort);
-  const setEffort = useThinkingEffortStore((state) => state.setEffort);
+  const { effort, legacyEffort, setEffort } = useThinkingEffortStore();
+  const apiConfig = useSettingsStore((state) => state.activeApiConfig);
+  const appliedEffort = resolveThinkingEffort(apiConfig, effort, legacyEffort);
   const updateHabits = (partial: Partial<typeof preferences.habits>) => {
     updatePreferences({ habits: { ...preferences.habits, ...partial } });
     persistPreferences();
@@ -48,8 +45,8 @@ export function DefaultWorkModeSettings() {
             <RadioChoices label="默认回复语言" value={preferences.habits.responseLanguage} options={responseLanguageOptions}
               onChange={responseLanguage => updateHabits({ responseLanguage })} />
           </SettingsRow>
-          <SettingsRow title="默认推理强度" description="模型支持此参数时生效。">
-            <RadioChoices label="默认推理强度" value={effort} options={thinkingOptions} onChange={setEffort} />
+          <SettingsRow title="默认推理强度" description={apiConfig.reasoning?.notice ?? (appliedEffort ? undefined : '当前模型没有可调的推理强度。')}>
+            {appliedEffort && <RadioChoices label="默认推理强度" value={appliedEffort} options={getThinkingChoices(apiConfig)} onChange={setEffort} />}
           </SettingsRow>
           <ToggleField
             label="使用长期记忆"

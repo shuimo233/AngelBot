@@ -1,3 +1,5 @@
+import type { ThinkingCapability } from '$stores/thinkingEffort';
+
 export type Session = {
   id: string;
   title: string;
@@ -226,6 +228,7 @@ export type ApiConfig = {
   deployment?: string;
   maxTokens: number;
   temperature: number;
+  reasoning?: ThinkingCapability;
   /** 配置来源（只读，由系统设置） */
   source?: ConfigSource;
 };

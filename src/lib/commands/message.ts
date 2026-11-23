@@ -4,6 +4,7 @@
 import { invoke, isTauriRuntime } from '../invoke';
 import { announceDevChatRepliesUpdate } from '../chat-reply-notification';
 import type { DesktopConfirmationOperation } from './desktop';
+import type { ThinkingEffort } from '$stores/thinkingEffort';
 import type {
   Message,
   PendingConfirmationFact,
@@ -194,7 +195,7 @@ export interface FlatPreferences {
 export interface ForegroundInteractionPayload {
   personality?: PersonalityPayload;
   preferences?: FlatPreferences | null;
-  thinkingEffort?: 'low' | 'medium' | 'high';
+  thinkingEffort?: ThinkingEffort;
 }
 
 export interface SendMessageArgs extends ForegroundInteractionPayload {

@@ -16,6 +16,7 @@ import { findTranscriptRow, messagePageBounds, TRANSCRIPT_PAGE_SIZE, useTranscri
 import { latestResultToReview, unknownResultCalls } from './ChatArea/pendingResultReview';
 import type { WorkspaceView } from './RightPanel';
 import { useThinkingEffortStore } from '$stores/thinkingEffort';
+import { resolveThinkingEffort } from '$lib/modelCapabilities';
 import { sendMessage, resolveAgentConfirmation, interruptAgent, pauseAgent, resumeAgent, submitSteeringMessage } from '$lib/commands';
 import { continueAgentTask, deleteMessage, editAndResendMessage, getMessagePage, searchConversationPage, type MessagePage, type ForegroundInteractionPayload } from '$lib/commands/message';
 import { getWorkspaceTaskUnderstanding, type TaskDecisionProjection } from '$lib/commands/task-understanding';
@@ -965,7 +966,8 @@ function mapPreferences(prefs: {
 }
 
 function currentForegroundInteraction(): ForegroundInteractionPayload {
-  const profile = useSettingsStore.getState().activeProfile;
+  const { activeProfile: profile, activeApiConfig } = useSettingsStore.getState();
+  const { effort, legacyEffort } = useThinkingEffortStore.getState();
   return {
     personality: {
       name: profile.name,
@@ -977,7 +979,7 @@ function currentForegroundInteraction(): ForegroundInteractionPayload {
       supplement: profile.personaNotes ?? '',
     },
     preferences: mapPreferences(usePreferencesStore.getState().preferences),
-    thinkingEffort: useThinkingEffortStore.getState().effort,
+    thinkingEffort: resolveThinkingEffort(activeApiConfig, effort, legacyEffort),
   };
 }
 

@@ -43,6 +43,10 @@
 
 可以先点「测试连接」，测试可能消耗少量额度。**授权成功或测试通过后，点击「保存」使配置生效。**
 
+需要查网页时，在「设置 → 联网搜索」里选择并保存搜索服务。选「ChatGPT 套餐」会使用已保存的套餐模型和额度，是否可搜索取决于模型及账户策略。[OpenAI 套餐工具说明](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
+
+选「DeepSeek Search」时，填入 DeepSeek API Key 即可搭配当前对话模型使用。搜索由 DeepSeek 按成功请求计费。[DeepSeek 搜索接口与计费](https://api-docs.deepseek.com/guides/search/)
+
 不同模型的工具与图像能力不同，连接测试通过不代表任意电脑任务都能完成。
 
 ### 3. 发送第一个小任务

@@ -8,18 +8,10 @@
 
 use super::{
     transport, LlmFailure, LlmProvider, LlmResponse, Message, ProviderUsage, StopReason,
-    ThinkingEffort, ThinkingProtocol, ThinkingSettings, ToolCall, ToolSchema,
+    ThinkingProtocol, ThinkingSettings, ToolCall, ToolSchema,
 };
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
-
-fn anthropic_effort(effort: ThinkingEffort) -> &'static str {
-    match effort {
-        ThinkingEffort::Low => "low",
-        ThinkingEffort::Medium => "medium",
-        ThinkingEffort::High => "high",
-    }
-}
 
 pub struct AnthropicProvider {
     /// Arc<Mutex<...>> allows `refresh_api_key` and `set_model` without &mut self.
@@ -190,15 +182,17 @@ impl AnthropicProvider {
                 ThinkingProtocol::AnthropicAdaptive => {
                     body["thinking"] = serde_json::json!({ "type": "adaptive" });
                     body["output_config"] = serde_json::json!({
-                        "effort": anthropic_effort(thinking.effort),
+                        "effort": thinking.effort.as_str(),
                     });
                 }
                 ThinkingProtocol::AnthropicEffortOnly => {
                     body["output_config"] = serde_json::json!({
-                        "effort": anthropic_effort(thinking.effort),
+                        "effort": thinking.effort.as_str(),
                     });
                 }
-                ThinkingProtocol::DeepSeek | ThinkingProtocol::OpenAiResponses => {}
+                ThinkingProtocol::DeepSeek
+                | ThinkingProtocol::OpenAiChatCompletions
+                | ThinkingProtocol::OpenAiResponses => {}
             }
         }
 

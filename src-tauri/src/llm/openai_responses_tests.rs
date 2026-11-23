@@ -692,7 +692,7 @@ fn sampling_is_omitted_for_reasoning_or_unknown_models() {
         assert_eq!(body["max_output_tokens"], 1234);
     }
     let reasoning = ThinkingSettings {
-        protocol: ThinkingProtocol::DeepSeek,
+        protocol: ThinkingProtocol::OpenAiResponses,
         effort: ThinkingEffort::High,
         budget_tokens: None,
     };
@@ -705,6 +705,8 @@ fn sampling_is_omitted_for_reasoning_or_unknown_models() {
     for (effort, label) in [
         (ThinkingEffort::Low, "low"),
         (ThinkingEffort::Medium, "medium"),
+        (ThinkingEffort::XHigh, "xhigh"),
+        (ThinkingEffort::Max, "max"),
     ] {
         let settings = ThinkingSettings {
             protocol: ThinkingProtocol::OpenAiResponses,
@@ -720,7 +722,7 @@ fn sampling_is_omitted_for_reasoning_or_unknown_models() {
         body.as_object_mut().unwrap().remove("reasoning");
         paired_bodies.push(body);
     }
-    assert_eq!(paired_bodies[0], paired_bodies[1]);
+    assert!(paired_bodies.iter().all(|body| *body == paired_bodies[0]));
 }
 
 #[test]
@@ -1641,6 +1643,47 @@ fn responses_http_fixture_checked(
         reqwest::Url::parse(&format!("http://{address}/responses")).unwrap(),
         server,
     )
+}
+
+#[tokio::test]
+async fn local_http_reasoning_effort_matches_the_selected_model() {
+    for (model, requested, expected) in [
+        ("gpt-6-luna", "xhigh", Some("xhigh")),
+        ("gpt-6.2-sol", "none", Some("medium")),
+        ("gpt-4.1", "max", None),
+    ] {
+        let (endpoint, server) = responses_http_fixture_checked(
+            200,
+            Some("text/event-stream"),
+            event(&completed(vec![output_message("ok", "final_answer")])),
+            move |headers, request| {
+                assert!(!headers.to_ascii_lowercase().contains("authorization:"));
+                assert_eq!(request["model"], model);
+                assert_eq!(request["reasoning"]["effort"].as_str(), expected);
+            },
+        );
+        let config = ProviderConfig {
+            provider: "openai".into(),
+            model: model.into(),
+            base_url: "https://api.openai.com/v1".into(),
+            auth_mode: ModelAuthMode::None,
+            protocol: Some(ModelProtocol::OpenaiResponses),
+            ..ProviderConfig::default()
+        };
+        let thinking = crate::llm::resolve_thinking_settings(&config, Some(requested)).unwrap();
+        let mut provider = provider(ModelAuthMode::None, model);
+        provider.endpoint = endpoint;
+        provider.client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let reply = provider
+            .chat(&[message("user", "hello")], None, thinking.as_ref())
+            .await;
+        server.join().unwrap();
+        reply.unwrap();
+    }
 }
 
 #[tokio::test]

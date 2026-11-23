@@ -1,6 +1,6 @@
 import { invoke } from '../invoke';
 
-export const WEB_SEARCH_PROVIDERS = ['tavily', 'brave', 'exa', 'searxng'] as const;
+export const WEB_SEARCH_PROVIDERS = ['tavily', 'deepseek', 'chatgpt_plan', 'brave', 'exa', 'searxng'] as const;
 
 export type WebSearchProvider = (typeof WEB_SEARCH_PROVIDERS)[number];
 

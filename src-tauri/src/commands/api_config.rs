@@ -41,6 +41,8 @@ pub struct ApiProviderConfig {
     pub plan_account_label: Option<String>,
     #[serde(default)]
     pub plan_status_error: Option<String>,
+    #[serde(default)]
+    pub reasoning: crate::llm::ThinkingCapability,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +100,7 @@ impl Default for ApiProviderConfig {
             plan_enabled: false,
             plan_account_label: None,
             plan_status_error: None,
+            reasoning: Default::default(),
         }
     }
 }
@@ -615,6 +618,7 @@ pub fn load_full_config(app: &tauri::AppHandle) -> Result<ApiProviderConfig, Str
             ..ApiProviderConfig::default()
         });
     };
+    let reasoning = crate::llm::thinking_capability(&runtime);
     if runtime.auth_mode != ModelAuthMode::ApiKey {
         let (plan, plan_status_error) = if runtime.auth_mode == ModelAuthMode::ChatgptPlan {
             match crate::llm::chatgpt_auth::status(app) {
@@ -645,6 +649,7 @@ pub fn load_full_config(app: &tauri::AppHandle) -> Result<ApiProviderConfig, Str
                 .filter(|_| matches)
                 .and_then(|status| status.account_label),
             plan_status_error,
+            reasoning,
             credential_source: if runtime.auth_mode == ModelAuthMode::ChatgptPlan {
                 "chatgpt_plan".into()
             } else {
@@ -669,6 +674,7 @@ pub fn load_full_config(app: &tauri::AppHandle) -> Result<ApiProviderConfig, Str
         auth_mode: runtime.auth_mode,
         credential_ref: runtime.credential_ref,
         has_api_key: env_has_key || keychain_matches,
+        reasoning,
         credential_source: if env_has_key {
             "environment".into()
         } else if keychain_matches {

@@ -3,7 +3,7 @@
 
 use crate::{keychain, AppState};
 use chrono::Utc;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, State};
@@ -45,6 +45,8 @@ fn default_enabled() -> bool {
 pub(crate) fn normalized_provider(provider: &str) -> Result<&'static str, String> {
     match provider.trim().to_ascii_lowercase().as_str() {
         "tavily" => Ok("tavily"),
+        "deepseek" => Ok("deepseek"),
+        "chatgpt_plan" => Ok("chatgpt_plan"),
         "brave" | "brave_search" => Ok("brave"),
         "exa" => Ok("exa"),
         "searxng" | "searx" => Ok("searxng"),
@@ -55,6 +57,8 @@ pub(crate) fn normalized_provider(provider: &str) -> Result<&'static str, String
 pub(crate) fn default_endpoint(provider: &str) -> &'static str {
     match provider {
         "tavily" => "https://api.tavily.com/search",
+        "deepseek" => "https://api.deepseek.com/v1/tools/search",
+        "chatgpt_plan" => "https://api.openai.com/v1/responses",
         "brave" => "https://api.search.brave.com/res/v1/web/search",
         "exa" => "https://api.exa.ai/search",
         "searxng" => "",
@@ -63,7 +67,7 @@ pub(crate) fn default_endpoint(provider: &str) -> &'static str {
 }
 
 pub(crate) fn provider_requires_api_key(provider: &str) -> bool {
-    provider != "searxng"
+    !matches!(provider, "searxng" | "chatgpt_plan")
 }
 
 /// Return the only endpoint a provider configuration is allowed to use.
@@ -123,7 +127,8 @@ pub fn load_config_from_db(
             params![CONFIG_KEY],
             |row| row.get(0),
         )
-        .ok();
+        .optional()
+        .map_err(|error| error.to_string())?;
     value
         .map(|value| {
             serde_json::from_str::<WebSearchConfig>(&value)
@@ -139,6 +144,9 @@ pub fn configure_impl(
     request: ConfigureWebSearchRequest,
 ) -> Result<WebSearchConfig, String> {
     let provider = normalized_provider(&request.provider)?;
+    if provider == "chatgpt_plan" {
+        crate::llm::chatgpt_web_search::configured_model(app)?;
+    }
     if provider_requires_api_key(provider) && request.api_key.trim().is_empty() {
         return Err("该联网搜索服务需要 API Key。".to_string());
     }
@@ -263,6 +271,19 @@ mod tests {
     fn hosted_provider_refuses_an_endpoint_that_would_receive_its_credential() {
         let error = validated_endpoint("tavily", "https://example.invalid/search").unwrap_err();
         assert!(error.contains("内置的受信任服务地址"));
+    }
+
+    #[test]
+    fn deepseek_and_chatgpt_pin_endpoints_with_distinct_credentials() {
+        for (provider, endpoint, needs_key) in [
+            ("deepseek", "https://api.deepseek.com/v1/tools/search", true),
+            ("chatgpt_plan", "https://api.openai.com/v1/responses", false),
+        ] {
+            assert_eq!(super::normalized_provider(provider).unwrap(), provider);
+            assert_eq!(validated_endpoint(provider, "").unwrap(), endpoint);
+            assert!(validated_endpoint(provider, "https://example.invalid").is_err());
+            assert_eq!(super::provider_requires_api_key(provider), needs_key);
+        }
     }
 
     #[test]

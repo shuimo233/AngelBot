@@ -29,7 +29,12 @@ describe('ComposerInput execution permission', () => {
     vi.clearAllMocks();
     vi.stubEnv('MODE', 'development');
     setPermissionMock.mockImplementation(async (permission) => permission);
-    useThinkingEffortStore.setState({ effort: 'medium' });
+    useThinkingEffortStore.setState({ effort: 'medium', legacyEffort: false });
+    useSettingsStore.setState({ activeApiConfig: {
+      ...useSettingsStore.getInitialState().activeApiConfig,
+      provider: 'openai', model: 'gpt-6-luna', protocol: 'openai_responses',
+      reasoning: { options: ['none', 'low', 'medium', 'high', 'xhigh', 'max'], default_effort: 'medium' },
+    } });
     useExecutionPermissionStore.setState({ permission: null, loading: true, saving: false, error: null });
   });
 
@@ -81,8 +86,18 @@ describe('ComposerInput execution permission', () => {
     expect(screen.queryByRole('group', { name: '可用工具' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '请求批准' })).toHaveAttribute('aria-pressed', 'true');
 
-    await user.click(screen.getByRole('button', { name: '深入' }));
-    expect(useThinkingEffortStore.getState().effort).toBe('high');
+    await user.click(screen.getByRole('button', { name: '超高' }));
+    expect(useThinkingEffortStore.getState().effort).toBe('xhigh');
+    const reasoningModel = useSettingsStore.getState().activeApiConfig;
+    act(() => useSettingsStore.setState({ activeApiConfig: {
+      ...reasoningModel, model: 'gpt-4.1', reasoning: { options: [], default_effort: null },
+    } }));
+    expect(screen.queryByRole('button', { name: '超高' })).not.toBeInTheDocument();
+    expect(screen.getByText('当前模型没有可调的思考强度。')).toBeInTheDocument();
+    act(() => useSettingsStore.setState({ activeApiConfig: reasoningModel }));
+    const restoredEffort = screen.getByRole('button', { name: '超高' });
+    expect(restoredEffort).toHaveAttribute('aria-pressed', 'true');
+    restoredEffort.focus();
     await user.keyboard('{Escape}');
     expect(screen.queryByRole('button', { name: '深入' })).not.toBeInTheDocument();
     expect(options).toHaveFocus();

@@ -73,6 +73,28 @@ describe('WebSearchSettings', () => {
     });
   });
 
+  it.each(['deepseek', 'chatgpt_plan'] as const)('saves %s with its own credential mode', async (provider) => {
+    const user = userEvent.setup();
+    const isPlan = provider === 'chatgpt_plan';
+    const endpoint = isPlan ? 'https://api.openai.com/v1/responses' : 'https://api.deepseek.com/v1/tools/search';
+    vi.mocked(configureWebSearch).mockResolvedValue({ provider, endpoint, apiKeyConfigured: !isPlan, enabled: true });
+    render(<WebSearchSettings />);
+    const select = screen.getByLabelText('搜索服务商');
+    await waitFor(() => expect(select).toBeEnabled());
+    await user.selectOptions(select, provider);
+    const save = screen.getByRole('button', { name: '保存搜索配置' });
+    if (isPlan) {
+      expect(screen.queryByLabelText('API Key')).toBeNull();
+    } else {
+      expect(screen.getByDisplayValue(endpoint)).toHaveAttribute('readonly');
+      expect(save).toBeDisabled();
+      await user.type(screen.getByLabelText('API Key'), 'fixture');
+    }
+    await user.click(save);
+    expect(configureWebSearch).toHaveBeenCalledWith({ provider, apiKey: isPlan ? '' : 'fixture' });
+    expect(await screen.findByRole('button', { name: '已保存配置' })).toBeVisible();
+  });
+
   it('uses a self-hosted SearXNG endpoint without requesting an API key', async () => {
     const user = userEvent.setup();
     vi.mocked(configureWebSearch).mockResolvedValue({
