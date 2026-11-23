@@ -1,0 +1,94 @@
+.personality-settings .personality-preset-form,
+.personality-settings .personality-preset-result {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--ui-space-2) var(--ui-space-3);
+  align-items: start;
+}
+
+.personality-settings .personality-preset-form { align-items: end; }
+.personality-preset-form > .field { min-width: 0; }
+.personality-preset-section .match-error { margin: 0; }
+.personality-settings .personality-preset-result {
+  grid-template-columns: minmax(0, max-content) auto;
+  justify-content: start;
+  border-block-start: 1px solid var(--color-border-muted);
+  padding-block-start: var(--ui-space-3);
+}
+.personality-preset-result-copy { display: grid; gap: var(--ui-space-1); min-width: 0; }
+.personality-preset-result-copy > h4,
+.personality-card-review > h4 { margin: 0; font-size: var(--settings-font-ui); }
+.personality-preset-result-copy > p { margin: 0; overflow-wrap: anywhere; }
+.personality-settings .personality-expression-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  row-gap: var(--ui-space-4);
+}
+.personality-expression-grid > .field { min-width: 0; }
+
+.personality-card-file-grid,
+.personality-card-fields,
+.personality-learning-overview,
+.personality-learning-topics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: var(--ui-space-4) var(--ui-space-6);
+  min-width: 0;
+}
+.personality-card-file-group { display: grid; gap: var(--ui-space-2); min-width: 0; }
+.personality-card-file-group > .personality-note { text-wrap: pretty; }
+.personality-section-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ui-space-2);
+}
+.personality-card-review,
+.personality-card-supplement {
+  border-block-start: 1px solid var(--color-border-muted);
+  padding-block-start: var(--ui-space-3);
+  min-width: 0;
+}
+.personality-card-review { display: grid; gap: var(--ui-space-3); }
+.personality-card-review > h4 { overflow-wrap: anywhere; }
+.personality-card-fields > * { min-width: 0; }
+.personality-card-field-wide { grid-column: 1 / -1; }
+
+.personality-learning-toggle { display: grid; gap: var(--ui-space-2); }
+.personality-learning-toggle > p { margin: 0; }
+.personality-learning-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--ui-space-3); }
+.personality-learning-details { display: grid; gap: var(--ui-space-5); min-width: 0; }
+.personality-learning-overview,
+.personality-learning-details > .evolution-proposals,
+.personality-learning-topics { border-block-start: 1px solid var(--color-border-muted); padding-block-start: var(--ui-space-3); }
+.personality-learning-details .evolution-proposals {
+  background: transparent;
+  border-inline: 0;
+  border-block-end: 0;
+  border-radius: 0;
+  padding-inline: 0;
+  padding-block-end: 0;
+  min-width: 0;
+}
+.personality-learning-overview > .evolution-proposals { border-block-start: 0; padding-block-start: 0; }
+.personality-learning-overview .evolution-summary pre { overflow-wrap: anywhere; }
+.personality-learning-topics .topic-group,
+.personality-learning-topics .topic-input-row input,
+.personality-learning-topics .tag-text { min-width: 0; }
+.personality-learning-topics .topic-input-row button { white-space: nowrap; }
+.personality-learning-topics .tag-text { overflow-wrap: anywhere; }
+
+@container (max-width: 540px) {
+  .personality-settings .personality-preset-form,
+  .personality-settings .personality-preset-result,
+  .personality-settings .personality-expression-grid,
+  .personality-card-file-grid,
+  .personality-card-fields,
+  .personality-learning-overview,
+  .personality-learning-topics { grid-template-columns: minmax(0, 1fr); }
+
+  .personality-settings .personality-preset-result { justify-content: stretch; }
+  .personality-preset-form > .ui-button,
+  .personality-preset-result > .ui-button { justify-self: start; }
+}

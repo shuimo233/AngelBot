@@ -1,6 +1,5 @@
 import { useId, useState } from 'react';
 import { Button } from '../../../ui';
-import { AssistantAvatar } from '../../AssistantAvatar';
 
 const scenarios = [
   '我今天有点累。',
@@ -46,17 +45,11 @@ export function ConversationStylePicker({ value, verbosity, onChange }: {
 
   return <section className="personality-style-picker" aria-labelledby={`${id}-heading`}>
     <header className="personality-picker-heading">
-      <AssistantAvatar />
-      <div>
-        <h3 id={`${id}-heading`}>同一句话，你喜欢怎样的回应？</h3>
-        <p className="personality-note">本地示例，可多选。</p>
-      </div>
+      <h3 id={`${id}-heading`}>回应风格</h3>
+      <span className="personality-note">本地示例 · 可多选</span>
     </header>
     <div className="personality-style-scenario">
-      <div className="personality-scenario-line">
-        <span>你说</span>
-        <blockquote className="personality-style-prompt" id={`${id}-scenario`} aria-live="polite">{scenarios[scenario]}</blockquote>
-      </div>
+      <blockquote className="personality-style-prompt" id={`${id}-scenario`} aria-live="polite"><q>{scenarios[scenario]}</q></blockquote>
       <Button size="small" variant="ghost" aria-controls={`${id}-scenario`}
         onClick={() => setScenario((current) => (current + 1) % scenarios.length)}>换个场景</Button>
     </div>
@@ -70,6 +63,7 @@ export function ConversationStylePicker({ value, verbosity, onChange }: {
           onClick={() => onChange(selected
             ? lines.filter((line) => line.trim() !== text).join('\n')
             : [value, text].filter(Boolean).join('\n'))}>
+          <span className="personality-style-check" aria-hidden="true">{selected ? '✓' : ''}</span>
           <span className="personality-style-option-label" id={labelId}>{label}</span>
           <span className="personality-style-option-reply" id={replyId}>{replies[scenario].slice(0, sentenceCount).join('')}</span>
         </button>;

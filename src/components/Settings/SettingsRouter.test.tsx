@@ -1,11 +1,50 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { ProjectNetworkApprovalsSettings } from './pages/ProjectNetworkApprovalsSettings';
 import { ExecutionPermissionSettings } from './pages/ExecutionPermissionSettings';
 import { SettingsNav } from './components/SettingsNav';
-import { getSettingsNavItems, settingsRegistry } from './SettingsRouter';
+import { getSettingsNavItems, registerSettingsPage, SettingsRouter, settingsRegistry } from './SettingsRouter';
 
 describe('SettingsRouter project network permissions integration', () => {
+  it('places personality navigation in the fixed page header and resets the body on keyboard navigation', () => {
+    const { container } = render(<SettingsRouter activePage="personality" onNavigate={vi.fn()} />);
+    const heading = screen.getByRole('heading', { name: '性格' });
+    const header = heading.closest('.settings-page-header')!;
+    const tabs = within(header as HTMLElement).getByRole('tablist', { name: '性格设置分类' });
+    expect(heading.parentElement).toBe(tabs.parentElement);
+
+    const body = container.querySelector<HTMLElement>('.settings-page-body')!;
+    expect(body).toContainElement(screen.getByRole('tabpanel', { name: '日常相处' }));
+    expect(body).not.toContainElement(tabs);
+    body.scrollTop = 240;
+    const daily = within(tabs).getByRole('tab', { name: '日常相处' });
+    daily.focus();
+    fireEvent.keyDown(daily, { key: 'ArrowRight' });
+    expect(within(tabs).getByRole('tab', { name: '表达细节' })).toHaveFocus();
+    expect(body).toContainElement(screen.getByRole('tabpanel', { name: '表达细节' }));
+    expect(body.scrollTop).toBe(0);
+  });
+
+  it('uses the standard title and body if the personality route is registered with a replacement', () => {
+    const originalPage = settingsRegistry.pages.personality;
+    const originalNavItem = getSettingsNavItems().find((entry) => entry.id === 'personality')!;
+    try {
+      registerSettingsPage('personality', { label: '替换入口', icon: null }, {
+        title: '替换页面',
+        component: () => <p>替换内容</p>,
+      });
+      render(<SettingsRouter activePage="personality" onNavigate={vi.fn()} />);
+      const heading = screen.getByRole('heading', { name: '替换页面' });
+      expect(heading).toHaveClass('settings-page-layout');
+      expect(screen.getByText('替换内容').closest('.settings-page-body')).not.toBeNull();
+      expect(screen.getByRole('button', { name: '替换入口' })).toHaveAttribute('aria-current', 'page');
+      expect(screen.queryByRole('tablist')).not.toBeInTheDocument();
+      expect(getSettingsNavItems().filter((entry) => entry.id === 'personality')).toHaveLength(1);
+    } finally {
+      registerSettingsPage('personality', originalNavItem, originalPage);
+    }
+  });
+
   it('exposes channel settings in both navigation layouts', () => {
     expect(settingsRegistry.pages.channels.title).toBe('渠道与远程访问');
     render(<SettingsNav activePage="channels" onNavigate={() => undefined} />);

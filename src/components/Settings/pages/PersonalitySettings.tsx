@@ -1,7 +1,8 @@
 import { useState, useCallback, useEffect, useId, useLayoutEffect, useRef, type ReactNode } from 'react';
 import { ConversationStylePicker } from './ConversationStylePicker';
+import { AssistantAvatar } from '../../AssistantAvatar';
 import { PersonaNotesEditor } from './PersonaNotesEditor';
-import { SettingsRow, SettingsSection } from '../components/SettingsSection';
+import { SettingsSection } from '../components/SettingsSection';
 import { TextField } from '../components/TextField';
 import { Button, TextField as PreviewField } from '../../../ui';
 import { TraitSlider } from '../components/TraitSlider';
@@ -22,6 +23,7 @@ import {
   type RustMemory,
 } from '$lib/commands/memory';
 import type { Persona, TraitName, TraitConfig } from '$types';
+import './PersonalitySections.css';
 
 type PersonaImportPreview = { kind: 'profile' | 'card'; fileName: string; profile: Partial<Persona> };
 type PresetLookup = { status: 'idle' | 'loading' | 'unmatched' }
@@ -102,10 +104,12 @@ function applySuggestedTraits(suggestedTraitsJson: string): TraitConfig {
   }
 }
 
-export function PersonalitySettings() {
+export function PersonalitySettings({ renderFrame }: {
+  renderFrame?: (contents: ReactNode, navigation: ReactNode) => ReactNode;
+} = {}) {
   const tabId = useId();
   const [tab, setTab] = useState<PersonalityTab>('daily');
-  const tabsRef = useRef<HTMLDivElement>(null);
+  const contentsRef = useRef<HTMLDivElement>(null);
   const profile = useSettingsStore((s) => s.profile);
   const activeProfile = useSettingsStore((s) => s.activeProfile);
   const updateProfile = useSettingsStore((s) => s.updateProfile);
@@ -117,7 +121,7 @@ export function PersonalitySettings() {
   };
 
   useLayoutEffect(() => {
-    const body = tabsRef.current?.closest<HTMLElement>('.settings-page-body');
+    const body = contentsRef.current?.closest<HTMLElement>('.settings-page-body');
     if (body) body.scrollTop = 0;
   }, [tab]);
 
@@ -404,8 +408,8 @@ export function PersonalitySettings() {
 
   const expressionSettings = tab === 'expression' && (
     <>
-      <SettingsSection title="本地预设推荐" description="按关键词查找内置预设。">
-        <form className="settings-field-action" onSubmit={(event) => {
+      <SettingsSection title="本地预设推荐" className="personality-preset-section">
+        <form className="personality-preset-form" onSubmit={(event) => {
           event.preventDefault();
           void handleDescriptionSubmit();
         }}>
@@ -432,10 +436,10 @@ export function PersonalitySettings() {
           未匹配到本地预设。可以换几个关键词，或继续手写相处方式。
         </p>}
         {presetLookup.status === 'matched' && (
-          <div className="direction-match-card">
-            <div className="direction-match-info">
+          <div className="personality-preset-result">
+            <div className="personality-preset-result-copy">
               <h4>{presetLookup.result.direction_name}</h4>
-              <p className="direction-match-desc">{presetLookup.result.suggested_description}</p>
+              <p>{presetLookup.result.suggested_description}</p>
               <p className="personality-note">应用会替换草稿中的相处方式和性格参数。</p>
             </div>
             <Button variant="secondary" size="small" onClick={handleApplyDirection}>应用到草稿</Button>
@@ -443,8 +447,8 @@ export function PersonalitySettings() {
         )}
       </SettingsSection>
 
-      <SettingsSection title="性格微调">
-        <div className="traits-grid">
+      <SettingsSection title="表达与开场">
+        <div className="traits-grid personality-expression-grid">
           {(Object.keys(TRAIT_LABELS) as TraitName[]).map((trait) => (
             <TraitSlider
               key={trait}
@@ -453,18 +457,15 @@ export function PersonalitySettings() {
               onChange={(v) => handleTraitChange(trait, v)}
             />
           ))}
+          <TextField
+            label="开场白"
+            value={profile.greeting}
+            placeholder="例如：欢迎回来，今天想聊些什么？"
+            multiline
+            rows={2}
+            onChange={(greeting) => updateProfile({ greeting })}
+          />
         </div>
-      </SettingsSection>
-
-      <SettingsSection title="开场风格">
-        <TextField
-          label="开场白"
-          value={profile.greeting}
-          placeholder="例如：欢迎回来，今天想聊些什么？"
-          multiline
-          rows={2}
-          onChange={(greeting) => updateProfile({ greeting })}
-        />
       </SettingsSection>
     </>
   );
@@ -472,23 +473,31 @@ export function PersonalitySettings() {
   const cardSettings = tab === 'card' && (
     <>
       <SettingsSection title="人物卡与世界书" status={profile.characterCard ? '已导入角色卡' : undefined}>
-        <div className="settings-rows">
-          <SettingsRow title="导入" description="人物卡 V1–V3（JSON、含卡数据的 PNG）或 AngelBot 配置。">
-            <Button onClick={handleImport}><UploadIcon />导入人物卡或配置</Button>
-          </SettingsRow>
-          <SettingsRow title="导出" description="角色卡导出为 JSON，V1 转为 V2。">
-            <Button variant="ghost" onClick={handleExport}><DownloadIcon />导出配置</Button>
-            <Button variant="ghost" onClick={handleTavernExport}><DownloadIcon />导出角色卡</Button>
-          </SettingsRow>
+        <div className="personality-card-file-grid">
+          <div className="personality-card-file-group">
+            <div className="personality-section-actions">
+              <Button onClick={handleImport}><UploadIcon />导入人物卡或配置</Button>
+            </div>
+            <p className="personality-note">支持人物卡 V1–V3（JSON、含卡数据的 PNG）或 AngelBot 配置。</p>
+          </div>
+          <div className="personality-card-file-group">
+            <div className="personality-section-actions">
+              <Button variant="ghost" onClick={handleExport}><DownloadIcon />导出配置</Button>
+              <Button variant="ghost" onClick={handleTavernExport}><DownloadIcon />导出角色卡</Button>
+            </div>
+            <p className="personality-note">角色卡导出为 JSON，V1 转为 V2。</p>
+          </div>
         </div>
-        {importPreview && <section className="settings-inline-review" aria-label="导入预览">
+        {importPreview && <section className="personality-card-review" aria-label="导入预览">
           <h4>{importPreview.kind === 'card' ? '人物卡预览' : '配置预览'}：{importPreview.fileName}</h4>
           <p className="personality-note">应用将替换名字、头像、相处方式、开场白和人设补充。缺少的字段会清空。</p>
           {importPreview.kind === 'card' ? <CardCompatibilityNote /> : <p className="personality-note">导入配置会移除原角色卡，并应用文件中的性格微调参数（若有）。</p>}
-          <div className="settings-form-grid">
+          <div className="personality-card-fields">
             <PreviewField label="预览名字" value={importPreview.profile.name ?? ''} readOnly />
-            <PreviewField label="预览相处方式" value={importPreview.profile.bio ?? ''} readOnly multiline rows={3} />
             <PreviewField label="预览开场白（风格参考）" value={importPreview.profile.greeting ?? ''} readOnly multiline rows={2} />
+            <div className="personality-card-field-wide">
+              <PreviewField label="预览相处方式" value={importPreview.profile.bio ?? ''} readOnly multiline rows={3} />
+            </div>
             {importPreview.profile.characterCard && <>
               <PreviewField label="预览角色性格" value={importPreview.profile.characterCard.personality} readOnly multiline rows={2} />
               <PreviewField label="预览场景" value={importPreview.profile.characterCard.scenario} readOnly multiline rows={2} />
@@ -497,7 +506,7 @@ export function PersonalitySettings() {
           <PersonaNotesEditor key={importPreview.fileName} card={importPreview.profile.characterCard}
             value={importPreview.profile.personaNotes ?? ''} preview onChange={personaNotes => setImportPreview(previous => previous ? { ...previous, profile: { ...previous.profile, personaNotes } } : previous)} />
           {importPreview.profile.avatar && <p className="personality-note">头像随草稿替换。预览不会加载外部图片。</p>}
-          <div className="import-export-row">
+          <div className="personality-section-actions">
             <button type="button" className="btn btn-primary" onClick={() => {
               importVersion.current += 1;
               updateProfile(importPreview.profile); setImportPreview(null);
@@ -511,41 +520,43 @@ export function PersonalitySettings() {
         </section>}
         {cardImportMessage && <p className="personality-note" role="status">{cardImportMessage}</p>}
 
-        <div className="personality-card-background">
+        <div className="personality-card-supplement">
           <PersonaNotesEditor card={profile.characterCard} value={profile.personaNotes ?? ''} onChange={personaNotes => updateProfile({ personaNotes })} />
         </div>
-        {profile.characterCard && (
-          <SettingsSection title="角色卡字段">
-            {!importPreview && <CardCompatibilityNote />}
-            <div className="form-grid">
-              <TextField
-                label="角色性格"
-                value={profile.characterCard.personality}
-                multiline
-                rows={3}
-                onChange={(personality) => updateProfile({ characterCard: { ...profile.characterCard!, personality } })}
-              />
-              <TextField
-                label="场景"
-                value={profile.characterCard.scenario}
-                multiline
-                rows={3}
-                onChange={(scenario) => updateProfile({ characterCard: { ...profile.characterCard!, scenario } })}
-              />
-              <TextField
-                label="系统提示"
-                value={profile.characterCard.systemPrompt}
-                multiline
-                rows={3}
-                onChange={(systemPrompt) => updateProfile({ characterCard: { ...profile.characterCard!, systemPrompt } })}
-              />
-              <TextField
-                label="后续回复指引"
-                value={profile.characterCard.postHistoryInstructions}
-                multiline
-                rows={3}
-                onChange={(postHistoryInstructions) => updateProfile({ characterCard: { ...profile.characterCard!, postHistoryInstructions } })}
-              />
+      </SettingsSection>
+      {profile.characterCard && (
+        <SettingsSection title="角色卡字段">
+          {!importPreview && <CardCompatibilityNote />}
+          <div className="personality-card-fields">
+            <TextField
+              label="角色性格"
+              value={profile.characterCard.personality}
+              multiline
+              rows={3}
+              onChange={(personality) => updateProfile({ characterCard: { ...profile.characterCard!, personality } })}
+            />
+            <TextField
+              label="场景"
+              value={profile.characterCard.scenario}
+              multiline
+              rows={3}
+              onChange={(scenario) => updateProfile({ characterCard: { ...profile.characterCard!, scenario } })}
+            />
+            <TextField
+              label="系统提示"
+              value={profile.characterCard.systemPrompt}
+              multiline
+              rows={3}
+              onChange={(systemPrompt) => updateProfile({ characterCard: { ...profile.characterCard!, systemPrompt } })}
+            />
+            <TextField
+              label="后续回复指引"
+              value={profile.characterCard.postHistoryInstructions}
+              multiline
+              rows={3}
+              onChange={(postHistoryInstructions) => updateProfile({ characterCard: { ...profile.characterCard!, postHistoryInstructions } })}
+            />
+            <div className="personality-card-field-wide">
               <TextField
                 label="示例对话"
                 value={profile.characterCard.mesExample}
@@ -554,256 +565,264 @@ export function PersonalitySettings() {
                 onChange={(mesExample) => updateProfile({ characterCard: { ...profile.characterCard!, mesExample } })}
               />
             </div>
-          </SettingsSection>
-        )}
-      </SettingsSection>
+          </div>
+        </SettingsSection>
+      )}
     </>
   );
 
   const learningSettings = tab === 'learning' && (
-    <>
-      <SettingsSection title="偏好学习">
-        <div className="evolution-section">
-          <div className="evolution-toggle">
-            <label className="toggle-label">
-              <input
-                type="checkbox"
-                checked={preferences.evolutionEnabled}
-                disabled={memoryControlsBusy}
-                onChange={(e) => void setMemoryControls({ evolutionEnabled: e.target.checked })}
-              />
-              <span>启用偏好学习</span>
-            </label>
-            <p className="evolution-hint" aria-live="polite">{learningHint}</p>
-            {memoryControlsError && <p role="alert">偏好学习开关未能同步。{memoryControlsError}</p>}
-            <button type="button" className="btn btn-secondary btn-sm" aria-expanded={showEvolutionDetails}
-              onClick={() => setShowEvolutionDetails(!showEvolutionDetails)}>
-              {showEvolutionDetails ? '收起' : '查看详情'}
-            </button>
-          </div>
-
-          {showEvolutionDetails && (
-            <div className="evolution-details">
-              <LearnedHabits enabled={learningActive} />
-              <div className="evolution-summary">
-                <h4>当前设定的偏好</h4>
-                <pre>{describeUserPreferences(preferences)}</pre>
-              </div>
-
-              <div className="evolution-proposals">
-                <div className="evolution-proposals-header">
-                  <div>
-                    <h4>待确认的学习项</h4>
-                    <p>手动复盘只产生候选，接受后才写入长期记忆。重复表达的轻微偏好可作为回应默认值，不能改变操作权限。</p>
-                  </div>
-                  <button
-                    className="btn btn-secondary btn-sm"
-                    onClick={loadEvolutionProposals}
-                    disabled={loadingProposals}
-                  >
-                    {loadingProposals ? '刷新中...' : '刷新'}
-                  </button>
-                </div>
-
-                {proposalError && <p className="proposal-error">{proposalError}</p>}
-
-                {!loadingProposals && evolutionProposals.length === 0 && (
-                  <div className="proposal-empty">暂无待确认学习项</div>
-                )}
-
-                <div className="proposal-list">
-                  {evolutionProposals.map((proposal) => {
-                    const draft = proposalDrafts[proposal.id] ?? {
-                      content: proposal.content ?? '',
-                      importance: proposal.importance ?? 5,
-                      permanent: false,
-                    };
-                    const isMemory = proposal.proposalType === 'memory';
-                    return (
-                      <div className="proposal-item" key={proposal.id}>
-                        <div className="proposal-meta">
-                          <span className="proposal-type">
-                            {isMemory ? '记忆候选' : '偏好候选'}
-                          </span>
-                          {proposal.category && (
-                            <span className="proposal-category">{proposal.category}</span>
-                          )}
-                        </div>
-
-                        {isMemory ? (
-                          <>
-                            <textarea
-                              className="proposal-content-input"
-                              value={draft.content}
-                              rows={2}
-                              onChange={(e) => updateProposalDraft(proposal.id, { content: e.target.value })}
-                            />
-                            <div className="proposal-controls">
-                              <label>
-                                重要性
-                                <input
-                                  type="number"
-                                  min={1}
-                                  max={10}
-                                  value={draft.importance}
-                                  onChange={(e) => updateProposalDraft(proposal.id, { importance: Number(e.target.value) })}
-                                />
-                              </label>
-                              <label className="proposal-permanent">
-                                <input
-                                  type="checkbox"
-                                  checked={draft.permanent}
-                                  onChange={(e) => updateProposalDraft(proposal.id, { permanent: e.target.checked })}
-                                />
-                                不遗忘
-                              </label>
-                            </div>
-                          </>
-                        ) : (
-                          <pre className="proposal-json">{proposal.preferencesJson}</pre>
-                        )}
-
-                        {proposal.summary && (
-                          <p className="proposal-summary">{proposal.summary}</p>
-                        )}
-
-                        <div className="proposal-actions">
-                          <button className="btn btn-primary btn-sm" onClick={() => handleAcceptProposal(proposal)}>
-                            接受
-                          </button>
-                          <button className="btn btn-secondary btn-sm" onClick={() => handleRejectProposal(proposal.id)}>
-                            拒绝
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="evolution-topics">
-                <div className="topic-group">
-                  <span className="field-label">
-                    感兴趣的话题
-                    {loadingPermanent && <span className="loading-dots">...</span>}
-                  </span>
-                  <div className="topic-tags">
-                    {preferences.topics.interests.map((t) => {
-                      const isPermanent = permanentMemories.has(t);
-                      return (
-                        <span key={t} className={`tag interest${isPermanent ? ' permanent' : ''}`}>
-                          {isPermanent && <ShieldIcon />}
-                          <span className="tag-text">{t}</span>
-                          <button
-                            className="tag-pin"
-                            onClick={() => togglePermanent(t, true)}
-                            title={isPermanent ? '取消永久保留' : '永久保留'}
-                          >
-                            <PinIcon permanent={isPermanent} />
-                          </button>
-                          <button className="tag-remove" onClick={() => removeInterest(t)}>×</button>
-                        </span>
-                      );
-                    })}
-                  </div>
-                  <div className="topic-input-row">
-                    <input
-                      type="text"
-                      value={newInterest}
-                      onChange={(e) => setNewInterest(e.target.value)}
-                      onKeyDown={(e) => e.key === 'Enter' && handleAddInterest()}
-                      placeholder="添加话题..."
-                    />
-                    <button onClick={handleAddInterest}>+</button>
-                  </div>
-                </div>
-
-                <div className="topic-group">
-                  <span className="field-label">想避免的话题</span>
-                  <div className="topic-tags">
-                    {preferences.topics.avoidTopics.map((t) => {
-                      const isPermanent = permanentMemories.has(t);
-                      return (
-                        <span key={t} className={`tag avoid${isPermanent ? ' permanent' : ''}`}>
-                          {isPermanent && <ShieldIcon />}
-                          <span className="tag-text">{t}</span>
-                          <button
-                            className="tag-pin"
-                            onClick={() => togglePermanent(t, false)}
-                            title={isPermanent ? '取消永久保留' : '永久保留'}
-                          >
-                            <PinIcon permanent={isPermanent} />
-                          </button>
-                          <button className="tag-remove" onClick={() => removeAvoidTopic(t)}>×</button>
-                        </span>
-                      );
-                    })}
-                  </div>
-                  <div className="topic-input-row">
-                    <input
-                      type="text"
-                      value={newAvoidTopic}
-                      onChange={(e) => setNewAvoidTopic(e.target.value)}
-                      onKeyDown={(e) => e.key === 'Enter' && handleAddAvoidTopic()}
-                      placeholder="添加话题..."
-                    />
-                    <button onClick={handleAddAvoidTopic}>+</button>
-                  </div>
-                </div>
-
-              </div>
-            </div>
-          )}
+    <SettingsSection title="偏好学习">
+      <div className="personality-learning-toggle">
+        <div className="personality-learning-controls">
+          <label className="toggle-label">
+            <input
+              type="checkbox"
+              checked={preferences.evolutionEnabled}
+              disabled={memoryControlsBusy}
+              onChange={(e) => void setMemoryControls({ evolutionEnabled: e.target.checked })}
+            />
+            <span>启用偏好学习</span>
+          </label>
+          <button type="button" className="btn btn-secondary btn-sm" aria-expanded={showEvolutionDetails}
+            onClick={() => setShowEvolutionDetails(!showEvolutionDetails)}>
+            {showEvolutionDetails ? '收起' : '查看详情'}
+          </button>
         </div>
-      </SettingsSection>
-    </>
-  );
-
-  return (
-    <div className="settings-page-content personality-settings">
-      <div ref={tabsRef} className="personality-tabs" role="tablist" aria-label="性格设置分类" aria-orientation="horizontal">
-        {personalityTabs.map(({ id, label }, index) => <button key={id} type="button" role="tab"
-          id={`${tabId}-${id}`} tabIndex={tab === id ? 0 : -1} aria-selected={tab === id} aria-controls={`${tabId}-${id}-panel`}
-          onClick={() => activateTab(id)} onKeyDown={(event) => {
-            const count = personalityTabs.length;
-            const next = event.key === 'ArrowRight' ? (index + 1) % count
-              : event.key === 'ArrowLeft' ? (index + count - 1) % count
-              : event.key === 'Home' ? 0 : event.key === 'End' ? count - 1 : null;
-            if (next === null) return;
-            event.preventDefault();
-            activateTab(personalityTabs[next].id);
-          }}>{label}</button>)}
+        <p className="evolution-hint" aria-live="polite">{learningHint}</p>
+        {memoryControlsError && <p role="alert">偏好学习开关未能同步。{memoryControlsError}</p>}
       </div>
 
-      <PersonalityTabPanel id={tabId} tab="daily" active={tab === 'daily'}>
-        <ConversationStylePicker value={profile.bio} verbosity={traits.verbosity} onChange={(bio) => updateProfile({ bio })} />
-        <section className="personality-basic-fields" aria-labelledby={`${tabId}-custom`}>
-          <h3 id={`${tabId}-custom`}>自定义设定</h3>
-          <div className="personality-profile-fields">
-            <TextField
-              label="相处方式"
-              value={profile.bio}
-              placeholder="例如：办事先说结论，聊天时语气自然一点。"
-              hint="保存后用于后续对话。"
-              multiline
-              rows={3}
-              onChange={(bio) => updateProfile({ bio })}
-            />
-            <TextField
-              label="名字"
-              value={profile.name}
-              placeholder="AngelBot"
-              onChange={(name) => updateProfile({ name })}
-            />
+      {showEvolutionDetails && (
+        <div className="personality-learning-details">
+          <div className="personality-learning-overview">
+            <LearnedHabits enabled={learningActive} />
+            <div className="evolution-summary">
+              <h4>当前设定的偏好</h4>
+              <pre>{describeUserPreferences(preferences)}</pre>
+            </div>
           </div>
-          {savedStyle !== profile.bio.trim() && <dl className="personality-saved-style">
-            <dt>已保存的相处方式</dt>
-            <dd>{savedStyle || '沿用默认风格。'}</dd>
-          </dl>}
-          <Button className="personality-preset-shortcut" variant="ghost" size="small" onClick={() => activateTab('expression')}>
-            查找相处预设
-          </Button>
-        </section>
+
+          <div className="evolution-proposals">
+            <div className="evolution-proposals-header">
+              <div>
+                <h4>待确认的学习项</h4>
+                <p>手动复盘只产生候选，接受后才写入长期记忆。重复表达的轻微偏好可作为回应默认值，不能改变操作权限。</p>
+              </div>
+              <button
+                className="btn btn-secondary btn-sm"
+                onClick={loadEvolutionProposals}
+                disabled={loadingProposals}
+              >
+                {loadingProposals ? '刷新中...' : '刷新'}
+              </button>
+            </div>
+
+            {proposalError && <p className="proposal-error">{proposalError}</p>}
+
+            {!loadingProposals && evolutionProposals.length === 0 && (
+              <div className="proposal-empty">暂无待确认学习项</div>
+            )}
+
+            <div className="proposal-list">
+              {evolutionProposals.map((proposal) => {
+                const draft = proposalDrafts[proposal.id] ?? {
+                  content: proposal.content ?? '',
+                  importance: proposal.importance ?? 5,
+                  permanent: false,
+                };
+                const isMemory = proposal.proposalType === 'memory';
+                return (
+                  <div className="proposal-item" key={proposal.id}>
+                    <div className="proposal-meta">
+                      <span className="proposal-type">
+                        {isMemory ? '记忆候选' : '偏好候选'}
+                      </span>
+                      {proposal.category && (
+                        <span className="proposal-category">{proposal.category}</span>
+                      )}
+                    </div>
+
+                    {isMemory ? (
+                      <>
+                        <textarea
+                          className="proposal-content-input"
+                          value={draft.content}
+                          rows={2}
+                          onChange={(e) => updateProposalDraft(proposal.id, { content: e.target.value })}
+                        />
+                        <div className="proposal-controls">
+                          <label>
+                            重要性
+                            <input
+                              type="number"
+                              min={1}
+                              max={10}
+                              value={draft.importance}
+                              onChange={(e) => updateProposalDraft(proposal.id, { importance: Number(e.target.value) })}
+                            />
+                          </label>
+                          <label className="proposal-permanent">
+                            <input
+                              type="checkbox"
+                              checked={draft.permanent}
+                              onChange={(e) => updateProposalDraft(proposal.id, { permanent: e.target.checked })}
+                            />
+                            不遗忘
+                          </label>
+                        </div>
+                      </>
+                    ) : (
+                      <pre className="proposal-json">{proposal.preferencesJson}</pre>
+                    )}
+
+                    {proposal.summary && (
+                      <p className="proposal-summary">{proposal.summary}</p>
+                    )}
+
+                    <div className="proposal-actions">
+                      <button className="btn btn-primary btn-sm" onClick={() => handleAcceptProposal(proposal)}>
+                        接受
+                      </button>
+                      <button className="btn btn-secondary btn-sm" onClick={() => handleRejectProposal(proposal.id)}>
+                        拒绝
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="personality-learning-topics">
+            <div className="topic-group">
+              <span className="field-label">
+                感兴趣的话题
+                {loadingPermanent && <span className="loading-dots">...</span>}
+              </span>
+              <div className="topic-tags">
+                {preferences.topics.interests.map((t) => {
+                  const isPermanent = permanentMemories.has(t);
+                  return (
+                    <span key={t} className={`tag interest${isPermanent ? ' permanent' : ''}`}>
+                      {isPermanent && <ShieldIcon />}
+                      <span className="tag-text">{t}</span>
+                      <button
+                        className="tag-pin"
+                        onClick={() => togglePermanent(t, true)}
+                        title={isPermanent ? '取消永久保留' : '永久保留'}
+                      >
+                        <PinIcon permanent={isPermanent} />
+                      </button>
+                      <button className="tag-remove" onClick={() => removeInterest(t)}>×</button>
+                    </span>
+                  );
+                })}
+              </div>
+              <div className="topic-input-row">
+                <input
+                  type="text"
+                  aria-label="感兴趣的话题"
+                  value={newInterest}
+                  onChange={(e) => setNewInterest(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && handleAddInterest()}
+                  placeholder="添加话题..."
+                />
+                <button type="button" aria-label="添加感兴趣的话题" onClick={handleAddInterest}>添加</button>
+              </div>
+            </div>
+
+            <div className="topic-group">
+              <span className="field-label">想避免的话题</span>
+              <div className="topic-tags">
+                {preferences.topics.avoidTopics.map((t) => {
+                  const isPermanent = permanentMemories.has(t);
+                  return (
+                    <span key={t} className={`tag avoid${isPermanent ? ' permanent' : ''}`}>
+                      {isPermanent && <ShieldIcon />}
+                      <span className="tag-text">{t}</span>
+                      <button
+                        className="tag-pin"
+                        onClick={() => togglePermanent(t, false)}
+                        title={isPermanent ? '取消永久保留' : '永久保留'}
+                      >
+                        <PinIcon permanent={isPermanent} />
+                      </button>
+                      <button className="tag-remove" onClick={() => removeAvoidTopic(t)}>×</button>
+                    </span>
+                  );
+                })}
+              </div>
+              <div className="topic-input-row">
+                <input
+                  type="text"
+                  aria-label="想避免的话题"
+                  value={newAvoidTopic}
+                  onChange={(e) => setNewAvoidTopic(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && handleAddAvoidTopic()}
+                  placeholder="添加话题..."
+                />
+                <button type="button" aria-label="添加想避免的话题" onClick={handleAddAvoidTopic}>添加</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </SettingsSection>
+  );
+
+  const navigation = (
+    <div className="personality-tabs" role="tablist" aria-label="性格设置分类" aria-orientation="horizontal">
+      {personalityTabs.map(({ id, label }, index) => <button key={id} type="button" role="tab"
+        id={`${tabId}-${id}`} tabIndex={tab === id ? 0 : -1} aria-selected={tab === id} aria-controls={`${tabId}-${id}-panel`}
+        onClick={() => activateTab(id)} onKeyDown={(event) => {
+          const count = personalityTabs.length;
+          const next = event.key === 'ArrowRight' ? (index + 1) % count
+            : event.key === 'ArrowLeft' ? (index + count - 1) % count
+            : event.key === 'Home' ? 0 : event.key === 'End' ? count - 1 : null;
+          if (next === null) return;
+          event.preventDefault();
+          activateTab(personalityTabs[next].id);
+        }}>{label}</button>)}
+    </div>
+  );
+
+  const contents = (
+    <div ref={contentsRef} className="settings-page-content personality-settings">
+      {!renderFrame && navigation}
+      <PersonalityTabPanel id={tabId} tab="daily" active={tab === 'daily'}>
+        <div className="personality-daily-editor">
+          <ConversationStylePicker value={profile.bio} verbosity={traits.verbosity} onChange={(bio) => updateProfile({ bio })} />
+          <div className="personality-basic-fields">
+            <div className="personality-identity">
+              <AssistantAvatar />
+              <label className="personality-name">
+                <span>名字</span>
+                <input value={profile.name} placeholder="AngelBot" onChange={(event) => updateProfile({ name: event.target.value })} />
+              </label>
+            </div>
+            <div className="personality-editor-label">
+              <label htmlFor={`${tabId}-bio`}>相处方式</label>
+              <Button variant="ghost" size="small" onClick={() => activateTab('expression')}>
+                查找相处预设
+              </Button>
+            </div>
+            <textarea
+              className="ui-input ui-textarea"
+              id={`${tabId}-bio`}
+              aria-describedby={`${tabId}-bio-help`}
+              value={profile.bio}
+              placeholder="例如：办事先说结论，聊天时听我慢慢说。"
+              rows={5}
+              onChange={(event) => updateProfile({ bio: event.target.value })}
+            />
+            <small id={`${tabId}-bio-help`} className="personality-note">选中的风格会填在这里，也可以自己写。</small>
+            {savedStyle && savedStyle !== profile.bio.trim() && <dl className="personality-saved-style">
+              <dt>已保存的相处方式</dt>
+              <dd>{savedStyle}</dd>
+            </dl>}
+          </div>
+        </div>
       </PersonalityTabPanel>
 
       <PersonalityTabPanel id={tabId} tab="expression" active={tab === 'expression'}>
@@ -819,4 +838,5 @@ export function PersonalitySettings() {
       </PersonalityTabPanel>
     </div>
   );
+  return renderFrame ? renderFrame(contents, navigation) : contents;
 }

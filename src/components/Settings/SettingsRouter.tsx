@@ -57,8 +57,29 @@ export function registerSettingsPage(
   navItem: { label: string; icon: React.ReactNode },
   page: { title: string; component: React.FC }
 ) {
-  settingsRegistry.navItems.push({ id, ...navItem });
+  const item = { id, ...navItem };
+  const index = settingsRegistry.navItems.findIndex((entry) => entry.id === id);
+  if (index === -1) settingsRegistry.navItems.push(item);
+  else settingsRegistry.navItems[index] = item;
   settingsRegistry.pages[id] = page;
+}
+
+function SettingsPageFrame({ title, navigation, children }: {
+  title?: string;
+  navigation?: ReactNode;
+  children: ReactNode;
+}) {
+  return <>
+    {title !== undefined && <div className={`settings-page-header${navigation ? ' settings-page-header--navigation' : ''}`}>
+      {navigation ? <div className="settings-page-layout settings-page-heading">
+        <h2 className="settings-page-title">{title}</h2>
+        {navigation}
+      </div> : <h2 className="settings-page-title settings-page-layout">{title}</h2>}
+    </div>}
+    <div className="settings-page-body">
+      <div className="settings-page-layout">{children}</div>
+    </div>
+  </>;
 }
 
 export function SettingsRouter({ activePage, onNavigate, apiSaveAction }: SettingsRouterProps) {
@@ -69,15 +90,16 @@ export function SettingsRouter({ activePage, onNavigate, apiSaveAction }: Settin
     <div className="settings-router">
       <SettingsNav activePage={activePage} onNavigate={onNavigate} />
       <div className="settings-content" key={activePage}>
-        {page && <div className="settings-page-header">
-          <h2 className="settings-page-title settings-page-layout">{page.title}</h2>
-        </div>}
-        <div className="settings-page-body">
-          <div className="settings-page-layout">
+        {PageComponent === PersonalitySettings ? (
+          <PersonalitySettings renderFrame={(contents, navigation) => (
+            <SettingsPageFrame title={page.title} navigation={navigation}>{contents}</SettingsPageFrame>
+          )} />
+        ) : (
+          <SettingsPageFrame title={page?.title}>
             {activePage === 'api' && PageComponent === ApiSettings ? <ApiSettings saveAction={apiSaveAction} />
               : PageComponent ? <PageComponent /> : <p className="settings-page-not-found">找不到此设置页面</p>}
-          </div>
-        </div>
+          </SettingsPageFrame>
+        )}
       </div>
     </div>
   );

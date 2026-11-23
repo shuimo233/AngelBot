@@ -142,7 +142,7 @@ describe('PersonalitySettings', () => {
     const { unmount } = render(<PersonalitySettings />);
 
     const everyday = screen.getByRole('tabpanel', { name: '日常相处' });
-    expect(within(everyday).getByRole('heading', { name: '同一句话，你喜欢怎样的回应？' })).toBeVisible();
+    expect(within(everyday).getByRole('heading', { name: '回应风格' })).toBeVisible();
     expect(within(everyday).getByLabelText('名字')).toBeVisible();
     expect(screen.queryByRole('checkbox', { name: '启用偏好学习' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '导入人物卡或配置' })).not.toBeInTheDocument();
