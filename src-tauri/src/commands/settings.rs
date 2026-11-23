@@ -304,8 +304,10 @@ const PRESETS: &[PersonalityPreset] = &[
 ];
 
 #[tauri::command]
-pub fn match_personality_direction(description: String) -> Result<PersonalityMatchResult, String> {
-    let desc_lower = description.to_lowercase();
+pub fn match_personality_direction(
+    description: String,
+) -> Result<Option<PersonalityMatchResult>, String> {
+    let desc_lower = description.trim().to_lowercase();
 
     let mut best: Option<&PersonalityPreset> = None;
     let mut best_score: usize = 0;
@@ -314,7 +316,15 @@ pub fn match_personality_direction(description: String) -> Result<PersonalityMat
         let score = preset
             .keywords
             .iter()
-            .filter(|kw| desc_lower.contains(&kw.to_lowercase()))
+            .filter(|keyword| {
+                let keyword = keyword.to_lowercase();
+                if keyword.chars().nth(1).is_none() {
+                    // A single character inside a longer word is weak evidence.
+                    desc_lower == keyword
+                } else {
+                    desc_lower.contains(&keyword)
+                }
+            })
             .count();
         if score > best_score {
             best_score = score;
@@ -322,16 +332,14 @@ pub fn match_personality_direction(description: String) -> Result<PersonalityMat
         }
     }
 
-    let preset = best.unwrap_or(&PRESETS[1]); // default to gentle-classmate
-
-    Ok(PersonalityMatchResult {
+    Ok(best.map(|preset| PersonalityMatchResult {
         direction_id: preset.id.to_string(),
         direction_name: preset.name.to_string(),
         direction_avatar: preset.avatar.to_string(),
         suggested_traits: preset.traits.to_string(),
-        suggested_description: format!("{}（根据你的描述推荐）", preset.description),
+        suggested_description: preset.description.to_string(),
         suggested_greeting: preset.greeting.to_string(),
-    })
+    }))
 }
 
 // ─── Work directory & Project management ───────────────────────────────────────
@@ -1865,6 +1873,31 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn personality_direction_matches_keywords_and_returns_only_the_preset_text() {
+        let matched = match_personality_direction("稳重、善于倾听".into())
+            .unwrap()
+            .unwrap();
+        assert_eq!(matched.direction_id, "mature-onee-san");
+        assert_eq!(
+            matched.suggested_description,
+            "成熟稳重，善于倾听，会温柔地给出建议和鼓励。"
+        );
+        let matched = match_personality_direction("  喜欢聊 GAL  ".into())
+            .unwrap()
+            .unwrap();
+        assert_eq!(matched.direction_id, "otaku-girlfriend");
+    }
+
+    #[test]
+    fn personality_direction_reports_unmatched_input_without_a_default() {
+        for description in ["", "  ", "保留 Markdown 标题", "想聊番茄炒蛋"] {
+            assert!(match_personality_direction(description.into())
+                .unwrap()
+                .is_none());
+        }
+    }
 
     fn test_db() -> rusqlite::Connection {
         let conn = init(std::path::Path::new(":memory:")).unwrap();

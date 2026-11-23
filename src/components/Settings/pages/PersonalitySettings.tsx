@@ -1,4 +1,5 @@
-import { useState, useCallback, useEffect, useId, useRef } from 'react';
+import { useState, useCallback, useEffect, useId, useLayoutEffect, useRef, type ReactNode } from 'react';
+import { ConversationStylePicker } from './ConversationStylePicker';
 import { PersonaNotesEditor } from './PersonaNotesEditor';
 import { SettingsRow, SettingsSection } from '../components/SettingsSection';
 import { TextField } from '../components/TextField';
@@ -23,88 +24,28 @@ import {
 import type { Persona, TraitName, TraitConfig } from '$types';
 
 type PersonaImportPreview = { kind: 'profile' | 'card'; fileName: string; profile: Partial<Persona> };
+type PresetLookup = { status: 'idle' | 'loading' | 'unmatched' }
+  | { status: 'matched'; result: PersonalityMatchResult }
+  | { status: 'error'; message: string };
 
-const conversationExamples = [
-  {
-    label: '简洁协作',
-    text: '先说结论和下一步，关键取舍再展开。遇到不确定的地方，直接告诉我。',
-    reply: '先歇一会儿。今天只留一件必须做的事。',
-    detail: '你把手头的安排发给我，我们一起挑。',
-  },
-  {
-    label: '耐心陪伴',
-    text: '聊天时自然、温和。我倾诉时先听我说，需要建议时再一起想办法。',
-    reply: '辛苦了。想说的话，我听着。',
-    detail: '今天发生了什么？慢慢说就好。',
-  },
-  {
-    label: '一起推敲',
-    text: '和我一起检查假设，给出具体例子。意见不同时直说原因，留出讨论的空间。',
-    reply: '我们一起看看，是事情太多，还是有一件事格外耗力？',
-    detail: '如果只是安排太满，可以先挑一件挪到明天。',
-  },
-];
+const personalityTabs = [
+  { id: 'daily', label: '日常相处' },
+  { id: 'expression', label: '表达细节' },
+  { id: 'card', label: '人物卡' },
+  { id: 'learning', label: '偏好学习' },
+] as const;
+type PersonalityTab = typeof personalityTabs[number]['id'];
 
-function sampleReply(profile: Persona) {
-  const styleLines = profile.bio.split('\n').map((line) => line.trim());
-  let lastExampleIndex = -1;
-  let reply = '先歇一会儿吧。还有什么事是今天一定要做的？';
-  let detail = '要是手头的事太多，我们可以把能往后放的先放一放。';
-  for (const example of conversationExamples) {
-    const index = styleLines.lastIndexOf(example.text);
-    if (index > lastExampleIndex) {
-      lastExampleIndex = index;
-      reply = example.reply;
-      detail = example.detail;
-    }
-  }
-  const verbosity = profile.traits?.verbosity ?? defaultTraits.verbosity;
-  if (verbosity <= -2) return reply.split('。', 1)[0] + (reply.includes('。') ? '。' : '');
-  return verbosity >= 2 ? `${reply}${detail}` : reply;
-}
-
-function ConversationPreview({ profile, draft, hasDraft }: { profile: Persona; draft: Persona; hasDraft: boolean }) {
-  const headingId = useId();
-  const greeting = profile.greeting.trim();
-  const currentReply = sampleReply(profile);
-  const draftReply = hasDraft ? sampleReply(draft) : null;
-  const savedStyle = profile.bio.trim();
-  const styleChanged = savedStyle !== draft.bio.trim();
-  const fields = [
-    { label: '人设补充', value: profile.personaNotes?.trim() ?? '' },
-    ...(profile.characterCard ? [
-      { label: '角色性格', value: profile.characterCard.personality.trim() },
-      { label: '角色场景', value: profile.characterCard.scenario.trim() },
-    ] : []),
-  ].filter(({ value }) => value);
-  return (
-    <aside className="personality-preview" aria-labelledby={headingId}>
-      <h3 id={headingId}>试聊示例</h3>
-      <p className="personality-note">本地固定示例，以最后一条范例为准。</p>
-      <blockquote className="personality-preview-prompt">我今天有点累。</blockquote>
-      <dl className="personality-preview-replies">
-        <div>
-          <dt>已保存 · {profile.name.trim() || 'AngelBot'}</dt>
-          <dd>{currentReply}</dd>
-        </div>
-        {draftReply !== null && draftReply !== currentReply && <div className="personality-preview-draft">
-          <dt>未保存草稿 · {draft.name.trim() || 'AngelBot'}</dt>
-          <dd>{draftReply}</dd>
-        </div>}
-        {styleChanged && <div>
-          <dt>已保存的相处方式</dt>
-          <dd>{savedStyle || '未填写，沿用默认风格。'}</dd>
-        </div>}
-      </dl>
-      {hasDraft && (greeting || fields.length > 0) && <details className="personality-preview-settings">
-        <summary>查看当前设定</summary>
-        <dl>
-          {greeting && <div><dt>开场白</dt><dd>{greeting}</dd></div>}
-          {fields.map(({ label, value }) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
-        </dl>
-      </details>}
-    </aside>
-  );
+function PersonalityTabPanel({ id, tab, active, children }: {
+  id: string;
+  tab: PersonalityTab;
+  active: boolean;
+  children: ReactNode;
+}) {
+  return <section className="personality-tab-panel" data-tab={tab} role="tabpanel" id={`${id}-${tab}-panel`}
+    aria-labelledby={`${id}-${tab}`} tabIndex={0} hidden={!active}>
+    {children}
+  </section>;
 }
 
 function CardCompatibilityNote() {
@@ -162,13 +103,23 @@ function applySuggestedTraits(suggestedTraitsJson: string): TraitConfig {
 }
 
 export function PersonalitySettings() {
+  const tabId = useId();
+  const [tab, setTab] = useState<PersonalityTab>('daily');
+  const tabsRef = useRef<HTMLDivElement>(null);
   const profile = useSettingsStore((s) => s.profile);
   const activeProfile = useSettingsStore((s) => s.activeProfile);
   const updateProfile = useSettingsStore((s) => s.updateProfile);
-  const hasDraft = profile !== activeProfile
-    && (Object.keys({ ...profile, ...activeProfile }) as (keyof Persona)[])
-      .some((key) => profile[key] !== activeProfile[key]);
-  const styleLines = profile.bio.split('\n');
+  const savedStyle = activeProfile.bio.trim();
+
+  const activateTab = (next: PersonalityTab) => {
+    setTab(next);
+    document.getElementById(`${tabId}-${next}`)?.focus({ preventScroll: true });
+  };
+
+  useLayoutEffect(() => {
+    const body = tabsRef.current?.closest<HTMLElement>('.settings-page-body');
+    if (body) body.scrollTop = 0;
+  }, [tab]);
 
   const preferences = usePreferencesStore((s) => s.preferences);
   const memoryEnabled = preferences.habits.useLongTermMemory ?? true;
@@ -196,10 +147,8 @@ export function PersonalitySettings() {
       ?? (profile.languageStyle === 'formal' ? 3 : profile.languageStyle === 'concise' ? 2 : 0),
   };
 
-  // 推荐方向状态
-  const [matchResult, setMatchResult] = useState<PersonalityMatchResult | null>(null);
-  const [matching, setMatching] = useState(false);
-  const [matchError, setMatchError] = useState<string | null>(null);
+  const [presetLookup, setPresetLookup] = useState<PresetLookup>({ status: 'idle' });
+  const presetLookupVersion = useRef(0);
 
   const [showEvolutionDetails, setShowEvolutionDetails] = useState(false);
   const [newInterest, setNewInterest] = useState('');
@@ -213,7 +162,10 @@ export function PersonalitySettings() {
   const [cardImportMessage, setCardImportMessage] = useState<string | null>(null);
   const [importPreview, setImportPreview] = useState<PersonaImportPreview | null>(null);
   const importVersion = useRef(0);
-  useEffect(() => () => { importVersion.current += 1; }, []);
+  useEffect(() => () => {
+    importVersion.current += 1;
+    presetLookupVersion.current += 1;
+  }, []);
 
   // 加载永久记忆列表
   const loadPermanentMemories = useCallback(async () => {
@@ -291,31 +243,32 @@ export function PersonalitySettings() {
     }
   }, []);
 
-  // 应用 L1 模板
   const handleDescriptionSubmit = useCallback(async () => {
-    if (!descriptionInput.trim()) return;
-    setMatching(true);
-    setMatchError(null);
-    setMatchResult(null);
+    const keywords = descriptionInput.trim();
+    if (!keywords) return;
+    const version = ++presetLookupVersion.current;
+    setPresetLookup({ status: 'loading' });
 
     try {
-      const result = await matchPersonalityDirection(descriptionInput.trim());
-      setMatchResult(result);
+      const result = await matchPersonalityDirection(keywords);
+      if (version === presetLookupVersion.current) {
+        setPresetLookup(result ? { status: 'matched', result } : { status: 'unmatched' });
+      }
     } catch (err) {
-      setMatchError(err instanceof Error ? err.message : '推荐失败，请重试');
-    } finally {
-      setMatching(false);
+      if (version === presetLookupVersion.current) {
+        const message = err instanceof Error ? err.message : typeof err === 'string' ? err : '暂时无法查找本地预设，请重试。';
+        setPresetLookup({ status: 'error', message });
+      }
     }
   }, [descriptionInput]);
 
   const handleApplyDirection = useCallback(() => {
-    if (!matchResult) return;
-    // Previewing a suggestion must not edit the draft or rename the assistant.
+    if (presetLookup.status !== 'matched') return;
     updateProfile({
-      bio: matchResult.suggested_description,
-      traits: applySuggestedTraits(matchResult.suggested_traits),
+      bio: presetLookup.result.suggested_description,
+      traits: applySuggestedTraits(presetLookup.result.suggested_traits),
     });
-  }, [matchResult, updateProfile]);
+  }, [presetLookup, updateProfile]);
 
   const handleTraitChange = useCallback((trait: TraitName, value: number) => {
     updateProfile({ traits: { ...traits, [trait]: value } });
@@ -449,52 +402,46 @@ export function PersonalitySettings() {
     input.click();
   }, []);
 
-  return (
-    <div className="settings-page-content personality-settings">
-      <div className="personality-workbench">
-        <section className="personality-basic-fields" aria-labelledby="personality-daily-heading">
-          <header>
-            <h3 id="personality-daily-heading">日常相处</h3>
-          </header>
+  const expressionSettings = tab === 'expression' && (
+    <>
+      <SettingsSection title="本地预设推荐" description="按关键词查找内置预设。">
+        <form className="settings-field-action" onSubmit={(event) => {
+          event.preventDefault();
+          void handleDescriptionSubmit();
+        }}>
           <TextField
-            label="名字"
-            value={profile.name}
-            placeholder="例如：AngelBot"
-            onChange={(v) => updateProfile({ name: v })}
+            label="相处关键词"
+            value={descriptionInput}
+            placeholder="例如：稳重、善于倾听"
+            onChange={(value) => {
+              presetLookupVersion.current += 1;
+              setDescriptionInput(value);
+              setPresetLookup({ status: 'idle' });
+            }}
           />
-          <TextField
-            label="相处方式"
-            value={profile.bio}
-            placeholder="例如：办事先说结论，聊天时语气自然一点。"
-            hint="保存后用于后续对话。"
-            multiline
-            rows={4}
-            onChange={(bio) => updateProfile({ bio })}
-          />
-          <div className="personality-starters">
-            <p className="personality-note">点选加入范例，再点移除。</p>
-            <div className="personality-starter-actions" role="group" aria-label="相处方式范例">
-              {conversationExamples.map(({ label, text }) => {
-                const selected = styleLines.some((line) => line.trim() === text);
-                return <Button
-                  key={label}
-                  type="button"
-                  variant="secondary"
-                  size="small"
-                  aria-pressed={selected}
-                  title={text}
-                  onClick={() => updateProfile({ bio: selected
-                    ? styleLines.filter((line) => line.trim() !== text).join('\n')
-                    : [profile.bio.trimEnd(), text].filter(Boolean).join('\n') })}
-                >
-                  {label}
-                </Button>;
-              })}
+          <Button
+            type="submit"
+            variant="secondary"
+            disabled={presetLookup.status === 'loading' || !descriptionInput.trim()}
+          >
+            {presetLookup.status === 'loading' ? '查找中…' : '查找预设'}
+          </Button>
+        </form>
+        {presetLookup.status === 'error' && <p className="match-error" role="alert">{presetLookup.message}</p>}
+        {presetLookup.status === 'unmatched' && <p className="personality-note" role="status">
+          未匹配到本地预设。可以换几个关键词，或继续手写相处方式。
+        </p>}
+        {presetLookup.status === 'matched' && (
+          <div className="direction-match-card">
+            <div className="direction-match-info">
+              <h4>{presetLookup.result.direction_name}</h4>
+              <p className="direction-match-desc">{presetLookup.result.suggested_description}</p>
+              <p className="personality-note">应用会替换草稿中的相处方式和性格参数。</p>
             </div>
+            <Button variant="secondary" size="small" onClick={handleApplyDirection}>应用到草稿</Button>
           </div>
-        </section>
-        <ConversationPreview profile={activeProfile} draft={profile} hasDraft={hasDraft} />
-      </div>
+        )}
+      </SettingsSection>
 
       <SettingsSection title="性格微调">
         <div className="traits-grid">
@@ -519,7 +466,11 @@ export function PersonalitySettings() {
           onChange={(greeting) => updateProfile({ greeting })}
         />
       </SettingsSection>
+    </>
+  );
 
+  const cardSettings = tab === 'card' && (
+    <>
       <SettingsSection title="人物卡与世界书" status={profile.characterCard ? '已导入角色卡' : undefined}>
         <div className="settings-rows">
           <SettingsRow title="导入" description="人物卡 V1–V3（JSON、含卡数据的 PNG）或 AngelBot 配置。">
@@ -606,7 +557,11 @@ export function PersonalitySettings() {
           </SettingsSection>
         )}
       </SettingsSection>
+    </>
+  );
 
+  const learningSettings = tab === 'learning' && (
+    <>
       <SettingsSection title="偏好学习">
         <div className="evolution-section">
           <div className="evolution-toggle">
@@ -801,39 +756,67 @@ export function PersonalitySettings() {
           )}
         </div>
       </SettingsSection>
+    </>
+  );
 
-      <SettingsSection title="模型辅助设定" description="生成建议会使用当前模型的额度。">
-        <div className="direction-input-group">
-          <TextField
-            label="希望的性格"
-            value={descriptionInput}
-            placeholder="例如：耐心的倾听者，轻松幽默但不过分热情。"
-            multiline
-            rows={3}
-            onChange={setDescriptionInput}
-          />
-          <button
-            className="btn btn-secondary btn-match-direction"
-            onClick={handleDescriptionSubmit}
-            disabled={matching || !descriptionInput.trim()}
-          >
-            {matching ? '生成中…' : '生成建议'}
-          </button>
-        </div>
-        {matchError && <p className="match-error" role="alert">{matchError}</p>}
-        {matchResult && (
-          <div className="direction-match-card">
-            <div className="direction-match-info">
-              <h4>建议：{matchResult.direction_name}</h4>
-              <p className="direction-match-desc">{matchResult.suggested_description}</p>
-              <p className="personality-note">应用会替换相处方式和性格参数，不改名字和开场白。</p>
-            </div>
-            <button className="btn btn-secondary btn-sm" onClick={handleApplyDirection}>
-              应用建议
-            </button>
+  return (
+    <div className="settings-page-content personality-settings">
+      <div ref={tabsRef} className="personality-tabs" role="tablist" aria-label="性格设置分类" aria-orientation="horizontal">
+        {personalityTabs.map(({ id, label }, index) => <button key={id} type="button" role="tab"
+          id={`${tabId}-${id}`} tabIndex={tab === id ? 0 : -1} aria-selected={tab === id} aria-controls={`${tabId}-${id}-panel`}
+          onClick={() => activateTab(id)} onKeyDown={(event) => {
+            const count = personalityTabs.length;
+            const next = event.key === 'ArrowRight' ? (index + 1) % count
+              : event.key === 'ArrowLeft' ? (index + count - 1) % count
+              : event.key === 'Home' ? 0 : event.key === 'End' ? count - 1 : null;
+            if (next === null) return;
+            event.preventDefault();
+            activateTab(personalityTabs[next].id);
+          }}>{label}</button>)}
+      </div>
+
+      <PersonalityTabPanel id={tabId} tab="daily" active={tab === 'daily'}>
+        <ConversationStylePicker value={profile.bio} verbosity={traits.verbosity} onChange={(bio) => updateProfile({ bio })} />
+        <section className="personality-basic-fields" aria-labelledby={`${tabId}-custom`}>
+          <h3 id={`${tabId}-custom`}>自定义设定</h3>
+          <div className="personality-profile-fields">
+            <TextField
+              label="相处方式"
+              value={profile.bio}
+              placeholder="例如：办事先说结论，聊天时语气自然一点。"
+              hint="保存后用于后续对话。"
+              multiline
+              rows={3}
+              onChange={(bio) => updateProfile({ bio })}
+            />
+            <TextField
+              label="名字"
+              value={profile.name}
+              placeholder="AngelBot"
+              onChange={(name) => updateProfile({ name })}
+            />
           </div>
-        )}
-      </SettingsSection>
+          {savedStyle !== profile.bio.trim() && <dl className="personality-saved-style">
+            <dt>已保存的相处方式</dt>
+            <dd>{savedStyle || '沿用默认风格。'}</dd>
+          </dl>}
+          <Button className="personality-preset-shortcut" variant="ghost" size="small" onClick={() => activateTab('expression')}>
+            查找相处预设
+          </Button>
+        </section>
+      </PersonalityTabPanel>
+
+      <PersonalityTabPanel id={tabId} tab="expression" active={tab === 'expression'}>
+        {expressionSettings}
+      </PersonalityTabPanel>
+
+      <PersonalityTabPanel id={tabId} tab="card" active={tab === 'card'}>
+        {cardSettings}
+      </PersonalityTabPanel>
+
+      <PersonalityTabPanel id={tabId} tab="learning" active={tab === 'learning'}>
+        {learningSettings}
+      </PersonalityTabPanel>
     </div>
   );
 }

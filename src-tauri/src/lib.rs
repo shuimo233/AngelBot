@@ -744,6 +744,22 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[test]
+    fn dev_http_personality_direction_returns_the_same_match_or_null_as_native() {
+        let state = test_app_state();
+        let invoke = |args| handle_dev_command("match_personality_direction", &args, &state);
+        for description in ["稳重、善于倾听", "保留 Markdown 标题"] {
+            let native = crate::commands::match_personality_direction(description.into()).unwrap();
+            assert_eq!(
+                invoke(serde_json::json!({"description": description})),
+                serde_json::json!({"ok": true, "data": native})
+            );
+        }
+        assert_eq!(invoke(serde_json::json!({"description": 1}))["ok"], false);
+        assert_eq!(invoke(serde_json::json!({}))["ok"], false);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
     fn dev_http_memory_controls_seed_once_and_patch_only_the_requested_switch() {
         let state = test_app_state();
         db::migrate(&state.db.lock().unwrap()).unwrap();
@@ -1994,16 +2010,9 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
                 dev_field(args, "config")?,
             ))
         }),
-        "match_personality_direction" => {
-            let description = args
-                .get("description")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            crate::commands::match_personality_direction(description)
-                .map(|v| serde_json::json!({"ok": true, "data": v}))
-                .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
-        }
+        "match_personality_direction" => dev_response(|| {
+            crate::commands::match_personality_direction(dev_field(args, "description")?)
+        }),
         "export_data" => {
             let scope = args.get("scope").and_then(|v| v.as_str()).map(String::from);
             let opts = commands::settings::ExportOptions { scope };

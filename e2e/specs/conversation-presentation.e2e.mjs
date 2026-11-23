@@ -8,25 +8,63 @@ describe('native conversation presentation contracts', () => {
     const evidence = process.env.ANGELBOT_DESKTOP_E2E_RECOVERY_EVIDENCE_DIR;
 
     if (phase === 'first') {
-      await browser.execute(() => window.dispatchEvent(new CustomEvent('open-settings', { detail: 'personality' })));
-      const settings = await browser.$('[role="dialog"][aria-modal="true"]');
-      const preview = await settings.$('.personality-preview');
-      const currentReply = await preview.$('.personality-preview-replies > div:first-child dd');
-      await currentReply.waitForDisplayed({ timeout: 5_000 });
-      const original = await currentReply.getText();
-      const editor = await settings.$('.personality-basic-fields textarea');
+      const openPersonality = () => browser.execute(() => {
+        window.dispatchEvent(new CustomEvent('open-settings', { detail: 'personality' }));
+      });
+      const settingsDialog = () => browser.$('[role="dialog"][aria-modal="true"]');
+      const selectTab = async (dialog, label) => {
+        const tab = await dialog.$(`button=${label}`);
+        await tab.click();
+        assert.equal(await tab.getAttribute('aria-selected'), 'true');
+      };
+      const styleEditor = async (dialog) => {
+        const label = await dialog.$('label=相处方式');
+        return dialog.$(`[id="${await label.getAttribute('for')}"]`);
+      };
+      await openPersonality();
+      const settings = await settingsDialog();
+      const prompt = await settings.$('.personality-style-prompt');
+      await prompt.waitForDisplayed({ timeout: 5_000 });
+      const tabs = await settings.$$('.personality-tabs [role="tab"]');
+      assert.deepEqual(await Promise.all(tabs.map(tab => tab.getText())), ['日常相处', '表达细节', '人物卡', '偏好学习']);
+      assert.equal(await tabs[0].getAttribute('aria-selected'), 'true');
+      const options = await settings.$$('.personality-style-option');
+      assert.equal(options.length, 3);
+      for (const option of options) {
+        const reply = (await option.$('.personality-style-option-reply').getText()).trim();
+        assert.ok(reply.length > 3 && reply.length <= 120);
+      }
+      const editor = await styleEditor(settings);
       assert.equal(await editor.getValue(), '');
-      await settings.$('button=简洁协作').click();
-      assert.ok((await editor.getValue()).trim());
-      const draftReply = await preview.$('.personality-preview-draft dd');
-      await draftReply.waitForDisplayed({ timeout: 5_000 });
-      const expected = await draftReply.getText();
-      assert.notEqual(expected, original);
-      assert.equal(await currentReply.getText(), original);
+      const option = await settings.$('.personality-style-option[aria-pressed="false"]');
+      const chosen = await option.$('.personality-style-option-label').getText();
+      await option.click();
+      assert.equal(await option.getAttribute('aria-pressed'), 'true');
+      const originalScenario = await prompt.getText();
+      await settings.$('button=换个场景').click();
+      assert.notEqual(await prompt.getText(), originalScenario);
+      assert.equal(await settings.$('.personality-style-option[aria-pressed="true"] .personality-style-option-label').getText(), chosen);
+      const selectedStyle = (await editor.getValue()).trim();
+      assert.ok(selectedStyle);
+      const expected = `${selectedStyle}\n先听我说完，再一起梳理。`;
+      await editor.setValue(expected);
+      await selectTab(settings, '表达细节');
+      await selectTab(settings, '人物卡');
+      await selectTab(settings, '偏好学习');
+      await selectTab(settings, '日常相处');
+      assert.equal(await (await styleEditor(settings)).getValue(), expected);
       await settings.$('.settings-save-btn').click();
-      await browser.waitUntil(async () => (await currentReply.getText()) === expected && !await draftReply.isExisting(), { timeout: 5_000 });
+      await settings.$('button=已保存').waitForDisplayed({ timeout: 5_000 });
       await browser.saveScreenshot(join(evidence, 'personality-settings.png'));
       await settings.$('button[aria-label="关闭"]').click();
+      await settings.waitForDisplayed({ reverse: true, timeout: 5_000 });
+      await openPersonality();
+      const reopened = await settingsDialog();
+      await reopened.waitForDisplayed({ timeout: 5_000 });
+      await reopened.$('.personality-style-prompt').waitForDisplayed({ timeout: 5_000 });
+      assert.equal(await (await styleEditor(reopened)).getValue(), expected);
+      assert.equal(await reopened.$('.personality-style-option[aria-pressed="true"] .personality-style-option-label').getText(), chosen);
+      await reopened.$('button[aria-label="关闭"]').click();
 
       await sendMessage(browser, 'native-ui-idle：只用于验收排版，不执行操作。');
       await browser.waitUntil(async () => (await browser.$('.messages').getText()).includes('native-ui-idle-ok'), { timeout: 20_000 });

@@ -69,8 +69,8 @@ export async function getEnvConfig(): Promise<EnvProviderInfo | null> {
   return invoke<EnvProviderInfo | null>('get_env_config');
 }
 
-export async function matchPersonalityDirection(description: string): Promise<PersonalityMatchResult> {
-  return invoke<PersonalityMatchResult>('match_personality_direction', { description });
+export async function matchPersonalityDirection(description: string): Promise<PersonalityMatchResult | null> {
+  return invoke<PersonalityMatchResult | null>('match_personality_direction', { description });
 }
 
 export interface ApiProviderConfig {

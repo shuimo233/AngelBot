@@ -5,7 +5,7 @@ import { PersonalitySettings } from './PersonalitySettings';
 import { usePreferencesStore } from '$stores/preferences';
 import { useSettingsStore } from '$stores/settings';
 import { defaultTraits } from '$lib/presets';
-import { matchPersonalityDirection } from '$lib/commands';
+import { matchPersonalityDirection, type PersonalityMatchResult } from '$lib/commands';
 import {
   acceptEvolutionProposal,
   dismissLearnedPreference,
@@ -132,7 +132,7 @@ describe('PersonalitySettings', () => {
     });
   });
 
-  it('starts with everyday fields and shows personality fields directly and preserves edits across saving and reopening', async () => {
+  it('opens the replies first and preserves edits from all tabs across saving and reopening', async () => {
     const user = userEvent.setup();
     useSettingsStore.getState().updateProfile({
       bio: '原有的相处方式', greeting: '欢迎回来',
@@ -141,9 +141,18 @@ describe('PersonalitySettings', () => {
     usePreferencesStore.setState({ preferences: { ...defaultPreferences, habits: { ...defaultPreferences.habits, useLongTermMemory: false } } });
     const { unmount } = render(<PersonalitySettings />);
 
-    expect(screen.getByLabelText('名字')).toBeVisible();
-    expect(screen.getByRole('checkbox', { name: '启用偏好学习' })).toBeVisible();
-    expect(screen.getByLabelText('相处方式')).toBeVisible();
+    const everyday = screen.getByRole('tabpanel', { name: '日常相处' });
+    expect(within(everyday).getByRole('heading', { name: '同一句话，你喜欢怎样的回应？' })).toBeVisible();
+    expect(within(everyday).getByLabelText('名字')).toBeVisible();
+    expect(screen.queryByRole('checkbox', { name: '启用偏好学习' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '导入人物卡或配置' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('slider')).not.toBeInTheDocument();
+    expect(getLearnedPreferences).not.toHaveBeenCalled();
+    expect(getEvolutionProposals).not.toHaveBeenCalled();
+
+    await user.clear(within(everyday).getByLabelText('相处方式'));
+    await user.type(within(everyday).getByLabelText('相处方式'), '自然一点，先说结论');
+    await user.click(screen.getByRole('tab', { name: '人物卡' }));
     expect(screen.getByRole('button', { name: '导入人物卡或配置' })).toBeVisible();
     expect(screen.getByLabelText('人设补充')).toHaveValue('');
     await user.type(screen.getByLabelText('人设补充'), '喜欢星空与热茶');
@@ -151,17 +160,18 @@ describe('PersonalitySettings', () => {
     expect(useSettingsStore.getState().profile.characterCard).toBe(characterCard);
     expect(localStorage.getItem('angelbot_profile')).toBeNull();
     expect(screen.queryByLabelText(/头像/i)).not.toBeInTheDocument();
-    expect(screen.getByRole('slider', { name: '无趣 — 幽默' })).toBeVisible();
     expect(screen.getByText('已导入角色卡')).toBeVisible();
     expect(matchPersonalityDirection).not.toHaveBeenCalled();
-
-    await user.clear(screen.getByLabelText('相处方式'));
-    await user.type(screen.getByLabelText('相处方式'), '自然一点，先说结论');
     expect(screen.getByLabelText('系统提示')).toBeVisible();
-    expect(screen.getByRole('slider', { name: '聚焦卡点 — 循序渐进' })).toHaveValue('5');
-    const humor = screen.getByRole('slider', { name: '无趣 — 幽默' });
+    await user.click(screen.getByRole('tab', { name: '表达细节' }));
+    expect(screen.getByLabelText('开场白')).toHaveValue('欢迎回来');
+    expect(screen.getByRole('slider', { name: '卡点解释' })).toHaveValue('5');
+    const humor = screen.getByRole('slider', { name: '幽默感' });
     expect(humor).toHaveValue('4');
     fireEvent.change(humor, { target: { value: '2' } });
+    await user.click(screen.getByRole('tab', { name: '偏好学习' }));
+    expect(screen.getByRole('checkbox', { name: '启用偏好学习' })).toBeVisible();
+    await user.click(screen.getByRole('tab', { name: '日常相处' }));
     expect(screen.getByLabelText('相处方式')).toHaveValue('自然一点，先说结论');
     expect(screen.queryByRole('button', { name: '保存所有设置' })).not.toBeInTheDocument();
 
@@ -173,11 +183,42 @@ describe('PersonalitySettings', () => {
     expect(useSettingsStore.getState().profile).toMatchObject({
       traits: { ...defaultTraits, humor: 2 }, characterCard, greeting: '欢迎回来', personaNotes: '喜欢星空与热茶',
     });
+    await user.click(screen.getByRole('tab', { name: '人物卡' }));
     expect(screen.getByLabelText('人设补充')).toHaveValue('喜欢星空与热茶');
-    expect(screen.getByRole('slider', { name: '无趣 — 幽默' })).toHaveValue('2');
+    await user.click(screen.getByRole('tab', { name: '表达细节' }));
+    expect(screen.getByRole('slider', { name: '幽默感' })).toHaveValue('2');
   });
 
-  it('shows the saved style while adding and removing a starter in the draft', async () => {
+  it('supports roving focus, arrow keys and Tab into the selected panel', async () => {
+    const user = userEvent.setup();
+    const { container } = render(<div className="settings-page-body"><PersonalitySettings /></div>);
+    const settingsBody = container.firstElementChild!;
+    const tabs = within(screen.getByRole('tablist', { name: '性格设置分类' }));
+    const daily = tabs.getByRole('tab', { name: '日常相处' });
+    const expression = tabs.getByRole('tab', { name: '表达细节' });
+    const learning = tabs.getByRole('tab', { name: '偏好学习' });
+    expect(daily).toHaveAttribute('tabindex', '0');
+    expect(expression).toHaveAttribute('tabindex', '-1');
+    await user.tab();
+    expect(daily).toHaveFocus();
+    settingsBody.scrollTop = 340;
+    await user.keyboard('{ArrowLeft}');
+    expect(learning).toHaveFocus();
+    expect(settingsBody.scrollTop).toBe(0);
+    expect(learning).toHaveAttribute('aria-selected', 'true');
+    await user.keyboard('{Home}{ArrowRight}');
+    expect(expression).toHaveFocus();
+    const panel = screen.getByRole('tabpanel', { name: '表达细节' });
+    expect(expression).toHaveAttribute('aria-controls', panel.id);
+    await user.tab();
+    expect(panel).toHaveFocus();
+    await user.tab({ shift: true });
+    await user.keyboard('{End}');
+    expect(learning).toHaveFocus();
+    expect(screen.queryByRole('tabpanel', { name: '日常相处' })).not.toBeInTheDocument();
+  });
+
+  it('compares three replies, switches the scenario and keeps the saved style until save', async () => {
     const user = userEvent.setup();
     useSettingsStore.getState().updateProfile({
       name: '北辰',
@@ -188,38 +229,49 @@ describe('PersonalitySettings', () => {
     useSettingsStore.getState().persistProfile();
     render(<PersonalitySettings />);
 
-    const current = screen.getByRole('complementary', { name: '试聊示例' });
-    expect(current).toHaveTextContent('北辰');
-    expect(current).toHaveTextContent('本地固定示例');
+    const current = screen.getByRole('tabpanel', { name: '日常相处' });
+    const examples = within(current).getByRole('group', { name: '相处方式范例' });
+    expect(within(examples).getAllByRole('button')).toHaveLength(3);
+    expect(current).toHaveTextContent('本地示例');
     expect(current).toHaveTextContent('我今天有点累。');
-    expect(current).not.toHaveTextContent('未保存草稿');
-    const activeReply = within(current).getByText('先歇一会儿吧。还有什么事是今天一定要做的？');
+    expect(current).not.toHaveTextContent('已保存的相处方式');
     const starter = screen.getByRole('button', { name: '简洁协作' });
+    const patient = screen.getByRole('button', { name: '耐心陪伴' });
+    expect(starter).toHaveAccessibleDescription('先歇一会儿。今天只留一件必须做的事。');
     await user.click(starter);
     const draft = useSettingsStore.getState().profile;
     expect(draft.bio).toMatch(/^先听我说。\n先说结论和下一步/);
     expect(screen.getByLabelText('相处方式')).toHaveValue(draft.bio);
     expect(starter).toHaveAttribute('aria-pressed', 'true');
     expect(starter).toBeEnabled();
-    expect(current).toHaveTextContent('未保存草稿');
     expect(current).toHaveTextContent('已保存的相处方式');
     expect(within(current).getByText('先听我说。')).toBeVisible();
-    expect(activeReply).toBeVisible();
-    expect(within(current).getByText('先歇一会儿。今天只留一件必须做的事。')).toBeVisible();
-    await user.click(within(current).getByText('查看当前设定'));
-    expect(within(current).getByText('今天从哪里开始？')).toBeVisible();
-    expect(within(current).getByText('只用选定的角色背景。')).toBeVisible();
-    expect(current).not.toHaveTextContent('先说结论和下一步');
+    await user.click(within(current).getByRole('button', { name: '换个场景' }));
+    expect(current).toHaveTextContent('手头事情太多，我不知道先做哪件。');
+    expect(starter).toHaveAccessibleDescription('先看看今天有哪些事到期。挑出最急的一件先做。');
+    expect(useSettingsStore.getState().profile).toBe(draft);
+    await user.click(patient);
+    expect(starter).toHaveAttribute('aria-pressed', 'true');
+    expect(patient).toHaveAttribute('aria-pressed', 'true');
+    await user.click(screen.getByRole('tab', { name: '表达细节' }));
+    fireEvent.change(screen.getByRole('slider', { name: '回复详略' }), { target: { value: '-3' } });
+    await user.click(screen.getByRole('tab', { name: '日常相处' }));
+    expect(current).toHaveTextContent('手头事情太多，我不知道先做哪件。');
+    expect(starter).toHaveAccessibleDescription('先看看今天有哪些事到期。');
+    expect(patient).toHaveAttribute('aria-pressed', 'true');
+    expect(useSettingsStore.getState().activeProfile.bio).toBe('先听我说。');
     expect(matchPersonalityDirection).not.toHaveBeenCalled();
 
     await user.click(starter);
     expect(starter).toHaveAttribute('aria-pressed', 'false');
+    expect(patient).toHaveAttribute('aria-pressed', 'true');
+    await user.click(patient);
     expect(screen.getByLabelText('相处方式')).toHaveValue('先听我说。');
     expect(current).not.toHaveTextContent('已保存的相处方式');
     await user.click(starter);
     act(() => useSettingsStore.getState().persistProfile());
-    expect(current).not.toHaveTextContent('未保存草稿');
-    expect(current).toHaveTextContent('先歇一会儿。今天只留一件必须做的事。');
+    expect(current).not.toHaveTextContent('已保存的相处方式');
+    expect(useSettingsStore.getState().activeProfile.bio).toBe(draft.bio);
   });
 
   it('treats an edited starter as custom text and preserves it during toggles', async () => {
@@ -229,7 +281,7 @@ describe('PersonalitySettings', () => {
     const starter = screen.getByRole('button', { name: '耐心陪伴' });
     await user.click(starter);
     const inserted = String(useSettingsStore.getState().profile.bio);
-    const custom = `${inserted} 需要时，也可以给我一个具体例子。`;
+    const custom = `${inserted} 需要时，也可以给我一个具体例子。\n`;
     fireEvent.change(field, { target: { value: custom } });
     expect(starter).toHaveAttribute('aria-pressed', 'false');
     await user.click(starter);
@@ -238,7 +290,7 @@ describe('PersonalitySettings', () => {
     expect(field).toHaveValue(custom);
   });
 
-  it('previews model suggestions without overwriting settings and applies all traits through the existing save path', async () => {
+  it('previews a local preset and applies its style and traits through the existing save path', async () => {
     const user = userEvent.setup();
     useSettingsStore.getState().updateProfile({ bio: '保持原样', greeting: '欢迎回来' });
     const before = useSettingsStore.getState().profile;
@@ -249,19 +301,54 @@ describe('PersonalitySettings', () => {
       suggested_greeting: '另一个开场白',
     });
     render(<PersonalitySettings />);
-    await user.type(screen.getByLabelText('希望的性格'), '耐心温和');
-    await user.click(screen.getByRole('button', { name: '生成建议' }));
-    expect(await screen.findByText('建议：温和的倾听者')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '查找相处预设' }));
+    expect(screen.getByRole('tab', { name: '表达细节' })).toHaveFocus();
+    await user.type(screen.getByLabelText('相处关键词'), '耐心温和{Enter}');
+    expect(await screen.findByRole('heading', { name: '温和的倾听者' })).toBeVisible();
     expect(matchPersonalityDirection).toHaveBeenCalledWith('耐心温和');
     expect(useSettingsStore.getState().profile).toEqual(before);
     expect(localStorage.getItem('angelbot_profile')).toBeNull();
 
-    await user.click(screen.getByRole('button', { name: '应用建议' }));
+    await user.click(screen.getByRole('button', { name: '应用到草稿' }));
+    await user.click(screen.getByRole('tab', { name: '日常相处' }));
     expect(screen.getByLabelText('相处方式')).toHaveValue('耐心倾听，简洁回应');
     act(() => useSettingsStore.getState().persistProfile());
     expect(JSON.parse(localStorage.getItem('angelbot_profile')!)).toMatchObject({
       name: before.name, greeting: before.greeting, bio: '耐心倾听，简洁回应', traits: suggestedTraits,
     });
+  });
+
+  it('keeps both versions of the style when a new query has no match and ignores an older result', async () => {
+    const user = userEvent.setup();
+    useSettingsStore.getState().updateProfile({ bio: '已保存的手写风格' });
+    useSettingsStore.getState().persistProfile();
+    const saved = useSettingsStore.getState().activeProfile;
+    useSettingsStore.getState().updateProfile({ bio: '未保存的手写草稿' });
+    const draft = useSettingsStore.getState().profile;
+    let resolvePrevious!: (result: PersonalityMatchResult) => void;
+    vi.mocked(matchPersonalityDirection)
+      .mockImplementationOnce(() => new Promise((resolve) => { resolvePrevious = resolve; }))
+      .mockResolvedValueOnce(null);
+    render(<PersonalitySettings />);
+    await user.click(screen.getByRole('tab', { name: '表达细节' }));
+
+    const input = screen.getByLabelText('相处关键词');
+    await user.type(input, '温柔{Enter}');
+    expect(screen.getByRole('button', { name: '查找中…' })).toBeDisabled();
+    await user.clear(input);
+    await user.type(input, '保留 Markdown 标题{Enter}');
+    expect(await screen.findByRole('status')).toHaveTextContent('未匹配到本地预设');
+    expect(matchPersonalityDirection).toHaveBeenLastCalledWith('保留 Markdown 标题');
+
+    await act(async () => resolvePrevious({
+      direction_id: 'gentle-classmate', direction_name: '温柔同学', direction_avatar: '',
+      suggested_description: '温柔体贴。', suggested_traits: '{}', suggested_greeting: '',
+    }));
+    expect(screen.queryByRole('button', { name: '应用到草稿' })).not.toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('未匹配到本地预设');
+    expect(useSettingsStore.getState().profile).toBe(draft);
+    expect(useSettingsStore.getState().activeProfile).toBe(saved);
+    expect(JSON.parse(localStorage.getItem('angelbot_profile')!)).toEqual(saved);
   });
 
   it('imports existing profile traits into the shared draft without saving behind the user’s back', async () => {
@@ -274,6 +361,7 @@ describe('PersonalitySettings', () => {
       useSettingsStore.getState().updateProfile({ bio: '尚未保存的相处方式', characterCard, personaNotes: '旧卡补充' });
       const before = useSettingsStore.getState().profile;
       render(<PersonalitySettings />);
+      await user.click(screen.getByRole('tab', { name: '人物卡' }));
       await user.click(screen.getByRole('button', { name: '导入人物卡或配置' }));
       const imported = {
         profile: { name: '原来的助手', bio: '旧配置的相处方式', greeting: '欢迎回来' },
@@ -289,6 +377,7 @@ describe('PersonalitySettings', () => {
       expect(useSettingsStore.getState().profile).toBe(before);
       await user.click(within(preview).getByRole('button', { name: '应用到草稿' }));
       expect(screen.getByText(/已应用到草稿/)).toHaveAttribute('role', 'status');
+      await user.click(screen.getByRole('tab', { name: '日常相处' }));
       expect(screen.getByLabelText('名字')).toHaveValue(imported.profile.name);
       expect(screen.getByLabelText('相处方式')).toHaveValue(imported.profile.bio);
       expect(useSettingsStore.getState().profile.traits).toEqual(imported.traits);
@@ -315,6 +404,7 @@ describe('PersonalitySettings', () => {
       useSettingsStore.getState().updateProfile({ bio: '已有的未保存草稿', traits: { ...defaultTraits, humor: 2 } });
       const before = useSettingsStore.getState().profile;
       render(<PersonalitySettings />);
+      await user.click(screen.getByRole('tab', { name: '人物卡' }));
       const data = {
         name: '星汐', description: '自然陪伴，先听我说', personality: '安静耐心',
         scenario: '{{char}}与{{user}}在图书馆。', first_mes: '欢迎回来，{{user}}。',
@@ -389,6 +479,7 @@ describe('PersonalitySettings', () => {
   it('shows pending proposals and accepts edited memory proposals', async () => {
     render(<PersonalitySettings />);
 
+    await userEvent.click(screen.getByRole('tab', { name: '偏好学习' }));
     await userEvent.click(screen.getByRole('button', { name: '查看详情' }));
 
     expect(screen.getByText(/会使用当前模型额度/)).toBeInTheDocument();
@@ -420,6 +511,7 @@ describe('PersonalitySettings', () => {
     ]);
     vi.mocked(getEvolutionProposals).mockResolvedValue([]);
     render(<PersonalitySettings />);
+    await user.click(screen.getByRole('tab', { name: '偏好学习' }));
     await user.click(screen.getByRole('button', { name: '查看详情' }));
     expect(await screen.findByText('可作为回应参考')).toBeInTheDocument();
     expect(screen.getByText('还在了解')).toBeInTheDocument();
@@ -460,6 +552,7 @@ describe('PersonalitySettings', () => {
   it('rejects pending proposals', async () => {
     render(<PersonalitySettings />);
 
+    await userEvent.click(screen.getByRole('tab', { name: '偏好学习' }));
     await userEvent.click(screen.getByRole('button', { name: '查看详情' }));
     await screen.findByDisplayValue('用户喜欢 Rust');
     await userEvent.click(screen.getByRole('button', { name: '拒绝' }));

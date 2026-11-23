@@ -1,8 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '../invoke';
-import { chatgptPlanStatus, chatgptPlanSignIn, chatgptPlanChangeAccount, chatgptPlanCancelSignIn, chatgptPlanDisconnect, chatgptPlanModels, testModelConnection } from './settings';
+import { chatgptPlanStatus, chatgptPlanSignIn, chatgptPlanChangeAccount, chatgptPlanCancelSignIn, chatgptPlanDisconnect, chatgptPlanModels, matchPersonalityDirection, testModelConnection } from './settings';
 
 vi.mock('../invoke', () => ({ invoke: vi.fn() }));
+
+it('keeps a missing personality match as a successful null result', async () => {
+  vi.mocked(invoke).mockResolvedValueOnce(null);
+  await expect(matchPersonalityDirection('保留 Markdown 标题')).resolves.toBeNull();
+  expect(invoke).toHaveBeenLastCalledWith('match_personality_direction', { description: '保留 Markdown 标题' });
+});
 
 describe('ChatGPT plan command contracts', () => {
   beforeEach(() => vi.mocked(invoke).mockReset());
