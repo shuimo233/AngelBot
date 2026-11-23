@@ -1,4 +1,4 @@
-import { Component, Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, useCallback, type ErrorInfo, type ReactNode } from 'react';
+import { Component, Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, useCallback, type ErrorInfo, type ReactNode, type Ref } from 'react';
 import { useMessagesStore, type LiveBlock, type QueuedFollowUp } from '$stores/messages';
 import { useSessionsStore } from '$stores/sessions';
 import { projectCandidatesForMessage, useWorkspacesStore } from '$stores/workspaces';
@@ -389,7 +389,11 @@ function ToolActionReceipts({
   );
 }
 
-function ResultReviewCard({ message, onOpenFiles }: { message: Message; onOpenFiles?: () => void }) {
+function ResultReviewCard({ message, onOpenFiles, cardRef }: {
+  message: Message;
+  onOpenFiles?: () => void;
+  cardRef?: Ref<HTMLElement>;
+}) {
   const calls = unknownResultCalls(message);
   const call = calls.length === 1 ? calls[0] : undefined;
   const file = call && ['write_file', 'edit_file'].includes(call.name)
@@ -401,7 +405,8 @@ function ResultReviewCard({ message, onOpenFiles }: { message: Message; onOpenFi
     : allWorkspaceActions ? '工作区文件可能已改动。请先核对实际结果，再决定下一步。'
     : '操作可能已经生效。请先核对目标应用或服务，再决定下一步。';
   return (
-    <section className="task-recovery-card task-result-review" aria-label="核对操作结果">
+    <section className="task-recovery-card task-result-review" aria-label="核对操作结果"
+      tabIndex={cardRef ? -1 : undefined} ref={cardRef}>
       <div className="task-recovery-header">
         <strong>结果待核对</strong>
         {onOpenFiles && allWorkspaceActions && (
@@ -455,11 +460,11 @@ function hasSavedWebSearchSource(output: string | undefined): boolean {
 }
 
 function taskRecoveryState(message: Message) {
-  const results = authoritativeToolResultsByCallId(message.toolResults ?? []);
-  const unknown = message.toolResults?.some(isResultUnknown) ?? false;
-  const awaitingApproval = [...results.values()].some((result) =>
+  const results = [...authoritativeToolResultsByCallId(message.toolResults ?? []).values()];
+  const unknown = results.some(isResultUnknown);
+  const awaitingApproval = results.some((result) =>
     result.confirmationStatus === 'pending' || (!result.success && /^(?:Error: )?Confirmation required/.test(result.output ?? '')));
-  const successful = [...results.values()].filter((result) => result.success
+  const successful = results.filter((result) => result.success
     && !isInternalTool(result.toolName) && result.toolName !== 'agent_loop'
     && result.confirmationStatus !== 'rejected' && result.confirmationStatus !== 'pending' && result.confirmationStatus !== 'cancelled'
     && result.verification?.matched !== false);
@@ -474,12 +479,13 @@ function taskRecoveryState(message: Message) {
   return { lastSuccess: successful.at(-1), unknown, action };
 }
 
-function TaskRecoveryCard({ message, disabled, notice, onRecover, canLocateFiles }: {
+function TaskRecoveryCard({ message, disabled, notice, onRecover, canLocateFiles, cardRef }: {
   message: Message;
   disabled: boolean;
   notice?: string;
   onRecover: (action: TaskRecoveryAction) => void;
   canLocateFiles: boolean;
+  cardRef: Ref<HTMLElement>;
 }) {
   const { lastSuccess, unknown, action } = taskRecoveryState(message);
   const fileOperation = lastSuccess && ['read_file', 'write_file', 'edit_file'].includes(lastSuccess.toolName)
@@ -493,7 +499,7 @@ function TaskRecoveryCard({ message, disabled, notice, onRecover, canLocateFiles
   const showLastFileLink = lastFilePath && !files.some(file => workspaceFilePath(file) === lastFilePath);
 
   return (
-    <section className="task-recovery-card" aria-label="任务恢复">
+    <section className="task-recovery-card" aria-label="任务恢复" tabIndex={-1} ref={cardRef}>
       <div className="task-recovery-header">
         <strong>{unknown ? '结果待核对' : TASK_RECOVERY_LABELS[message.taskRun?.status ?? '']}</strong>
         {action && <button type="button" disabled={disabled} onClick={() => onRecover(action)}>
@@ -523,6 +529,11 @@ function TaskRecoveryCard({ message, disabled, notice, onRecover, canLocateFiles
       {notice && <p role="alert">{notice}</p>}
     </section>
   );
+}
+
+function focusRecoveryCard(card: HTMLElement) {
+  card.scrollIntoView?.({ block: 'nearest' });
+  card.focus({ preventScroll: true });
 }
 
 /** A user-visible explanation of an audited action, never hidden chain-of-thought. */
@@ -1324,6 +1335,43 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
       },
       onTailPage: commitTailPage,
     });
+  const recoveryCardRef = useRef<HTMLElement>(null);
+  const pendingRecoveryFocus = useRef<string | null>(null);
+  const [offscreenRecoveryId, setOffscreenRecoveryId] = useState<string | null>(null);
+  const recoveryCardId = !showRunControls && recoveryMessage?.id !== resultToReview?.id
+    ? recoveryMessage?.id : undefined;
+  const latestReviewId = !showRunControls && resultToReview?.id === latestMessage?.id
+    ? resultToReview?.id : undefined;
+  const currentActionCardId = latestReviewId ?? recoveryCardId;
+  useLayoutEffect(() => {
+    const card = recoveryCardRef.current;
+    if (!card || !currentActionCardId || hasNewer) return;
+    if (pendingRecoveryFocus.current === currentActionCardId) {
+      pendingRecoveryFocus.current = null;
+      focusRecoveryCard(card);
+    }
+    if (typeof IntersectionObserver === 'undefined') return;
+    let disposed = false;
+    const observer = new IntersectionObserver(entries => {
+      const item = entries.find(entry => entry.target === card);
+      if (!disposed && item) setOffscreenRecoveryId(item.isIntersecting ? null : currentActionCardId);
+    }, { root: containerRef.current });
+    observer.observe(card);
+    return () => { disposed = true; observer.disconnect(); };
+  }, [containerRef, hasNewer, currentActionCardId, latestReviewId]);
+
+  const revealRecoveryCard = () => {
+    if (!currentActionCardId) return;
+    const card = recoveryCardRef.current;
+    if (card && !hasNewer) {
+      focusRecoveryCard(card);
+    } else {
+      pendingRecoveryFocus.current = currentActionCardId;
+      void Promise.resolve(jumpToMessage(currentActionCardId, false, true)).then(located => {
+        if (!located && pendingRecoveryFocus.current === currentActionCardId) pendingRecoveryFocus.current = null;
+      });
+    }
+  };
   const replyJump = useRef<ChatReplyTarget | null>(null);
   const [missingReplySession, setMissingReplySession] = useState<string | null>(null);
   useEffect(() => {
@@ -2290,14 +2338,16 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
 
               {reviewingResult ? (
                 <ResultReviewCard message={message}
-                  onOpenFiles={onOpenWorkbenchView ? () => onOpenWorkbenchView('files') : undefined} />
+                  onOpenFiles={onOpenWorkbenchView ? () => onOpenWorkbenchView('files') : undefined}
+                  cardRef={message.id === latestReviewId ? recoveryCardRef : undefined} />
               ) : delivery ? <ReplyFileDelivery files={delivery} /> : null}
 
-              {!showRunControls && message.id !== resultToReview?.id && message.id === recoveryMessage?.id && (
+              {!hasNewer && message.id === recoveryCardId && (
                 <TaskRecoveryCard message={message} disabled={historyBlocked || routingBusy || Boolean(resolvingCallId)}
                   notice={recoveryNotice?.messageId === message.id ? recoveryNotice.text : undefined}
                   onRecover={(action) => { void onContinueTask(message.id, action); }}
-                  canLocateFiles={Boolean(onToggleWorkbench || onOpenWorkbenchView)} />
+                  canLocateFiles={Boolean(onToggleWorkbench || onOpenWorkbenchView)}
+                  cardRef={recoveryCardRef} />
               )}
 
               {windowTimelineIds.has(message.id) && <HistoricalRunDetails message={message} onLoad={readHistoricalTimeline} />}
@@ -2334,9 +2384,16 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
           reviewInConversation={!showRunControls && Boolean(resultToReview)}
           workbenchOpen={workbenchOpen}
           onOpenTasks={onOpenWorkbenchView ? () => onOpenWorkbenchView('activity') : undefined} />
-        {resultToReview && !showRunControls && (resultToReview.id !== latestMessage?.id || hasNewer) && (
+        {resultToReview && !showRunControls && (resultToReview.id !== latestMessage?.id || hasNewer
+          || offscreenRecoveryId === resultToReview.id) && (
           <div className="chat-history-feedback">
-            <button type="button" onClick={() => jumpToMessage(resultToReview.id, true, true)}>查看待核对结果</button>
+            <button type="button" onClick={latestReviewId ? revealRecoveryCard
+              : () => jumpToMessage(resultToReview.id, true, true)}>查看待核对结果</button>
+          </div>
+        )}
+        {recoveryCardId && (hasNewer || offscreenRecoveryId === recoveryCardId) && (
+          <div className="chat-history-feedback">
+            <button type="button" onClick={revealRecoveryCard}>查看任务恢复</button>
           </div>
         )}
         {pendingApproval && latestMessage && <div className="chat-history-feedback" role="status">

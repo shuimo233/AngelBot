@@ -84,6 +84,8 @@
 .automation-card:first-child { border-top: 0; }
 .automation-card-heading { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--ui-space-2) var(--ui-space-4); }
 .automation-card-identity { display: grid; min-width: 0; gap: 2px; }
+.automation-card-state { display: grid; min-width: 0; justify-items: start; }
+.automation-missed-time { color: var(--color-muted); font-size: var(--ui-size-sm); overflow-wrap: anywhere; }
 .automation-card-title { min-width: 0; margin: 0; overflow-wrap: anywhere; font-size: var(--ui-size-reading); font-weight: 500; line-height: 1.5; }
 .automation-status { display: inline-flex; align-items: center; min-height: 26px; gap: 6px; color: var(--color-muted); font-size: var(--ui-size-sm); }
 .automation-status i { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--color-muted); }

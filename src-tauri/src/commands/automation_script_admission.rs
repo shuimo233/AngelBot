@@ -258,16 +258,13 @@ fn consume_occurrence(
     transaction: &Transaction<'_>,
     automation: &Automation,
     now: i64,
+    next: Option<i64>,
 ) -> Result<(), String> {
     transaction
         .execute(
             "UPDATE automations SET next_run_at=?2,
              enabled=CASE WHEN trigger_kind='once' THEN 0 ELSE enabled END,updated_at=?3 WHERE id=?1",
-            params![
-                automation.id,
-                next_run_at(&automation.trigger_kind, &automation.trigger_value, now),
-                now
-            ],
+            params![automation.id, next, now],
         )
         .map_err(|error| error.to_string())?;
     Ok(())
@@ -285,15 +282,20 @@ fn execution_is_busy(conn: &Connection, id: &str) -> Result<bool, String> {
     .map_err(|error| error.to_string())
 }
 
+pub(super) enum DueDisposition {
+    Eligible,
+    Consumed { next_due_at: Option<i64> },
+}
+
 /// Consume a stale occurrence or overlap during scanning, and recheck just
 /// before admission in case another task or a manual run intervened.
 pub(super) fn consume_unrunnable_due_in_tx(
     transaction: &Transaction<'_>,
     automation: &Automation,
     now: i64,
-) -> Result<bool, String> {
+) -> Result<DueDisposition, String> {
     if requires_attention(transaction, &automation.id)? {
-        return Ok(false);
+        return Ok(DueDisposition::Eligible);
     }
     let missed = automation.trigger_kind == "schedule"
         && automation
@@ -311,7 +313,7 @@ pub(super) fn consume_unrunnable_due_in_tx(
             "已有受控进程正在执行，本次定时已跳过；不会稍后补跑",
         )
     } else {
-        return Ok(false);
+        return Ok(DueDisposition::Eligible);
     };
     transaction
         .execute(
@@ -320,8 +322,23 @@ pub(super) fn consume_unrunnable_due_in_tx(
             params![Uuid::new_v4().to_string(), automation.id, status, summary, now, automation.next_run_at],
         )
         .map_err(|error| error.to_string())?;
-    consume_occurrence(transaction, automation, now)?;
-    Ok(true)
+    // After a long interruption, the saved occurrence can be stale while
+    // today's slot is still inside its grace period. Preserve that one slot;
+    // every older slot remains skipped and will never dispatch in a burst.
+    let search_after = if missed {
+        now.saturating_sub(DAILY_OWNED_GRACE_SECONDS + 1)
+    } else {
+        now
+    };
+    let next = next_run_at(
+        &automation.trigger_kind,
+        &automation.trigger_value,
+        search_after,
+    );
+    consume_occurrence(transaction, automation, now, next)?;
+    Ok(DueDisposition::Consumed {
+        next_due_at: next.filter(|at| *at <= now),
+    })
 }
 
 pub(super) struct Ticket {
@@ -414,7 +431,12 @@ pub(super) fn admit(
             on_update();
             return Ok(Admission::NotDue);
         }
-        if scheduled_at.is_some() && consume_unrunnable_due_in_tx(&transaction, &automation, now)? {
+        if scheduled_at.is_some()
+            && matches!(
+                consume_unrunnable_due_in_tx(&transaction, &automation, now)?,
+                DueDisposition::Consumed { .. }
+            )
+        {
             transaction.commit().map_err(|error| error.to_string())?;
             drop(conn);
             on_update();
@@ -475,7 +497,8 @@ pub(super) fn admit(
             )
             .map_err(|error| error.to_string())?;
         if scheduled_at.is_some() {
-            consume_occurrence(&transaction, &automation, now)?;
+            let next = next_run_at(&automation.trigger_kind, &automation.trigger_value, now);
+            consume_occurrence(&transaction, &automation, now, next)?;
         }
         transaction.commit().map_err(|error| error.to_string())?;
         (automation, run_id, live_owner)

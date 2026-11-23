@@ -287,6 +287,22 @@ describe('WorkspaceReminders', () => {
     expect(within(results).queryByText(/^已错过 · 原定/)).not.toBeInTheDocument();
   });
 
+  it('shows the missed schedule first and keeps an earlier script result in its history', async () => {
+    getOverviewMock.mockResolvedValue(overview([
+      automation({ id: 'audit', title: '整理资料', executorKind: 'script', triggerKind: 'schedule',
+        latestRun: run('completed', todayAt(13) - 86400), lastMissedAt: todayAt(13),
+        mostRecentMissAt: todayAt(13), nextRunAt: todayAt(13) + 86400 }),
+    ]));
+    render(<WorkspaceReminders workspaceId="personal" />);
+    await openReminderRecords();
+    const row = within(screen.getByRole('region', { name: '运行结果' })).getByRole('listitem');
+    expect(within(row).getByText(/^已错过 · 原定 今天/)).toBeVisible();
+    expect(within(row).getByText(/^上次执行 · 脚本已结束/)).toBeVisible();
+    expect(screen.queryByText(/待核对 1/)).not.toBeInTheDocument();
+    fireEvent.click(within(row).getByRole('button', { name: '查看 整理资料 的运行记录' }));
+    expect(useNavigationStore.getState().automationTarget).toEqual({ automationId: 'audit', workspaceId: 'personal', showHistory: true });
+  });
+
   it.each([
     ['completed', '队列已结束', '脚本已结束', '已完成'],
     ['cancelled', '已停止', '已停止', '已取消'],

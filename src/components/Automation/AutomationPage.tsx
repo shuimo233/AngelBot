@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { createAutomation, createMaaAutomation, deleteAutomation, getAutomationDashboard, restoreAutomationSchedule, runAutomationNow, setAutomationEnabled, stopAutomationRun, updateAutomationDailyTime, type Automation, type AutomationDashboardItem, type AutomationRunRequest, type AutomationRunSummary } from '$lib/commands/automation';
+import { createAutomation, createMaaAutomation, deleteAutomation, getAutomationDashboard, restoreAutomationSchedule, runAutomationNow, setAutomationEnabled, stopAutomationRun, updateAutomationDailyTime, type Automation, type AutomationDashboardItem, type AutomationNotificationStatus, type AutomationRunRequest, type AutomationRunSummary } from '$lib/commands/automation';
 import { getDesktopTrustedApps, type TrustedDesktopApp } from '$lib/commands/desktop';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { getAutostart, setAutostart } from '$lib/commands/settings';
@@ -8,7 +8,7 @@ import { useNavigationStore } from '$stores/navigation';
 import { useMessagesStore } from '$stores/messages';
 import { useWorkspacesStore } from '$stores/workspaces';
 import { subscribeAutomationUpdates } from '$lib/automation-events';
-import { automationExitCode, automationOutcome, delayedReminderPlannedAt } from '$lib/automation-outcome';
+import { automationExitCode, automationOutcome, delayedReminderPlannedAt, shouldPrioritizeMissedSlot } from '$lib/automation-outcome';
 import { createProjectionRefresh } from '$lib/projection-refresh';
 import { formatScheduleTime, normalizeDailySchedule, previewNextDailyRun } from './dailySchedule';
 import { AutomationHistory } from './AutomationHistory';
@@ -23,6 +23,12 @@ const nextTrigger = (item: Automation) => !item.enabled ? '已暂停' : item.tri
 const SCRIPT_PERMISSION_SUMMARY = '仅执行已配置的本地脚本；输出和退出码会保存在运行记录中。';
 const SCRIPT_LIFECYCLE_NOTICE = '脚本结束或超时会回收其自有进程树并保留日志，不影响原先打开的软件。GUI 辅助工具需要明确的任务控制接口；仅启动软件后退出的脚本不代表其中任务已执行。';
 const DASHBOARD_LOAD_ERROR = '无法加载自动化任务。请稍后重试。';
+const resultNotificationText: Record<AutomationNotificationStatus, string> = {
+  requested: '已请求结果通知，送达未知。',
+  muted: '结果通知已关闭。',
+  unavailable: '无法请求结果通知。',
+  unconfirmed: '结果通知请求未确认。',
+};
 const executorOptions = [{ value: 'agent', label: '交给 AngelBot' }, { value: 'script', label: '运行本地脚本' }, { value: 'maa', label: '明日方舟日常（MAA）' }] as const;
 const triggerOptions = [{ value: 'schedule', label: '每天定时' }, { value: 'startup', label: '登录 Windows 时' }] as const;
 const maaDefaultTitle = '明日方舟日常';
@@ -69,11 +75,9 @@ type AutomationStatusPresentation = {
   label: string;
   scheduleLabel: string;
   scheduleValue: string;
-  completed?: boolean;
+  state?: ReturnType<typeof automationOutcome>['state'];
   workspaceAction?: ReturnType<typeof automationOutcome>['workspaceAction'];
   notice?: string;
-  attention?: boolean;
-  verify?: boolean;
 };
 
 type AutomationCardPanel = { kind: 'history' | 'delete' } | { kind: 'recover'; runId: string };
@@ -94,7 +98,7 @@ function statusPresentation(item: Automation, latestRun: AutomationRunSummary | 
     }
     return {
       label: outcome.label, ...schedule, notice: outcome.guidance, workspaceAction: outcome.workspaceAction,
-      completed: outcome.state === 'completed', attention: outcome.state === 'attention', verify: outcome.state === 'verify',
+      state: outcome.state,
     };
   }
   const reminderTriggered = isReminder && !item.enabled && item.lastRunAt != null;
@@ -594,13 +598,13 @@ export function AutomationPage() {
           const reminderNeedsAttention = isReminder && latestRun?.status === 'needs_attention';
           const reminderSuppressed = isReminder && latestRun?.status === 'skipped';
           const presentation: AutomationStatusPresentation = awaitingManualReceipt ? {
-            label: pendingRun ? '正在核对本次回执' : '结果未确认', attention: unconfirmedRun,
+            label: pendingRun ? '正在核对本次回执' : '结果未确认', state: unconfirmedRun ? 'attention' : 'pending',
             scheduleLabel: item.triggerKind === 'once' ? '手动执行请求' : '下次执行',
             scheduleValue: item.triggerKind === 'once' ? '未收到本次回执' : nextTrigger(item),
             notice: unconfirmedRun ? '请先刷新记录并核对实际状态。系统不会自动重试。' : undefined,
           } : statusPresentation(item, latestRun, !!resultWorkspaceId);
-          const localIssue = localAutomation && !awaitingManualReceipt && presentation.attention;
-          const prioritizeHistory = localIssue || presentation.verify || item.lastMissedAt != null;
+          const localIssue = localAutomation && !awaitingManualReceipt && presentation.state === 'attention';
+          const prioritizeHistory = localIssue || presentation.state === 'verify' || item.lastMissedAt != null;
           const workspaceLabel = workspace?.name ?? (item.workspaceId
             ? (workspacesReady ? '已删除工作区' : '归属工作区暂不可用') : '未指定工作区');
           const sourceLabel = item.executorKind === 'agent'
@@ -611,18 +615,30 @@ export function AutomationPage() {
                 ? `MAA 当前任务队列 · ${workspaceLabel}`
                 : item.scriptPath?.split(/[\\/]/).pop() || '未配置脚本';
           const targeted = targetItem?.id === item.id;
-          const resultLabel = awaitingManualReceipt ? '运行记录（未关联本次请求）' : activeAgentReceipt ? '当前任务' : localIssue ? '本次记录' : '最近结果';
           const skipped = item.lastSkippedAt != null && latestRun?.status !== 'skipped'
             && (!latestRun || item.lastSkippedAt >= latestRun.startedAt)
             ? `未启动 · ${formatTime(item.lastSkippedAt)}` : null;
           const missed = item.lastMissedAt != null ? `已错过 · 原定 ${formatTime(item.lastMissedAt)}` : null;
-          const resultText = latestRun
+          // The dashboard can retain an actionable or older effective run
+          // alongside the latest missed slot. Keep actions bound to that run.
+          const missedIsPrimary = shouldPrioritizeMissedSlot(item.lastMissedAt, presentation.state);
+          const workspaceAction = missedIsPrimary ? undefined : presentation.workspaceAction;
+          const showPriorRun = missedIsPrimary && latestRun != null && latestRun.status !== 'missed';
+          const resultLabel = awaitingManualReceipt ? '运行记录（未关联本次请求）' : activeAgentReceipt ? '当前任务'
+            : localIssue ? '本次记录' : showPriorRun ? '上次执行' : '最近结果';
+          const resultText = missedIsPrimary && !showPriorRun ? '尚无执行结果' : latestRun
             ? latestRun.status === 'completed' && !awaitingManualReceipt
-              ? [formatTime(latestRun.startedAt), automationExitCode(latestRun)].filter(Boolean).join(' · ')
-              : latestRun.summary || formatTime(latestRun.startedAt)
+              ? [showPriorRun && presentation.label, formatTime(latestRun.startedAt), automationExitCode(latestRun)].filter(Boolean).join(' · ')
+              : latestRun.status === 'missed' && missed ? missed : latestRun.summary || formatTime(latestRun.startedAt)
             : missed ?? skipped ?? '尚无运行记录';
-          const occurrenceNotice = latestRun ? missed || (skipped && `另有一次${skipped}`) : null;
-          const plannedReminderAt = latestRun && delayedReminderPlannedAt(item.executorKind, latestRun);
+          const occurrenceNotice = !missedIsPrimary && latestRun && latestRun.status !== 'missed'
+            ? missed || (skipped && `另有一次${skipped}`) : null;
+          const notificationNotice = latestRun?.status === 'completed' && latestRun.notificationStatus && !awaitingManualReceipt
+            ? resultNotificationText[latestRun.notificationStatus] : undefined;
+          const guidance = missedIsPrimary ? undefined : presentation.notice;
+          const plannedReminderAt = !missedIsPrimary && latestRun && delayedReminderPlannedAt(item.executorKind, latestRun);
+          const activeNotification = showPriorRun ? undefined : notificationNotice;
+          const onceMissed = missedIsPrimary && item.triggerKind === 'once';
           const dailyTime = item.triggerKind === 'schedule' ? normalizeDailySchedule(item.triggerValue) : null;
           const openCardDialog = (next: AutomationCardPanel) => {
             setConfirmationError(null);
@@ -634,12 +650,17 @@ export function AutomationPage() {
                 <h3 className="automation-card-title">{item.title}</h3>
                 <p className={`automation-path${item.executorKind === 'script' ? ' is-file' : ''}`} title={item.scriptPath ?? sourceLabel}>{sourceLabel}</p>
               </div>
-              <span className={`automation-status ${presentation.completed ? 'enabled' : presentation.attention ? 'attention' : presentation.verify ? 'verify' : ''}`}><i aria-hidden="true" />{presentation.label}</span>
+              <div className="automation-card-state">
+                <span className={`automation-status ${missedIsPrimary ? 'verify' : presentation.state === 'completed' ? 'enabled' : presentation.state === 'attention' ? 'attention' : presentation.state === 'verify' ? 'verify' : ''}`}><i aria-hidden="true" />{missedIsPrimary ? '已错过' : presentation.label}</span>
+                {missedIsPrimary && <span className="automation-missed-time">原定 <time>{formatTime(item.lastMissedAt ?? undefined)}</time></span>}
+              </div>
             </div>
             <div className="automation-card-facts">
               <dl className="automation-summary-facts">
-                <div><dt>{presentation.scheduleLabel}</dt><dd>{presentation.scheduleValue}</dd></div>
-                <div><dt>{resultLabel}</dt><dd className="automation-card-result" title={resultText}>{resultText}</dd></div>
+                <div><dt>{onceMissed ? '下次执行' : presentation.scheduleLabel}</dt><dd>{onceMissed ? '未安排' : presentation.scheduleValue}</dd></div>
+                <div><dt>{resultLabel}</dt><dd className="automation-card-result" title={resultText}>{resultText}</dd>
+                  {showPriorRun && notificationNotice && <dd>{notificationNotice}</dd>}
+                </div>
               </dl>
               {dailyTime ? <AutomationTimePicker value={item.triggerValue} taskTitle={item.title} disabled={isBusy} skipIfLate={localAutomation}
                 onChange={async (time, expected) => {
@@ -647,10 +668,11 @@ export function AutomationPage() {
                   await load();
                 }} /> : item.triggerKind !== 'once' && <p className="automation-trigger">{item.triggerValue}</p>}
             </div>
-            {(presentation.notice || occurrenceNotice || plannedReminderAt) && <div className="automation-issue-guidance">
-              {presentation.notice && <span>{presentation.notice}</span>}
+            {(guidance || occurrenceNotice || plannedReminderAt || activeNotification) && <div className="automation-issue-guidance">
+              {guidance && <span>{guidance}</span>}
               {occurrenceNotice && <span>{occurrenceNotice}</span>}
               {plannedReminderAt && <span>原定 {formatTime(plannedReminderAt)}</span>}
+              {activeNotification && <span>{activeNotification}</span>}
             </div>}
             <div className="automation-actions">
               <div className="automation-actions-secondary">
@@ -660,12 +682,12 @@ export function AutomationPage() {
               <div className="automation-actions-task">
                 {unconfirmedRun && <button type="button" className="automation-action-primary" onClick={() => { setError(null); void load(); }}>刷新回执</button>}
                 {recoveryRunId && <button type="button" className="automation-action-primary" disabled={recoveryDisabled} aria-haspopup="dialog" onClick={() => openCardDialog({ kind: 'recover', runId: recoveryRunId })}>恢复后续计划</button>}
-                {presentation.workspaceAction && resultWorkspaceId && <button type="button" className="automation-action-primary"
-                  aria-label={workspace ? `前往 ${workspace.kind === 'personal' ? 'AngelBot 日常' : workspace.name} ${presentation.workspaceAction}` : undefined}
-                  onClick={() => void openOwningWorkspace(resultWorkspaceId)}>{presentation.workspaceAction}</button>}
+                {workspaceAction && resultWorkspaceId && <button type="button" className="automation-action-primary"
+                  aria-label={workspace ? `前往 ${workspace.kind === 'personal' ? 'AngelBot 日常' : workspace.name} ${workspaceAction}` : undefined}
+                  onClick={() => void openOwningWorkspace(resultWorkspaceId)}>{workspaceAction}</button>}
                 {(activeLocalRun?.stopControl === 'available' || activeLocalRun?.stopControl === 'requested') && <button type="button" className="secondary" disabled={isBusy || activeLocalRun.stopControl === 'requested'} onClick={() => void perform(item.id, () => stopAutomationRun(item.id, activeLocalRun.id))}>{activeLocalRun.stopControl === 'requested' ? '正在停止' : '停止本次执行'}</button>}
                 <button type="button" className="secondary" disabled={isBusy || reminderTriggered || reminderNeedsAttention || reminderSuppressed || (!item.enabled && (unresolvedLocalRun || awaitingManualReceipt))} onClick={() => void perform(item.id, () => setAutomationEnabled(item.id, !item.enabled))}>{awaitingManualReceipt && !item.enabled ? '暂不能启用' : reminderNeedsAttention ? '需检查通知' : reminderSuppressed ? '本次未发送' : reminderTriggered ? '已触发' : item.enabled ? '暂停' : reminderCancelled ? '恢复' : '启用'}</button>
-                <button type="button" className={prioritizeHistory || presentation.workspaceAction || unconfirmedRun ? 'secondary' : 'automation-action-primary'} disabled={isBusy || pendingRun || unconfirmedRun || !!activeLocalRun || !!activeAgentRun || pausedAgent} onClick={() => void runNow(item.id)}>{unconfirmedRun ? '结果未确认' : activeAgentRun ? presentation.label : activeLocalRun ? '等待结果' : pendingRun || isBusy ? '处理中…' : pausedAgent ? '先启用再执行' : unresolvedLocalRun ? '核对后重新运行' : item.executorKind === 'agent' ? '立即执行' : isReminder ? '立即提醒' : '立即运行'}</button>
+                <button type="button" className={prioritizeHistory || workspaceAction || unconfirmedRun ? 'secondary' : 'automation-action-primary'} disabled={isBusy || pendingRun || unconfirmedRun || !!activeLocalRun || !!activeAgentRun || pausedAgent} onClick={() => void runNow(item.id)}>{unconfirmedRun ? '结果未确认' : activeAgentRun ? presentation.label : activeLocalRun ? '等待结果' : pendingRun || isBusy ? '处理中…' : pausedAgent ? '先启用再执行' : unresolvedLocalRun ? '核对后重新运行' : item.executorKind === 'agent' ? '立即执行' : isReminder ? '立即提醒' : '立即运行'}</button>
               </div>
             </div>
             {dialog?.kind === 'history' && <AutomationHistory

@@ -134,6 +134,105 @@ fn daily_script_manual_request_writes_one_result_across_database_reopen() {
 }
 
 #[test]
+fn daily_script_reopen_records_the_miss_and_runs_the_current_occurrence_once() {
+    use super::{next_run_at, run_due_automations_impl, DAILY_OWNED_GRACE_SECONDS};
+
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("data.db");
+    let source = directory.path().join("scheduled.cjs");
+    let output = directory.path().join("runs.txt");
+    fs::write(
+        &source,
+        "require('node:fs').appendFileSync(process.argv[2], 'ran\\n'); console.log('saved');",
+    )
+    .unwrap();
+    let open_state = || {
+        let state = crate::tests::test_app_state();
+        let connection = crate::db::init(&database).unwrap();
+        crate::db::migrate(&connection).unwrap();
+        *state.db.lock().unwrap() = connection;
+        state
+    };
+    let state = open_state();
+    state
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT OR REPLACE INTO settings(key,value,updated_at) VALUES ('work_directory',?1,1)",
+            [directory.path().to_string_lossy().as_ref()],
+        )
+        .unwrap();
+    let time = "每天 09:00";
+    let automation = create_automation_impl(
+        &state,
+        "Scheduled script".into(),
+        String::new(),
+        "schedule".into(),
+        time.into(),
+        String::new(),
+        Some("script".into()),
+        None,
+        Some(source.to_string_lossy().into_owned()),
+        Some(vec![output.to_string_lossy().into_owned()]),
+        None,
+        Some(30),
+    )
+    .unwrap();
+    let missed = automation.next_run_at.unwrap();
+    let due = next_run_at("schedule", time, missed).unwrap();
+    assert_eq!(run_due_automations_impl(&state, missed - 1).unwrap(), 0);
+    assert!(!output.exists());
+    drop(state);
+
+    // The host is unavailable through the first slot and starts observing
+    // time again just before the next day's grace period ends. Two scans can
+    // contend for the same SQLite schedule, but only one child may run.
+    let now = due + DAILY_OWNED_GRACE_SECONDS - 60;
+    let first = open_state();
+    let second = open_state();
+    let barrier = std::sync::Barrier::new(2);
+    let count = thread::scope(|scope| {
+        let a = scope.spawn(|| {
+            barrier.wait();
+            run_due_automations_impl(&first, now).unwrap()
+        });
+        let b = scope.spawn(|| {
+            barrier.wait();
+            run_due_automations_impl(&second, now).unwrap()
+        });
+        a.join().unwrap() + b.join().unwrap()
+    });
+    assert_eq!(count, 2);
+    assert_eq!(fs::read_to_string(&output).unwrap(), "ran\n");
+    drop(first);
+    drop(second);
+
+    let reopened = open_state();
+    assert_eq!(run_due_automations_impl(&reopened, now + 1).unwrap(), 0);
+    assert_eq!(fs::read_to_string(&output).unwrap(), "ran\n");
+    let mut runs = get_automation_runs_impl(&reopened, &automation.id).unwrap();
+    runs.sort_by_key(|run| run.scheduled_at);
+    let [previous, current] = runs.as_slice() else {
+        panic!("expected two different occurrences")
+    };
+    assert_eq!(
+        (previous.scheduled_at, previous.status.as_str()),
+        (Some(missed), "missed")
+    );
+    assert_eq!(
+        (current.scheduled_at, current.status.as_str()),
+        (Some(due), "completed")
+    );
+    assert_eq!(current.exit_code, Some(0));
+    assert_eq!(current.output, "saved");
+    assert_eq!(
+        get_automations_impl(&reopened).unwrap()[0].next_run_at,
+        next_run_at("schedule", time, now)
+    );
+}
+
+#[test]
 fn script_exit_and_stream_identity_are_preserved() {
     // Closing stderr before stdout used to make the anonymous mpsc messages
     // switch their labels depending on reader completion order.

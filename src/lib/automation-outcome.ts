@@ -9,6 +9,14 @@ type AutomationOutcome = {
   workspaceAction?: WorkspaceAction;
 };
 
+/** A newer missed slot can take precedence over retained, settled evidence. */
+export function shouldPrioritizeMissedSlot(
+  lastMissedAt: number | null | undefined,
+  state?: AutomationOutcome['state'],
+): boolean {
+  return lastMissedAt != null && state !== 'pending' && state !== 'attention';
+}
+
 export function automationOutcome(executorKind: string, run: AutomationRunSummary): AutomationOutcome {
   const maa = executorKind === 'maa';
   const local = maa || executorKind === 'script';

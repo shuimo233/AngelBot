@@ -1,5 +1,5 @@
 import { useId, useState } from 'react';
-import { automationExitCode, automationOutcome, delayedReminderPlannedAt } from '$lib/automation-outcome';
+import { automationExitCode, automationOutcome, delayedReminderPlannedAt, shouldPrioritizeMissedSlot } from '$lib/automation-outcome';
 import type { WorkspaceAutomationStatus } from '$lib/commands/automation';
 import { useNavigationStore } from '$stores/navigation';
 import { useWorkspaceAutomationOverview } from '$stores/workspaceAutomationOverview';
@@ -78,10 +78,13 @@ function resultFor(item: WorkspaceAutomationStatus) {
     && (!run || item.lastSkippedAt >= run.startedAt) ? item.lastSkippedAt : null;
   const missedAt = isValidTimestamp(item.lastMissedAt) ? item.lastMissedAt : null;
   const plannedAt = run && delayedReminderPlannedAt(item.executorKind, run);
+  const recorded = run ? automationOutcome(item.executorKind, run) : null;
+  const missedIsLatest = shouldPrioritizeMissedSlot(missedAt, recorded?.state);
   return {
     item, run, skippedAt, missedAt, plannedAt,
     timestamp: Math.max(run?.startedAt ?? 0, skippedAt ?? 0, missedAt ?? 0),
-    outcome: run ? automationOutcome(item.executorKind, run) : null,
+    outcome: missedIsLatest ? null : recorded,
+    previousResult: missedIsLatest ? recorded?.label : undefined,
   };
 }
 
@@ -179,7 +182,7 @@ function WorkspaceRemindersContent({ workspaceId, compact = false }: WorkspaceRe
             <section className="workspace-reminders-section" aria-label="运行结果">
               <h4>运行结果</h4>
               <ul className="messages-empty-list workspace-reminders-list workspace-reminders-results">
-                {results.slice(0, MAX_REMINDERS).map(({ item, run, outcome, skippedAt, missedAt, plannedAt }) => (
+                {results.slice(0, MAX_REMINDERS).map(({ item, run, outcome, skippedAt, missedAt, plannedAt, previousResult }) => (
                   <li key={item.id}>
                     <span className="messages-empty-item-name" title={item.title}>{item.title}</span>
                     <div className="workspace-reminders-result-detail">
@@ -194,7 +197,10 @@ function WorkspaceRemindersContent({ workspaceId, compact = false }: WorkspaceRe
                       {skippedAt && <p className="workspace-reminders-note">
                         {run ? '另有一次未启动' : '未启动'} · {displayTime(skippedAt, now)}
                       </p>}
-                      {missedAt && <p className="workspace-reminders-note">已错过 · 原定 {displayTime(missedAt, now)}</p>}
+                      {missedAt && <p className={outcome ? 'workspace-reminders-note' : 'messages-empty-item-meta'}>已错过 · 原定 {displayTime(missedAt, now)}</p>}
+                      {previousResult && run && isValidTimestamp(run.startedAt) && <p className="workspace-reminders-note">
+                        上次执行 · {previousResult} · {displayTime(run.startedAt, now)}
+                      </p>}
                     </div>
                     <Button size="small" onClick={() => {
                       setShowDetails(false);

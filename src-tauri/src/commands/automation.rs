@@ -2089,17 +2089,26 @@ fn claim_due_automations(
         let id = automation.id.clone();
         let token = format!("automation_{}", Uuid::new_v4().simple());
         if is_owned_executor(&automation.executor_kind) {
-            let consumed =
+            let disposition =
                 script_admission::consume_unrunnable_due_in_tx(&transaction, &automation, now)?;
             // A script batch candidate is not an execution lease. Its receipt
             // is reserved immediately before execution, not behind earlier
             // slow items. Already-running overlap is consumed during this scan.
-            claims.push(ScheduledAutomationClaim {
-                id,
-                token,
+            let candidate = |due_at, consumed| ScheduledAutomationClaim {
+                id: id.clone(),
+                token: token.clone(),
                 due_at,
                 consumed,
-            });
+            };
+            match disposition {
+                script_admission::DueDisposition::Eligible => claims.push(candidate(due_at, false)),
+                script_admission::DueDisposition::Consumed { next_due_at } => {
+                    claims.push(candidate(due_at, true));
+                    if let Some(next) = next_due_at {
+                        claims.push(candidate(next, false));
+                    }
+                }
+            }
             continue;
         }
         let changed = transaction

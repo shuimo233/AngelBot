@@ -2026,6 +2026,105 @@ describe('ChatArea', () => {
     expect(calls).not.toContain('continue_agent_task');
   });
 
+  it('uses the final receipt for recovery after reopening a conversation with a replayed unknown result', async () => {
+    const session = makeSession('reopened-result-recovery', 'Recovery');
+    const task: Message = {
+      id: 'interrupted-after-write', sessionId: session.id, role: 'assistant', createdAt: 1,
+      content: '模型在写入后中断。',
+      toolCalls: [{ id: 'write', name: 'write_file', arguments: '{"path":"summary.txt"}' }],
+      toolResults: [
+        { callId: 'write', toolName: 'write_file', success: false, confirmationStatus: 'approved',
+          output: 'Error: {"code":"RESULT_UNKNOWN"}' },
+        { callId: 'write', toolName: 'write_file', success: true, confirmationStatus: 'approved',
+          output: '已确认写入 summary.txt' },
+      ],
+      taskRun: { id: 'interrupted-after-write', goal: '写入清单', status: 'provider_unavailable',
+        plan: [], confirmationState: 'none', resumable: true, stepCount: 1, completedStepCount: 1 },
+    };
+    const completed: Message = {
+      id: 'recovered-result', sessionId: session.id, parentId: task.id, role: 'assistant',
+      content: '已核对清单。', createdAt: 2,
+    };
+    let saved = [task];
+    const continueTask = vi.fn();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const { cmd, args } = JSON.parse(String(init?.body));
+      if (cmd === 'continue_agent_task') {
+        continueTask(args.req);
+        saved = [task, completed];
+      }
+      const data = cmd === 'get_messages' ? saved : cmd === 'continue_agent_task' ? completed : [];
+      return new Response(JSON.stringify({ ok: true, data }));
+    });
+    useSessionsStore.setState({ sessions: [session], activeSessionId: session.id, activeSession: session });
+    const view = render(<ChatArea />);
+    await screen.findByRole('region', { name: '任务恢复' });
+    view.unmount();
+    render(<ChatArea />);
+    const recovery = await screen.findByRole('region', { name: '任务恢复' });
+    expect(recovery).toHaveTextContent('模型连接不可用');
+    expect(recovery).toHaveTextContent('最近成功 · 写入文件 · summary.txt');
+    expect(screen.queryByText('结果待核对')).not.toBeInTheDocument();
+    await userEvent.click(within(recovery).getByRole('button', { name: '继续任务' }));
+    expect(await screen.findByText(completed.content)).toBeInTheDocument();
+    expect(continueTask).toHaveBeenCalledTimes(1);
+    expect(continueTask).toHaveBeenCalledWith(expect.objectContaining({
+      sessionId: session.id, messageId: task.id,
+    }));
+    expect(screen.queryByRole('region', { name: '任务恢复' })).not.toBeInTheDocument();
+  });
+
+  it.each([false, true])('keeps the current task action reachable while reading history (result needs review: %s)', async (unknown) => {
+    const session = makeSession('recovery-navigation', 'Recovery');
+    const older = Array.from({ length: 100 }, (_, index): Message => ({
+      id: `recovery-history-${index}`, sessionId: session.id, role: 'user',
+      content: `历史消息 ${index}`, createdAt: index,
+    }));
+    const task: Message = {
+      id: 'recoverable-latest', sessionId: session.id, role: 'assistant', content: '模型暂时不可用。', createdAt: 101,
+      taskRun: { id: 'recoverable-latest', goal: '读取记录', status: 'provider_unavailable',
+        plan: [], confirmationState: 'none', resumable: true, stepCount: 2, completedStepCount: 1 },
+      ...(unknown ? {
+        toolCalls: [{ id: 'write', name: 'write_file', arguments: '{"path":"summary.txt"}' }],
+        toolResults: [{ callId: 'write', toolName: 'write_file', success: false,
+          output: 'Error: {"code":"RESULT_UNKNOWN"}' }],
+      } : {}),
+    };
+    const cardName = unknown ? '核对操作结果' : '任务恢复';
+    const openCard = unknown ? '查看待核对结果' : '查看任务恢复';
+    const onOpenWorkbenchView = vi.fn();
+    vi.spyOn(messageCommands, 'getMessages').mockResolvedValue([...older, task]);
+    const changeVisibility = vi.fn<(entries: Partial<IntersectionObserverEntry>[]) => void>();
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: typeof changeVisibility) { changeVisibility.mockImplementation(callback); }
+      observe() {}
+      disconnect() {}
+    });
+    useSessionsStore.setState({ sessions: [session], activeSessionId: session.id, activeSession: session });
+    try {
+      const view = render(<ChatArea onOpenWorkbenchView={onOpenWorkbenchView} />);
+      const recovery = await screen.findByRole('region', { name: cardName });
+      expect(screen.queryByRole('button', { name: openCard })).not.toBeInTheDocument();
+      act(() => changeVisibility([{ target: recovery, isIntersecting: false }]));
+      await userEvent.click(screen.getByRole('button', { name: openCard }));
+      expect(recovery).toHaveFocus();
+      act(() => changeVisibility([{ target: recovery, isIntersecting: true }]));
+      expect(screen.queryByRole('button', { name: openCard })).not.toBeInTheDocument();
+
+      view.rerender(<ChatArea onOpenWorkbenchView={onOpenWorkbenchView}
+        replyTarget={{ sessionId: session.id, workspaceId: 'project', messageId: older[1].id }} />);
+      await screen.findByText(older[1].content);
+      expect(screen.queryByRole('region', { name: cardName })).not.toBeInTheDocument();
+      await userEvent.click(screen.getByRole('button', { name: openCard }));
+      const restored = await screen.findByRole('region', { name: cardName });
+      expect(restored).toHaveFocus();
+      expect(within(restored).getByRole('button', { name: unknown ? '核对目标文件' : '继续任务' })).toBeEnabled();
+      expect(vi.mocked(fetch).mock.calls.some(([, init]) => /continue_agent_task|send_message/.test(String(init?.body)))).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it.each([
     ['Error: {"code":"RESULT_UNKNOWN","message":"Inspect the target"}', true],
     ['The command printed the literal RESULT_UNKNOWN and exited with an error', false],

@@ -539,13 +539,71 @@ describe('AutomationPage', () => {
     getAutomationRunsMock.mockResolvedValue([missed]);
     getHistoryMock.mockResolvedValue([missed]);
     render(<AutomationPage />);
-    expect(await screen.findByText(/^已错过 · 原定/)).toBeVisible();
+    expect(await screen.findByText(/^原定/)).toBeVisible();
+    expect(screen.getByText('尚无执行结果')).toBeVisible();
     expect(screen.queryByText('未启动')).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '现有脚本 查看运行记录' }));
     const history = screen.getByRole('dialog', { name: '现有脚本 · 运行记录与输出' });
     expect(await within(history).findByText(/记录于/)).toBeVisible();
     expect(within(history).getByText(/^原定/)).toHaveTextContent(new Date(missed.scheduledAt * 1000).toLocaleString());
     expect(runAutomationNowMock).not.toHaveBeenCalled();
+  });
+
+  it('makes the latest missed slot visible ahead of an older execution and preserves a running receipt', async () => {
+    const user = userEvent.setup();
+    const lastMissedAt = 1_799_996_400;
+    const earlier = { id: 'prior-run', status: 'completed', summary: '脚本退出', exitCode: 0, startedAt: lastMissedAt - 3600, notificationStatus: 'unavailable' as const };
+    const item = { ...scriptAutomation, lastMissedAt, lastSkippedAt: null };
+    getDashboardMock.mockResolvedValue({ items: [{ ...item, latestRun: earlier }], acceptedRequests: [] });
+    const { container } = render(<AutomationPage />);
+    const previous = await screen.findByText('上次执行');
+    const state = within(screen.getByText('已错过').parentElement!);
+    const original = state.getByText(/^原定/);
+    expect(original).toBeVisible();
+    expect(original.compareDocumentPosition(previous) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(previous.nextElementSibling).toHaveTextContent(/脚本已结束.*退出码 0/);
+    expect(within(previous.parentElement!).getByText('无法请求结果通知。')).toBeVisible();
+    expect(screen.getByRole('button', { name: '立即运行' })).toBeEnabled();
+
+    getDashboardMock.mockResolvedValue({ items: [{ ...item, latestRun: {
+      id: 'active-run', status: 'running', summary: '已登记本次脚本', startedAt: lastMissedAt - 30, stopControl: 'available',
+    } }], acceptedRequests: [] });
+    await user.click(screen.getByRole('button', { name: '刷新' }));
+    expect(await screen.findByText('已登记本次脚本')).toBeVisible();
+    expect(container.querySelector('.automation-status')).toHaveTextContent('已登记，等待结果');
+    expect(screen.getByText(/^已错过 · 原定/)).toBeVisible();
+    expect(screen.getByRole('button', { name: '停止本次执行' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '等待结果' })).toBeDisabled();
+    expect(runAutomationNowMock).not.toHaveBeenCalled();
+  });
+
+  it('does not offer the prior Agent result as the missed occurrence action', async () => {
+    const item = { ...agentAutomation, triggerKind: 'schedule', triggerValue: '每天 09:00', enabled: true };
+    getDashboardMock.mockResolvedValue({ items: [{
+      ...item, lastSkippedAt: null, lastMissedAt: 1_799_996_400,
+      latestRun: { id: 'older-receipt', status: 'completed', summary: '上次完成', startedAt: 1_799_996_300 },
+    }], acceptedRequests: [] });
+    render(<AutomationPage />);
+    expect(await screen.findByText('已错过')).toBeVisible();
+    expect(screen.getByText('上次执行').nextElementSibling).toHaveTextContent('已完成');
+    expect(screen.queryByRole('button', { name: /查看结果/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '整理待办 查看运行记录' })).toBeEnabled();
+  });
+
+  it.each([
+    ['requested', '已请求结果通知，送达未知。'],
+    ['muted', '结果通知已关闭。'],
+    ['unavailable', '无法请求结果通知。'],
+    ['unconfirmed', '结果通知请求未确认。'],
+  ] as const)('keeps the %s notification receipt separate from completion', async (notificationStatus, notice) => {
+    getDashboardMock.mockResolvedValue({ items: [{
+      ...scriptAutomation, lastSkippedAt: null,
+      latestRun: { id: 'completed-run', status: 'completed', summary: '脚本退出码为 0', exitCode: 0, startedAt: 1, notificationStatus },
+    }], acceptedRequests: [] });
+    const { container } = render(<AutomationPage />);
+    expect(await screen.findByText(notice)).toBeVisible();
+    expect(container.querySelector('.automation-status')).toHaveTextContent('脚本已结束');
+    expect(screen.getByText('业务结果待核对。')).toBeVisible();
   });
 
   it('previews and creates a script only with the canonical daily schedule', async () => {
