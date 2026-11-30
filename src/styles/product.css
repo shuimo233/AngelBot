@@ -485,6 +485,12 @@ body,
   .composer-textarea { min-height: 36px; }
   .messages-empty-starters { margin-block-start: var(--ui-space-2); }
 
+  /* Let the scrollable attachment preview take the remaining height after
+     the status notice, draft and send controls have been laid out. */
+  .chat-main > .composer:has(.composer-files-strip) { max-height: 100%; }
+  .composer-input-root:has(.composer-files-strip) { display: grid; min-height: 0; }
+  .composer-bar:has(.composer-files-strip) { min-height: 0; }
+
   .composer-files-strip {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
