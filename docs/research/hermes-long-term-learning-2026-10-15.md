@@ -44,7 +44,17 @@ Hermes 的“自我优化”不是自动修改核心程序或在线训练模型�
 
 官方有确定性测试检查复盘 scope、输入预算、缓存/会话隔离、记忆/技能操作。例如 `test_skill_only_review_omits_memory_tool` 和 `test_review_input_budget_stops_tool_loop_before_next_provider_call`。这些证明机制有回归约束，**不证明生成的每条经验正确，不证明相似真实任务成功率提高**。本次检查的上述链条中，未发现“自动做业务效果 A/B 验证，通过后才晋级技能”的通用机制；不要把自行复盘当成质量评估器。[scope 测试](https://github.com/NousResearch/hermes-agent/blob/300228d24c593f779055204753921fbe9a2163c5/tests/agent/test_background_review_memory_scope.py)、[预算测试](https://github.com/NousResearch/hermes-agent/blob/300228d24c593f779055204753921fbe9a2163c5/tests/agent/test_background_review_input_budget.py)、[记忆测试](https://github.com/NousResearch/hermes-agent/blob/300228d24c593f779055204753921fbe9a2163c5/tests/tools/test_memory_tool.py)
 
-## 4. AngelBot 应先复用的三件事
+## 4. 基础人格与相处偏好
+
+2026-11-25 补充对照三种公开实现。取样是文档和源码阅读，效果需要同题测试。
+
+- Hermes 用 `SOUL.md` 描述助手身份和语气，用 `USER.md` 保存用户偏好。新会话加载档案快照。工具写入后才形成持久记录，后台修改或删除既有条目可以进入待审。[人格配置](https://hermes-agent.nousresearch.com/docs/user-guide/features/personality) · [记忆文档](https://hermes-agent.nousresearch.com/docs/user-guide/features/memory)
+- Letta V1 的 `persona` 和 `human` 记忆块可分别控制写权限。基础人格块可设为只读，用户偏好块可由模型更新。[Memory blocks](https://docs.letta.com/v1-sdk/memory/memory-blocks/)
+- LangMem 的档案更新示例会把已有档案和新消息一起交给记忆管理器。宿主决定调用时机、何时将新档案带入对话，以及用户怎样撤销。[用户档案更新](https://langchain-ai.github.io/langmem/guides/manage_user_profile/) · [记忆管理器](https://langchain-ai.github.io/langmem/reference/memory/)
+
+AngelBot 由用户设定基础人格。从对话学习的内容保留原话、情境以及明确偏好或观察记录的来源。临时要求当轮生效。使用未参与提示调整的场景检验临时例外、长期偏好、不同场景、后来更正和撤回，并分别记录模型看到的证据和最后的回答。已有「找回更正仍答旧值」和「首轮带入更正且答对」两例，主题和推理强度不同，无法用来比较两种组装方式的准确率。[偏好实现](../../src-tauri/src/agent/support/adaptive_constraints.rs) · [当前路线图](../current-roadmap.md)
+
+## 5. AngelBot 应先复用的三件事
 
 以下是针对 AngelBot 的工程建议，不是 Hermes 已实现能力的额外声明。
 

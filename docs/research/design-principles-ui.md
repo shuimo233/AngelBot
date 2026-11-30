@@ -113,6 +113,16 @@ Windows 将运动描述为 reactive、direct、context appropriate，用于反�
 - 面板展开、文件预览切换、任务进入/退出可以用方向一致的过渡来维持连续性；不使用视差、大幅缩放或无任务意义的装饰动画。
 - 在 `prefers-reduced-motion: reduce` 下移除位移、缩放、视差和自动滚动平滑过渡；保留即时状态变化或极短淡入。自动开始且超过 5 秒的移动/闪烁/滚动内容必须能暂停、停止或隐藏，除非是必要活动。[W3C：SC 2.2.2 Pause, Stop, Hide](https://www.w3.org/WAI/WCAG22/Understanding/pause-stop-hide.html)
 
+## 提示、首用与恢复
+
+2026-11-25 对照了 Carbon、Fluent 2 与 Spectrum 的交互规范和 React 实现。
+
+- **在用户能解决问题的地方提示。** 对话发送位置的选择留在草稿旁。连接失败、任务中断和已保存的回执随对应任务展示。能力降级集中在运行状态面板，影响当前草稿、任务或日程的阻碍就地显示。普通状态用 `status`，紧急消息按实际影响选择播报优先级。Fluent 的 `MessageBar` 对非 `info` 消息默认立即播报，采用类似组件时要显式核对这一行为。[Carbon 通知](https://www.carbondesignsystem.com/building-blocks/core/components/notification/guidelines) · [Fluent 2 Message bar](https://fluent2.microsoft.design/components/web/react/core/messagebar/usage) · [Fluent 实现](https://github.com/microsoft/fluentui/blob/master/packages/react-components/react-message-bar/library/src/components/MessageBar/useMessageBar.ts)
+- **首用区优先显示眼下能做的一件事。** 模型未连接时，在输入区提供「连接模型」，同时允许先写草稿。连接后，再按内容为空、筛选无结果或配置缺失等原因提供对应的下一步。已有草稿时，把空间让给输入和发送位置。[Carbon 空态](https://www.carbondesignsystem.com/building-blocks/core/patterns/empty-states) · [Spectrum 首用文案](https://spectrum.adobe.com/page/writing-for-onboarding/) · [首用旅程](../../e2e/specs/first-run.e2e.mjs)
+- **表单内给出清楚的恢复路径。** 字段保持可见标签，字段错误与输入关联，连接或保存失败靠近发起动作。复核首个无效字段或错误摘要的焦点，以及对话框关闭后的焦点恢复。Spectrum 表单会默认聚焦首个无效字段，而 `InlineAlert` 由显式 `autoFocus` 决定是否移动焦点。[Spectrum 表单](https://react-spectrum.adobe.com/forms) · [表单焦点](https://react-spectrum.adobe.com/Form) · [InlineAlert 实现](https://github.com/adobe/react-spectrum/blob/main/packages/%40react-spectrum/s2/src/InlineAlert.tsx)
+
+Windows 隔离旅程使用脚本模型，验证了项目选择、返回草稿后恢复焦点，以及消息和附件只发送到所选项目一次。宽窄窗口和键盘操作另用模拟 IPC 验收。复验入口统一见功能图。[复验入口](../../e2e/feature-map.md)
+
 ## Windows 桌面交互验收清单
 
 - 所有关键路径可仅用键盘完成，焦点顺序与视觉阅读顺序一致；焦点永远可见，不被 sticky 区域或浮层遮住。[Microsoft：Windows app development best practices](https://learn.microsoft.com/en-us/windows/apps/get-started/best-practices)

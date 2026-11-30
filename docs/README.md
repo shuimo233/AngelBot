@@ -20,7 +20,7 @@
 ## 参考资料不跟随每轮开发更新
 
 - [固定验收归档](archive/implementation-evidence-2026-10-17.md)：保留原路线图 3.6 起的失败、修复及验收记录，原编号不变；只读、不追加，不作为当前规则或下一步。
-- `research/`：按原日期保留一手资料与评估，不覆盖路线图。Windows 平台与连接服务决策分别并入既有 [平台依据](research/windows-daily-use-capabilities.md)、[连接依据](research/connected-services-windows.md)，不另开决策票据。
+- `research/` 保留一手资料和评估。查界面层级、首用提示和错误恢复用 [前端设计原则](research/design-principles-ui.md#提示首用与恢复)，查基础人格与相处偏好的实现取舍用 [长期学习调研](research/hermes-long-term-learning-2026-10-15.md#4-基础人格与相处偏好)。平台与连接服务分别见 [平台依据](research/windows-daily-use-capabilities.md) 和 [连接依据](research/connected-services-windows.md)。
 - 其他被忽略的本地历史设计、`issues/` 和 `archive/historical/` 不作为当前规范，也不应为了整理文档强制加入 Git。
 - 本机原有 50 份散落设计／审计／研究和旧工程规则已收敛到 `archive/local-design-notes-2026-10-17.zip`；它仅是本机备份，不随仓库发布、不参与日常文档读取。原文相对路径与 SHA256 清单随包保存，可按需恢复。仍适用的通用 IPC／迁移／工具／回归准则已并入 [AGENTS.md](../AGENTS.md)，过时的强制测试配额和旧架构状态不再维护。
 

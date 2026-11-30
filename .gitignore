@@ -78,8 +78,6 @@ docs/research/*
 !docs/research/billion-context-cache-2026-11-13.md
 !docs/research/agent-architecture-reuse.md
 !docs/research/companion-evaluation-minimal.md
-!docs/research/interaction-guidance-2026-11-25.md
-!docs/research/persona-feedback-learning-2026-11-25.md
 /issues/
 /tools/
 # Keep the repository's verification guidance available to every coding agent.
