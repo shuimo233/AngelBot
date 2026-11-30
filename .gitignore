@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 dist/
 src-tauri/target/
+/src-tauri/worktrees/
 src-tauri/target-crt-static-probe/
 src-tauri/tauri.release.conf.json
 src-tauri/*.obj
@@ -47,6 +48,11 @@ docs/*
 !docs/current-roadmap.md
 !docs/design-philosophy.md
 !docs/desktop-beta-checklist.md
+!docs/images/
+docs/images/*
+!docs/images/preview-0.2.0-appearance.jpg
+!docs/images/preview-0.2.0-conversation.jpg
+!docs/images/preview-0.2.0-projects.jpg
 !docs/architecture-decisions.md
 !docs/delegated-agent-framework-spec.md
 !docs/delegated-network-capability-spec.md
@@ -70,6 +76,10 @@ docs/research/*
 !docs/research/maa-local-routines-2026-10-08.md
 !docs/research/hermes-long-term-learning-2026-10-15.md
 !docs/research/billion-context-cache-2026-11-13.md
+!docs/research/agent-architecture-reuse.md
+!docs/research/companion-evaluation-minimal.md
+!docs/research/interaction-guidance-2026-11-25.md
+!docs/research/persona-feedback-learning-2026-11-25.md
 /issues/
 /tools/
 # Keep the repository's verification guidance available to every coding agent.
