@@ -1,13 +1,14 @@
-import { Component, Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, useCallback, type ErrorInfo, type ReactNode, type Ref } from 'react';
-import { useMessagesStore, type LiveBlock, type QueuedFollowUp } from '$stores/messages';
+import { Component, Fragment, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useCallback, type ErrorInfo, type ReactNode, type Ref } from 'react';
+import { changeFollowUps, useMessagesStore, type LiveBlock, type QueuedFollowUp } from '$stores/messages';
+import type { QueueAction } from '$lib/commands/composer-queue';
 import { useSessionsStore } from '$stores/sessions';
 import { projectCandidatesForMessage, useWorkspacesStore } from '$stores/workspaces';
 import { resolveWorkspaceIntent, type Workspace } from '$lib/commands/workspace';
 import { usePreferencesStore } from '$stores/preferences';
 import { useSettingsStore } from '$stores/settings';
 import { useAppearanceStore } from '$stores/appearance';
-import { ComposerInput, type ComposerInputHandle, type ComposerSendResult } from './Composer/ComposerInput';
-import { ChatEmptyState, ChatStarterPrompts } from './ChatEmptyState';
+import { ComposerInput, type ComposerInputHandle, type ComposerRouteDecision, type ComposerRouteProject, type ComposerSendResult } from './Composer/ComposerInput';
+import { ChatEmptyState, ChatKnowledgeSuggestion, ChatStarterPrompts } from './ChatEmptyState';
 import { AUTOMATIONS_UPDATED_EVENT } from '$lib/automation-events';
 import type { ChatReplyTarget } from '$lib/chat-reply-notification';
 import { ChatHeader } from './ChatHeader';
@@ -16,7 +17,7 @@ import { findTranscriptRow, messagePageBounds, TRANSCRIPT_PAGE_SIZE, useTranscri
 import { latestResultToReview, unknownResultCalls } from './ChatArea/pendingResultReview';
 import type { WorkspaceView } from './RightPanel';
 import { useThinkingEffortStore } from '$stores/thinkingEffort';
-import { resolveThinkingEffort } from '$lib/modelCapabilities';
+import { resolveConversationModelOptions, useConversationModelOptionsStore } from '$stores/conversationModelOptions';
 import { sendMessage, resolveAgentConfirmation, interruptAgent, pauseAgent, resumeAgent, submitSteeringMessage } from '$lib/commands';
 import { continueAgentTask, deleteMessage, editAndResendMessage, getMessagePage, searchConversationPage, type MessagePage, type ForegroundInteractionPayload } from '$lib/commands/message';
 import { getWorkspaceTaskUnderstanding, type TaskDecisionProjection } from '$lib/commands/task-understanding';
@@ -30,36 +31,28 @@ import {
   getDurableAgentRunEvents,
   subscribeAgentSessionEvents,
 } from '$lib/commands/agent-event';
-import type { Message, ToolCall, ToolResult, TextAttachment, TraitConfig } from '$types';
+import type { Message, ToolCall, ToolResult, TextAttachment } from '$types';
 import { TextAttachmentDetails } from './TextAttachmentDetails';
-import { cardDescription } from '$lib/tavern-card';
+import { personalityCardForModel } from '$lib/tavern-card';
 import { extractSecureWebSearchSetup } from '$lib/web-search-setup';
 import { WorkspaceActivityCapsule } from './WorkspaceActivityCapsule';
 import { TaskDecisionCard } from './TaskDecisionCard';
 import { RuntimeHealthNotice } from './RuntimeHealthNotice';
 import { UpdateNotice } from './UpdateNotice';
 import { ModelConfigurationNotice } from './ModelConfigurationNotice';
-import { formatModelSendError, getModelConfigReadiness, openModelSettings } from '$lib/model-config';
+import { formatModelSendError, getModelConfigReadiness, openCurrentModelConnection } from '$lib/model-config';
 import { getToolDisplayName, parseMcpToolIdentity } from '$lib/tool-display';
 import { desktopActionOperation, desktopConfirmationOperation, getToolConfirmationSummary, requiresDesktopActionPreview, requiresDesktopConfirmationPreview } from '$lib/tool-confirmation';
 import { isResultUnknown, toolActionReceipt } from '$lib/tool-action-result';
 import { DesktopActionApproval, type DesktopApprovalRecheck, type DesktopApprovalResolution } from './DesktopActionApproval';
 import { ToolActionApproval } from './ToolActionApproval';
+import { Button, Dialog } from '../ui';
 
 const TIMELINE_REPLAY_CONCURRENCY = 4;
 const RECENT_TIMELINE_LIMIT = 6;
 const EMPTY_FOLLOW_UPS: QueuedFollowUp[] = [];
 
 const isStopPending = (sessionId: string) => useMessagesStore.getState().stoppingSessions.has(sessionId);
-
-function updateFollowUps(sessionId: string, update: (items: QueuedFollowUp[]) => QueuedFollowUp[]) {
-  useMessagesStore.setState((state) => ({
-    queuedFollowUps: {
-      ...state.queuedFollowUps,
-      [sessionId]: update(state.queuedFollowUps[sessionId] ?? EMPTY_FOLLOW_UPS),
-    },
-  }));
-}
 
 function followUpsCanContinue(reply: Message) {
   return reply.role === 'assistant' && Boolean(reply.content.trim())
@@ -460,11 +453,15 @@ function hasSavedWebSearchSource(output: string | undefined): boolean {
   } catch { return false; }
 }
 
+function isAwaitingApproval(result: ToolResult) {
+  return result.confirmationStatus === 'pending'
+    || (!result.success && /^(?:Error: )?Confirmation required/.test(result.output ?? ''));
+}
+
 function taskRecoveryState(message: Message) {
   const results = [...authoritativeToolResultsByCallId(message.toolResults ?? []).values()];
   const unknown = results.some(isResultUnknown);
-  const awaitingApproval = results.some((result) =>
-    result.confirmationStatus === 'pending' || (!result.success && /^(?:Error: )?Confirmation required/.test(result.output ?? '')));
+  const awaitingApproval = results.some(isAwaitingApproval);
   const successful = results.filter((result) => result.success
     && !isInternalTool(result.toolName) && result.toolName !== 'agent_loop'
     && result.confirmationStatus !== 'rejected' && result.confirmationStatus !== 'pending' && result.confirmationStatus !== 'cancelled'
@@ -477,18 +474,43 @@ function taskRecoveryState(message: Message) {
       && successful.some(result => RESULTS_REPLY_SOURCES.has(result.toolName)
         || (result.toolName === 'web_search' && hasSavedWebSearchSource(result.output)))) action = 'resultsOnly';
   }
-  return { lastSuccess: successful.at(-1), unknown, action };
+  const canCheckWrittenFiles = run?.status === 'provider_unavailable' && run.confirmationState !== 'pending'
+    && action !== 'continue' && !unknown && !awaitingApproval
+    && successful.some(result => result.toolName === 'write_file' || result.toolName === 'edit_file');
+  return { lastSuccess: successful.at(-1), unknown, action, canCheckWrittenFiles };
 }
 
-function TaskRecoveryCard({ message, disabled, notice, onRecover, canLocateFiles, cardRef }: {
+function approvedWriteBeforeModelFailure(message: Message, messages: readonly Message[]): string | null {
+  if (!message.parentId || message.taskRun?.id !== message.id || message.taskRun.confirmationState === 'pending'
+    || (message.taskRun.status !== 'provider_unavailable' && !message.modelRequestFailed)) return null;
+  const index = messages.indexOf(message);
+  if (index < 1) return null;
+  const parent = latestConversationMessage(messages.slice(0, index), message.sessionId);
+  if (parent?.role !== 'assistant' || parent.id !== message.parentId || parent.taskRun?.id !== parent.id
+    || parent.taskRun.confirmationState !== 'approved') return null;
+
+  const parentResults = authoritativeToolResultsByCallId(parent.toolResults ?? []);
+  const currentResults = authoritativeToolResultsByCallId(message.toolResults ?? []);
+  if ([...parentResults.values(), ...currentResults.values()].some(result => isResultUnknown(result) || isAwaitingApproval(result))) return null;
+  const write = parent.toolCalls?.filter(call => call.name === 'write_file' || call.name === 'edit_file').at(-1);
+  if (write?.name !== 'write_file') return null;
+  const receipt = parentResults.get(write.id);
+  const latest = currentResults.get(write.id) ?? receipt;
+  if (![receipt, latest].every(result => result?.toolName === write.name && result.success
+    && result.confirmationStatus === 'approved' && result.verification?.matched !== false)) return null;
+  return workspaceFilePath(parseToolArguments(write).path);
+}
+
+function TaskRecoveryCard({ message, disabled, notice, onRecover, canLocateFiles, approvedWrite, cardRef }: {
   message: Message;
   disabled: boolean;
   notice?: string;
   onRecover: (action: TaskRecoveryAction) => void;
   canLocateFiles: boolean;
+  approvedWrite: string | null;
   cardRef: Ref<HTMLElement>;
 }) {
-  const { lastSuccess, unknown, action } = taskRecoveryState(message);
+  const { lastSuccess, unknown, action, canCheckWrittenFiles } = taskRecoveryState(message);
   const fileOperation = lastSuccess && ['read_file', 'write_file', 'edit_file'].includes(lastSuccess.toolName)
     ? message.toolCalls?.find((tool) => tool.id === lastSuccess.callId && tool.name === lastSuccess.toolName)
     : undefined;
@@ -498,6 +520,8 @@ function TaskRecoveryCard({ message, disabled, notice, onRecover, canLocateFiles
   const lastFilePath = canLocateFiles ? workspaceFilePath(path) : null;
   const lastFileLabel = lastFile.length > 120 ? `${lastFile.slice(0, 120)}…` : lastFile;
   const showLastFileLink = lastFilePath && !files.some(file => workspaceFilePath(file) === lastFilePath);
+  const inheritedFile = approvedWrite && approvedWrite !== workspaceFilePath(path)
+    && !files.some(file => workspaceFilePath(file) === approvedWrite) ? approvedWrite : null;
 
   return (
     <section className="task-recovery-card" aria-label="任务恢复" tabIndex={-1} ref={cardRef}>
@@ -507,13 +531,15 @@ function TaskRecoveryCard({ message, disabled, notice, onRecover, canLocateFiles
           {action === 'resultsOnly' ? '用已有结果回答' : '继续任务'}
         </button>}
         {(message.taskRun?.status === 'provider_unavailable' || message.modelRequestFailed) && (
-          <button type="button" onClick={openModelSettings}>检查模型连接</button>
+          <button type="button" onClick={openCurrentModelConnection}>检查模型连接</button>
         )}
       </div>
       {lastSuccess && <p>
         最近成功 · {getToolDisplayName(lastSuccess.toolName)}
         {lastFile && <> · {showLastFileLink ? <WorkspaceFileLink path={lastFilePath}>{lastFileLabel}</WorkspaceFileLink> : lastFileLabel}</>}
       </p>}
+      {inheritedFile && <p>中断前已写入 · {canLocateFiles
+        ? <WorkspaceFileLink path={inheritedFile}>{inheritedFile}</WorkspaceFileLink> : inheritedFile}</p>}
       {files.length > 0 && <ul aria-label="本轮已修改的文件">
         {files.map((path) => {
           const relativePath = workspaceFilePath(path);
@@ -527,6 +553,7 @@ function TaskRecoveryCard({ message, disabled, notice, onRecover, canLocateFiles
         })}
       </ul>}
       {unknown && <p>请先核对实际结果。</p>}
+      {canCheckWrittenFiles && <p>连接恢复后，发「继续」即可核对已写文件，接着处理剩余事项。</p>}
       {notice && <p role="alert">{notice}</p>}
     </section>
   );
@@ -599,12 +626,8 @@ function getStepStatusLabel(needsApproval: boolean, success: boolean | undefined
  * AgentRunSteps — integrated tool call display for desktop UX.
  *
  * Design goals:
- * - Tools are NOT shown as a separate "execution record" panel.
- * - Instead, completed tools appear as compact inline badges in the message flow.
- * - Confirmation-required tools show an inline card with approve/reject buttons.
- * - Failed tools show a simple error hint (no "continue from this step" button).
- * - Technical details (arguments, output) are hidden by default — accessible via
- *   "查看技术详情" button that expands the full step list.
+ * - Important states and approval controls stay in the message flow.
+ * - The execution record opens separately so the reply does not move.
  */
 const AgentRunSteps = ({
   toolCalls = [],
@@ -673,10 +696,10 @@ const AgentRunSteps = ({
 
   // Unknown results and outstanding approvals still take precedence over
   // a completed task. Known failed receipts stay available as history.
-  const [summaryStatus, summaryText] = hasUnknownActionResult && reviewShown ? ['details', '查看执行记录']
+  const [summaryStatus, summaryText] = hasUnknownActionResult && reviewShown ? ['details', '操作待核对']
     : hasUnknownActionResult ? ['unknown', '有操作结果待核对']
     : hasPendingConfirmation ? ['needs_approval', '等待确认']
-    : hasFailure ? (taskCompleted ? ['completed', '任务已完成 · 查看执行记录'] : ['failed', '有步骤失败'])
+    : hasFailure ? (taskCompleted ? ['completed', '任务已完成'] : ['failed', '有步骤失败'])
     : hasRejection ? ['cancelled', '已按你的决定取消操作']
     : ['running', `${completedCount}/${safeToolCalls.length} 已完成`];
 
@@ -703,7 +726,7 @@ const AgentRunSteps = ({
           const needsDesktopPreview = requiresDesktopConfirmationPreview(tool.name, tool.arguments);
 
           return (
-            <div key={tool.id} className={`agent-run-badge-row agent-run-badge-row--${status}`}>
+            <div key={tool.id} className={`agent-run-badge-row agent-run-badge-row--${status}`} data-approval-call={tool.id} tabIndex={-1}>
               <span className={`agent-inline-badge agent-inline-badge--${status}`}>
                 <InlineStatusIcon status={status} />
                 <span>{getStepVerb(tool.name)}</span>
@@ -735,24 +758,19 @@ const AgentRunSteps = ({
       </div>
       )}
 
-      {/* Show summary + toggle only when there's something to report */}
-      {(
-        <button
-          type="button"
-          className={`agent-run-disclosure agent-run-disclosure--${summaryStatus}`}
-          aria-expanded={detailsOpen}
-          onClick={() => setDetailsOpen((v) => !v)}
-        >
-          <span className="agent-run-disclosure-chevron" aria-hidden="true">
-            {detailsOpen ? '▾' : '▸'}
-          </span>
-          <span className="agent-run-disclosure-title">{summaryText}</span>
-          <span className="agent-run-disclosure-count">{safeToolCalls.length} 项调用</span>
-        </button>
-      )}
+      <button
+        type="button"
+        className={`agent-run-disclosure agent-run-disclosure--${summaryStatus}`}
+        aria-haspopup="dialog"
+        aria-expanded={detailsOpen}
+        onClick={() => setDetailsOpen(true)}
+      >
+        <span className="agent-run-disclosure-title">{summaryText}</span>
+        <span className="agent-run-disclosure-count">{safeToolCalls.length} 项</span>
+        <span className="agent-run-disclosure-action">查看执行记录</span>
+      </button>
 
-      {/* Expanded technical details */}
-      {detailsOpen && (
+      <Dialog className="agent-run-dialog agent-run-integrated" open={detailsOpen} title="执行记录" onClose={() => setDetailsOpen(false)}>
         <ol className="agent-step-list">
           {safeToolCalls.map((tool) => {
             const result = resultMap.get(tool.id);
@@ -792,7 +810,10 @@ const AgentRunSteps = ({
             );
           })}
         </ol>
-      )}
+        <div className="agent-run-dialog-footer">
+          <Button variant="ghost" size="small" onClick={() => setDetailsOpen(false)}>关闭</Button>
+        </div>
+      </Dialog>
     </div>
   );
 };
@@ -902,19 +923,24 @@ function HistoricalRunDetails({ message, onLoad }: {
   const blocks = message.timelineBlocks ?? (loadedCurrent ? loaded.result.timelineBlocks : undefined);
   const steps = blocks?.filter((block): block is Extract<LiveBlock, { kind: 'tool_call' }> =>
     block.kind === 'tool_call' && !isInternalTool(block.toolName) && block.toolName !== 'agent_loop');
-  return <details className="agent-run-integrated" onToggle={(event) => {
-    setOpen(event.currentTarget.open);
-    if (event.currentTarget.open && !blocks && !loadedCurrent && !loading) void load();
-  }}>
-    <summary className="agent-run-summary">查看运行过程</summary>
-    {open && (loading ? <p role="status">正在读取运行记录…</p>
-      : !blocks && !loadedCurrent ? <p><button type="button" onClick={() => void load()}>重新读取运行记录</button></p>
-        : steps?.length ? <ol aria-label="已记录的运行步骤">
-          {steps.map((step) => <li key={step.index}>{getToolDisplayName(step.toolName)} · {{
-            running: '结束状态未记录', completed: '完成', failed: '失败', needs_approval: '曾等待确认',
-          }[step.status]}</li>)}
-        </ol> : <p>没有可显示的运行步骤。</p>)}
-  </details>;
+  return <div className="agent-run-integrated">
+    <Button variant="ghost" size="small" className="agent-run-history-trigger" aria-haspopup="dialog" onClick={() => {
+      setOpen(true);
+      if (!blocks && !loadedCurrent && !loading) void load();
+    }}>查看运行过程</Button>
+    <Dialog className="agent-run-dialog" open={open} title="运行过程" onClose={() => setOpen(false)}>
+      {loading ? <p role="status">正在读取运行记录…</p>
+        : !blocks && !loadedCurrent ? <Button size="small" onClick={() => void load()}>重新读取运行记录</Button>
+          : steps?.length ? <ol aria-label="已记录的运行步骤">
+            {steps.map((step) => <li key={step.index}>{getToolDisplayName(step.toolName)} · {{
+              running: '结束状态未记录', completed: '完成', failed: '失败', needs_approval: '曾等待确认',
+            }[step.status]}</li>)}
+          </ol> : <p>没有可显示的运行步骤。</p>}
+      <div className="agent-run-dialog-footer">
+        <Button variant="ghost" size="small" onClick={() => setOpen(false)}>关闭</Button>
+      </div>
+    </Dialog>
+  </div>;
 }
 
 /** Hide only the empty shell of tool details that are already intentionally hidden. */
@@ -932,20 +958,6 @@ function isEmptySuccessfulToolTurn(message: Message): boolean {
 }
 
 // ─── Personality Mapping ──────────────────────────────────────────────────────
-
-function mapPersonalityTraits(tone: string, personality: string): TraitConfig {
-  const archetypeDefaults: Record<string, TraitConfig> = {
-    balanced:   { tone: 0, verbosity: 0, formality: 0, humor: 0, dependence: 0, intimacy: 0, patience: 0 },
-    cheerful:   { tone: -3, verbosity: 3, formality: 1, humor: 3, dependence: 2, intimacy: 2, patience: 2 },
-    serious:    { tone: 2, verbosity: -1, formality: -2, humor: -3, dependence: -2, intimacy: -2, patience: 1 },
-    cute:       { tone: -4, verbosity: 2, formality: 2, humor: 2, dependence: 3, intimacy: 3, patience: 3 },
-    cool:       { tone: 3, verbosity: -2, formality: -1, humor: 1, dependence: -2, intimacy: -2, patience: -1 },
-  };
-  const base = archetypeDefaults[personality] ?? archetypeDefaults.balanced;
-  const toneMap: Record<string, number> = { friendly: -2, neutral: 0, professional: 2, tsundere: 3, gentle: -4, energetic: -3 };
-  const toneOffset = toneMap[tone] ?? 0;
-  return { ...base, tone: toneOffset };
-}
 
 function mapPreferences(prefs: {
   communication: { preferredTone: string[]; dislikedWords: string[]; petPeeves: string[] };
@@ -965,21 +977,18 @@ function mapPreferences(prefs: {
   };
 }
 
-function currentForegroundInteraction(): ForegroundInteractionPayload {
+function currentForegroundInteraction(sessionId: string): ForegroundInteractionPayload {
   const { activeProfile: profile, activeApiConfig } = useSettingsStore.getState();
   const { effort, legacyEffort } = useThinkingEffortStore.getState();
+  const { conversations, defaultFastMode } = useConversationModelOptionsStore.getState();
+  const options = resolveConversationModelOptions(activeApiConfig, conversations[sessionId], { effort, legacyEffort, fastMode: defaultFastMode });
+  const { roleBackground, ...personality } = personalityCardForModel(profile);
   return {
-    personality: {
-      name: profile.name,
-      description: profile.characterCard
-        ? cardDescription({ name: profile.name, description: profile.bio, firstMes: profile.greeting, card: profile.characterCard })
-        : profile.bio,
-      greeting: profile.greeting,
-      traits: profile.traits ?? mapPersonalityTraits(profile.tone, profile.personality),
-      supplement: profile.personaNotes ?? '',
-    },
+    personality: { ...personality, description: roleBackground },
     preferences: mapPreferences(usePreferencesStore.getState().preferences),
-    thinkingEffort: resolveThinkingEffort(activeApiConfig, effort, legacyEffort),
+    thinkingEffort: options.thinkingEffort,
+    modelOverride: options.model?.id,
+    fastMode: options.fastMode,
   };
 }
 
@@ -1000,8 +1009,15 @@ type PauseAction = {
   error?: string;
 };
 
-export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen = false, replyTarget, unreadReply, onUnreadReplyVisible, onReplyNavigationFinished }: {
+export interface DelegationChatActions {
+  reveal(messageId: string, callId: string): void;
+  apply(sessionId: string, messageId: string, callId: string): Promise<void>;
+}
+
+export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, onOpenDelegation, delegationActions, workbenchOpen = false, replyTarget, unreadReply, onUnreadReplyVisible, onReplyNavigationFinished }: {
   onToggleWorkbench?: () => void;
+  delegationActions?: Ref<DelegationChatActions>;
+  onOpenDelegation?: (id: string) => void;
   onOpenWorkbenchView?: (view: WorkspaceView) => void;
   workbenchOpen?: boolean;
   replyTarget?: ChatReplyTarget | null;
@@ -1024,6 +1040,7 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
   const replyDeliveries = useMemo(() => session?.id ? completedReplyDeliveries(messages, session.id) : null, [messages, session?.id]);
   const recoveryMessage = latestMessage?.role === 'assistant'
     && TASK_RECOVERY_LABELS[latestMessage.taskRun?.status ?? ''] ? latestMessage : undefined;
+  const approvedWrite = recoveryMessage ? approvedWriteBeforeModelFailure(recoveryMessage, messages) : null;
   const [recoveryNotice, setRecoveryNotice] = useState<{ messageId: string; text: string } | null>(null);
   const checkedModelFailure = useRef<string | null>(null);
   useEffect(() => {
@@ -1071,15 +1088,12 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
   } | null>(null);
   const [routeVersion, setRouteVersion] = useState(0);
   const routingRequest = useRef<object | null>(null);
-  const routeChoice = useRef<{ sessionId: string; inputToken: object; workspaceId: string | null } | null>(null);
   const [routingBusy, setRoutingBusy] = useState(false);
-  const [routingDecision, setRoutingDecision] = useState<{ sessionId: string; inputToken: object; candidates: Workspace[]; error?: string } | null>(null);
-  const [routingSelection, setRoutingSelection] = useState<{ sessionId: string; inputToken: object; label: string } | null>(null);
   const [routeNotice, setRouteNotice] = useState<{ workspaceId: string; name: string; sourceWorkspaceId: string; error?: string } | null>(null);
   useEffect(() => {
-    routingRequest.current = null; routeChoice.current = null;
-    setRoutingBusy(false); setRoutingDecision(null); setRoutingSelection(null);
-  }, [session?.id]);
+    routingRequest.current = null;
+    setRoutingBusy(false);
+  }, [session?.id, activeWorkspaceId]);
   useEffect(() => () => {
     const pending = pendingProjectMessageRef.current;
     pendingProjectMessageRef.current = null;
@@ -1088,6 +1102,7 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
   }, []);
   const composerInputRef = useRef<ComposerInputHandle>(null);
   const [resolvingCallId, setResolvingCallId] = useState<string | null>(null);
+  const approvalInFlight = useRef<string | null>(null);
   const [isStreaming, setIsStreaming] = useState(false);
   const [historyAction, setHistoryAction] = useState<{
     sessionId: string; generation: number; pending: boolean; error?: boolean;
@@ -1112,6 +1127,23 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
   const dispatchingFollowUps = useRef(new Set<string>());
   const [dispatchingFollowUp, setDispatchingFollowUp] = useState<string | null>(null);
   const waitingFollowUps = queuedFollowUps.filter((item) => item.id !== dispatchingFollowUp);
+  const [queueError, setQueueError] = useState<{ sessionId: string; text: string } | null>(null);
+  const [editingFollowUp, setEditingFollowUp] = useState<{ id: string; text: string } | null>(null);
+  const addingFollowUp = useRef<{ sessionId: string; text: string; id: string } | null>(null);
+  const updateQueue = useCallback(async (sessionId: string, action: QueueAction) => {
+    try {
+      const items = await changeFollowUps(sessionId, action);
+      setQueueError((error) => error?.sessionId === sessionId ? null : error);
+      return items;
+    } catch (cause) {
+      setQueueError({ sessionId, text: cause instanceof Error ? cause.message : String(cause) });
+      return null;
+    }
+  }, []);
+  useEffect(() => {
+    setEditingFollowUp(null);
+    if (session?.id) void updateQueue(session.id, { kind: 'read' });
+  }, [session?.id, updateQueue]);
   isStreamingRef.current = isStreaming;
 
   // The backend returns a bounded, read-only projection. Personal space and
@@ -1472,60 +1504,76 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
     onRecheck: () => setFailedDesktopPreview((current) => current === failedDesktopPreview ? null : current),
   } : undefined;
 
-  const onSend = async (text: string, files: TextAttachment[] = [], clearSubmittedDraft = true, queued = false): Promise<ComposerSendResult> => {
-    if ((!text.trim() && !files.length) || isStreamingRef.current || historyAttempt.current || historyBlocked || routingRequest.current) return 'not_sent';
-    if (session?.id && isStopPending(session.id)) return 'not_sent';
-    if (!queued && session?.id && dispatchingFollowUps.current.has(session.id)) return 'not_sent';
+  const canStartSend = (text: string, files: TextAttachment[], queued: boolean) =>
+    Boolean((text.trim() || files.length) && session?.id && !isStreamingRef.current && !historyAttempt.current
+      && !historyBlocked && !routingRequest.current && !isStopPending(session.id)
+      && (queued || !dispatchingFollowUps.current.has(session.id)));
+
+  const sendFromComposer = async (text: string, files: TextAttachment[] = [], selectedProject?: ComposerRouteProject | null): Promise<ComposerSendResult | ComposerRouteDecision> => {
+    if (!session?.id || !canStartSend(text, files, false)) return 'not_sent';
     readyFollowUps.current = null;
     const workspaceState = useWorkspacesStore.getState();
-    const secureWebSearch = extractSecureWebSearchSetup(text);
-    const { inputToken, inputLocalOnly } = useMessagesStore.getState();
-    const selected = routeChoice.current;
-    if (!queued) routeChoice.current = null;
+    if (selectedProject !== undefined) {
+      if (!selectedProject) return onSend(text, files);
+      const destination = workspaceState.workspaces.find(item => item.kind === 'project' && item.id === selectedProject.id
+        && item.name === selectedProject.name && item.activeSessionId === selectedProject.activeSessionId);
+      return destination ? onSend(text, files, true, undefined, destination, selectedProject.activeSessionId) : 'not_sent';
+    }
+
+    const { displayContent } = extractSecureWebSearchSetup(text);
+    const candidates = projectCandidatesForMessage(displayContent, workspaceState.workspaces, workspaceState.activeWorkspaceId);
+    if (!candidates.length) return onSend(text, files);
+    const sourceSession = session.id;
+    const sourceGeneration = sessionGenerationRef.current;
+    const { inputToken } = useMessagesStore.getState();
+    const isCurrent = () => isCurrentSessionGeneration(sourceSession, sourceGeneration)
+      && useWorkspacesStore.getState().activeWorkspaceId === workspaceState.activeWorkspaceId
+      && useMessagesStore.getState().inputToken === inputToken;
+    const request = {};
+    const ownsRequest = () => routingRequest.current === request && isCurrent();
+    const ask = (message: string): ComposerRouteDecision => ({ message, projects: candidates, isCurrent });
     let destination: Workspace | undefined;
-    // A queued follow-up belongs to the conversation where it was composed.
-    if (!queued && selected?.sessionId === session?.id && selected?.inputToken === inputToken) {
-      destination = selected.workspaceId ? workspaceState.workspaces.find(item => item.id === selected.workspaceId && item.kind === 'project') : undefined;
-      if (selected.workspaceId && !destination) return 'not_sent';
-    } else if (!queued) {
-      const candidates = projectCandidatesForMessage(secureWebSearch.displayContent, workspaceState.workspaces, workspaceState.activeWorkspaceId);
-      if (candidates.length && session?.id) {
-        const request = {};
-        const sourceSession = session.id;
-        const sourceGeneration = sessionGenerationRef.current;
-        const ownsRequest = () => routingRequest.current === request
-          && useSessionsStore.getState().activeSessionId === sourceSession
-          && useWorkspacesStore.getState().activeWorkspaceId === workspaceState.activeWorkspaceId
-          && sessionGenerationRef.current === sourceGeneration && useMessagesStore.getState().inputToken === inputToken;
-        routingRequest.current = request; setRoutingBusy(true); setRoutingDecision(null); setRoutingSelection(null);
-        try {
-          const intent = await resolveWorkspaceIntent(sourceSession, secureWebSearch.displayContent);
-          if (!ownsRequest()) return 'not_sent';
-          if (intent.kind === 'clarify') { setRoutingDecision({ sessionId: sourceSession, inputToken, candidates }); return 'not_sent'; }
-          if (intent.kind === 'project') {
-            destination = useWorkspacesStore.getState().workspaces.find(item => item.id === intent.projectId && item.kind === 'project');
-            if (!destination || !candidates.some(item => item.id === destination?.id)) throw new Error('项目目录已变化，请重新选择归属空间。');
-          }
-        } catch (cause) {
-          if (ownsRequest()) setRoutingDecision({ sessionId: sourceSession, inputToken, candidates,
-            error: cause instanceof Error ? cause.message : '暂时无法确认项目归属。' });
-          return 'not_sent';
-        } finally { if (routingRequest.current === request) { routingRequest.current = null; setRoutingBusy(false); } }
+    routingRequest.current = request;
+    setRoutingBusy(true);
+    try {
+      const intent = await resolveWorkspaceIntent(sourceSession, displayContent);
+      if (!ownsRequest()) return 'not_sent';
+      if (intent.kind === 'clarify') return ask('这条请求的归属还不明确。');
+      if (intent.kind === 'project') {
+        destination = useWorkspacesStore.getState().workspaces.find(item => item.id === intent.projectId && item.kind === 'project');
+        if (!destination || !candidates.some(item => item.id === intent.projectId)) return ask('项目目录已变化，请选择归属空间。');
+      }
+    } catch (cause) {
+      return ownsRequest() ? ask(cause instanceof Error ? cause.message : '暂时无法确认项目归属。') : 'not_sent';
+    } finally {
+      if (routingRequest.current === request) {
+        routingRequest.current = null;
+        setRoutingBusy(false);
       }
     }
-    if (!queued) setRoutingSelection(null);
-    const route = destination;
+    return onSend(text, files, true, undefined, destination);
+  };
+
+  const onSend = async (text: string, files: TextAttachment[] = [], clearSubmittedDraft = true, queueId?: string,
+    route?: Workspace, expectedTargetSessionId?: string): Promise<ComposerSendResult> => {
+    if (!session?.id || !canStartSend(text, files, Boolean(queueId))) return 'not_sent';
+    readyFollowUps.current = null;
+    const secureWebSearch = extractSecureWebSearchSetup(text);
+    const { inputToken, inputLocalOnly } = useMessagesStore.getState();
     if (route) {
       // Routing occurs before a turn begins, so the original text and every
       // later tool/file operation belong to the project's single Main session.
       if (pendingProjectMessageRef.current) return 'not_sent';
-      const sourceSessionId = session?.id;
+      const sourceSessionId = session.id;
+      const workspaceState = useWorkspacesStore.getState();
       return new Promise<ComposerSendResult>((resolve) => {
         const pending = { text, files, workspaceId: route.id, sessionId: null as string | null, sourceSessionId,
-          sourceInputToken: useMessagesStore.getState().inputToken, resolve };
+          sourceInputToken: inputToken, resolve };
         pendingProjectMessageRef.current = pending;
         // Keep the source draft until the routed turn is actually accepted.
-        void workspaceState.openWorkspace(route.id).then((accepted) => {
+        const opening = expectedTargetSessionId
+          ? workspaceState.openWorkspace(route.id, expectedTargetSessionId) : workspaceState.openWorkspace(route.id);
+        void opening.then((accepted) => {
           if (pendingProjectMessageRef.current !== pending) return;
           if (!accepted) {
             pendingProjectMessageRef.current = null;
@@ -1536,6 +1584,7 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
           const currentSession = useSessionsStore.getState();
           const targetSessionId = currentWorkspace.workspaces.find((item) => item.id === route.id)?.activeSessionId;
           if (currentWorkspace.activeWorkspaceId !== route.id || !targetSessionId
+            || (expectedTargetSessionId && targetSessionId !== expectedTargetSessionId)
             || currentSession.activeSessionId !== targetSessionId) {
             pendingProjectMessageRef.current = null;
             resolve('not_sent');
@@ -1550,7 +1599,6 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
         });
       });
     }
-    if (!session?.id) return 'not_sent';
     const messageContent = secureWebSearch.displayContent;
     const sessionId = session.id;
     const generation = ++sessionGenerationRef.current;
@@ -1562,7 +1610,7 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
     const clearedToken = {};
     if (clearSubmittedDraft) clearSubmittedInput(sessionId, text, inputToken, clearedToken);
     const restoreUnsentInput = () => {
-      if (clearSubmittedDraft && !queued && useMessagesStore.getState().inputToken === clearedToken) {
+      if (clearSubmittedDraft && !queueId && useMessagesStore.getState().inputToken === clearedToken) {
         setInput(messageContent, inputLocalOnly || Boolean(secureWebSearch.setup));
       }
     };
@@ -1590,7 +1638,7 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
     isStreamingRef.current = true;
     setIsStreaming(true);
     const userMessage = {
-      id: crypto.randomUUID(),
+      id: queueId ?? crypto.randomUUID(),
       sessionId,
       role: 'user' as const,
       content: messageContent,
@@ -1618,7 +1666,7 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
         role: 'user',
         content: messageContent,
         textAttachments: files,
-        ...currentForegroundInteraction(),
+        ...currentForegroundInteraction(sessionId),
         webSearchSetup: secureWebSearch.setup,
       });
       if (isCurrentSessionGeneration(sessionId, generation)) {
@@ -1646,7 +1694,7 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
     } catch (err) {
       console.error('[ChatArea] sendMessage error:', err);
       let accepted = false;
-      let durableFailureVisible = false;
+      let durableOutcomeVisible = false;
       if (isCurrentSessionGeneration(sessionId, generation)) {
         useMessagesStore.getState().removeMessage(placeholderId);
         // A model/transport failure can occur after the user turn was saved.
@@ -1667,19 +1715,19 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
               () => isCurrentSessionGeneration(sessionId, generation));
             if (isCurrentSessionGeneration(sessionId, generation)) {
               commitTailPage(page, refreshedMessages, refreshMode);
-              // Only this accepted user's durable failed reply can replace the
-              // transport error, after its visible transcript has loaded.
-              durableFailureVisible = refreshedMessages.some((message) =>
+              // The saved result of this exact turn can settle a lost
+              // transport response, regardless of whether the model succeeded.
+              durableOutcomeVisible = refreshedMessages.some((message) =>
                 message.sessionId === sessionId && message.role === 'assistant'
                 && message.parentId === userMessage.id && Boolean(message.content.trim())
                 && message.taskRun?.id === message.id
-                && ['needs_attention', 'provider_unavailable', 'failed'].includes(message.taskRun.status));
+                && ['completed', 'needs_attention', 'provider_unavailable', 'failed'].includes(message.taskRun.status));
             }
           } else useMessagesStore.getState().removeMessage(userMessage.id);
         } catch { /* Unknown persistence: retain attachments for user inspection. */ }
         if (!isCurrentSessionGeneration(sessionId, generation)) return 'unknown';
         if (!accepted) restoreUnsentInput();
-        if (!durableFailureVisible) appendMessage({
+        if (!durableOutcomeVisible) appendMessage({
           id: crypto.randomUUID(),
           sessionId,
           role: 'assistant',
@@ -1742,7 +1790,7 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
     const readiness = getModelConfigReadiness(activeApiConfig, apiConfigLoaded, apiConfigLoadError);
     if (import.meta.env.VITE_ANGELBOT_DESKTOP_E2E !== '1'
       && (readiness.kind === 'needs-credentials' || readiness.kind === 'invalid')) {
-      openModelSettings();
+      openCurrentModelConnection();
       return;
     }
 
@@ -1765,7 +1813,7 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
       appendMessage({ id: placeholderId, sessionId, role: 'assistant', content: '', createdAt: Date.now() });
       let reply: Message | undefined;
       try {
-        reply = await continueAgentTask({ sessionId, messageId, interaction: currentForegroundInteraction(), ...(resultsOnly ? { resultsOnly: true } : {}) });
+        reply = await continueAgentTask({ sessionId, messageId, interaction: currentForegroundInteraction(sessionId), ...(resultsOnly ? { resultsOnly: true } : {}) });
       } catch (error) {
         if (current() && stopEpoch === stopEpochRef.current) {
           setRecoveryNotice({ messageId, text: formatModelSendError(error) });
@@ -1839,24 +1887,36 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
     await submitSteeringMessage(session.id, replyId, text);
     clearSubmittedInput(session.id, text, inputToken);
   };
-  const onFollowUp = (text: string) => {
+  const onFollowUp = async (text: string) => {
     if (!session?.id) throw new Error('会话不可用。');
     if (isStopPending(session.id)) throw new Error('正在停止，请稍候。');
-    updateFollowUps(session.id, (items) => [...items, { id: crypto.randomUUID(), text }]);
+    const previous = addingFollowUp.current;
+    const submission = previous?.sessionId === session.id && previous.text === text
+      ? previous : { sessionId: session.id, text, id: crypto.randomUUID() };
+    addingFollowUp.current = submission;
+    await changeFollowUps(session.id, { kind: 'add', id: submission.id, text });
+    if (addingFollowUp.current === submission) addingFollowUp.current = null;
   };
 
   const sendNextFollowUp = async () => {
     const sessionId = session?.id;
     const next = queuedFollowUps[0];
-    if (!sessionId || !next || next.unconfirmed || isStreamingRef.current
+    if (!sessionId || !next || next.unconfirmed || next.id === editingFollowUp?.id || isStreamingRef.current
       || dispatchingFollowUps.current.has(sessionId) || isStopPending(sessionId)) return;
     dispatchingFollowUps.current.add(sessionId);
     setDispatchingFollowUp(next.id);
+    const generation = sessionGenerationRef.current;
+    const stopEpoch = stopEpochRef.current;
     try {
-      const result = await onSend(next.text, [], false, true);
-      if (result === 'accepted') updateFollowUps(sessionId, (items) => items.filter((item) => item.id !== next.id));
-      if (result === 'unknown') updateFollowUps(sessionId, (items) => items.map((item) =>
-        item.id === next.id ? { ...item, unconfirmed: true } : item));
+      const items = await updateQueue(sessionId, { kind: 'claim', id: next.id });
+      const claimed = items?.find(item => item.id === next.id && item.unconfirmed);
+      if (!claimed) return;
+      const result = isCurrentSessionGeneration(sessionId, generation) && stopEpoch === stopEpochRef.current
+        ? await onSend(claimed.text, [], false, claimed.id) : 'not_sent';
+      // A saved user turn atomically consumes its queue row. Only release a
+      // claim if this window knows the send never reached the backend.
+      await updateQueue(sessionId, result === 'not_sent'
+        ? { kind: 'release', id: next.id } : { kind: 'read' });
     } finally {
       dispatchingFollowUps.current.delete(sessionId);
       setDispatchingFollowUp((id) => id === next.id ? null : id);
@@ -1864,7 +1924,8 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
   };
 
   useEffect(() => {
-    if (showRunControls || dispatchingFollowUp || historyBlocked || routingBusy) return;
+    if (showRunControls || dispatchingFollowUp || historyBlocked || routingBusy || !queuedFollowUps.length
+      || (editingFollowUp && editingFollowUp.id === queuedFollowUps[0]?.id)) return;
     const ready = readyFollowUps.current;
     if (!ready) return;
     readyFollowUps.current = null;
@@ -1917,8 +1978,12 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
     callId: string,
     decision: 'approved' | 'rejected',
     previewId?: string,
+    reportFailure = false,
   ): Promise<DesktopApprovalResolution> => {
-    if (!session?.id || resolvingCallId) return;
+    if (!session?.id || resolvingCallId || approvalInFlight.current === session.id) {
+      if (reportFailure) throw new Error('当前确认正在处理，请稍候。');
+      return;
+    }
     if (isStopPending(session.id)) throw new Error('正在停止，请稍候。');
     const sessionId = session.id;
     const generation = ++sessionGenerationRef.current;
@@ -1947,9 +2012,11 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
     const toolName = useMessagesStore.getState().messages.find((message) => message.id === messageId)
       ?.toolCalls?.find((call) => call.id === callId)?.name
       ?? liveTool?.toolName;
+    approvalInFlight.current = sessionId;
     setResolvingCallId(callId);
     let resolved = false;
     let placeholderId: string | null = null;
+    let unsuccessfulReceipt = false;
     try {
       if (decision === 'approved') {
         // Resolution owns both the approved action and any backend continuation.
@@ -1987,9 +2054,10 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
         callId,
         decision,
         previewId,
-        ...(decision === 'approved' ? { interaction: currentForegroundInteraction() } : {}),
+        ...(decision === 'approved' ? { interaction: currentForegroundInteraction(sessionId) } : {}),
       });
       resolved = true;
+      unsuccessfulReceipt = !result.success || isResultUnknown(result);
       if (isCurrentSessionGeneration(sessionId, generation)) {
         addToolResult(messageId, result);
       }
@@ -2046,7 +2114,9 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
           }
         }
       }
+      if (reportFailure) throw err;
     } finally {
+      if (approvalInFlight.current === sessionId) approvalInFlight.current = null;
       if (placeholderId) {
         const owner = confirmationPlaceholderRef.current;
         if (owner?.id !== placeholderId || owner.generation === generation) useMessagesStore.getState().removeMessage(placeholderId);
@@ -2059,7 +2129,25 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
         window.dispatchEvent(new Event(AUTOMATIONS_UPDATED_EVENT));
       }
     }
+    if (reportFailure && unsuccessfulReceipt) throw new Error('未取得成功的写入回执，请核对任务结果。');
   };
+
+  useImperativeHandle(delegationActions, () => ({
+    reveal(messageId, callId) { void jumpToMessage(messageId, true, true, callId); },
+    async apply(sessionId, messageId, callId) {
+      const isActive = () => session?.id === sessionId && useSessionsStore.getState().activeSessionId === sessionId;
+      if (!isActive()) throw new Error('请重新打开该任务所在的会话。');
+      const page = await getMessagePage(sessionId, { aroundId: messageId });
+      const turn = page.messages.find(m => m.sessionId === sessionId && m.id === messageId);
+      const receipt = authoritativeToolResultsByCallId(turn?.toolResults ?? []).get(callId);
+      if (!isActive() || !turn || !turn.toolCalls?.some(call => call.id === callId && call.name === 'materialize_delegated_change')
+        || !receipt?.confirmationRequired || receipt.toolName !== 'materialize_delegated_change' || receipt.confirmationStatus !== 'pending') {
+        throw new Error('写入确认已变化，请刷新任务。');
+      }
+      if (unknownResultCalls(turn).length) throw new Error('请先回到这条消息核对未确认的操作结果。');
+      await onResolveConfirmation(messageId, callId, 'approved', undefined, true);
+    },
+  }));
 
   // ── Message action handlers ─────────────────────────────────────────────────
 
@@ -2114,7 +2202,7 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
         sessionId,
         messageId,
         content: newContent,
-        ...currentForegroundInteraction(),
+        ...currentForegroundInteraction(sessionId),
       });
       if (current()) {
         useMessagesStore.getState().removeMessage(placeholderId);
@@ -2222,22 +2310,14 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
   return (
     <main className="main-with-nav">
       <div className="chat-area">
-        <ChatHeader onToggleWorkbench={onToggleWorkbench} workbenchOpen={workbenchOpen} />
+        <RuntimeHealthNotice renderHeader={(runtimeStatus) => <ChatHeader
+          onToggleWorkbench={onToggleWorkbench} workbenchOpen={workbenchOpen} runtimeStatus={runtimeStatus} />} />
         {missingReplySession && missingReplySession === session?.id && <aside className="workspace-route-notice" role="status">
           <span>暂时无法定位通知对应的回复，可以查看当前对话。</span>
           <button type="button" aria-label="关闭回复定位提示" onClick={() => setMissingReplySession(null)}>×</button>
         </aside>}
         {routeNotice && routeNotice.workspaceId === activeWorkspaceId && <aside className="workspace-route-notice" role="status"><span>{routeNotice.error || <>当前位于 <strong>{routeNotice.name}</strong> 项目，使用它独立的上下文。</>}</span><button type="button" onClick={() => { void useWorkspacesStore.getState().openWorkspace(routeNotice.sourceWorkspaceId).catch(() => setRouteNotice(current => current ? { ...current, error: '暂时无法返回日常，请重试；项目任务未取消。' } : null)); }}>返回日常，项目任务继续</button><button type="button" aria-label="关闭切换提示" onClick={() => setRouteNotice(null)}>×</button></aside>}
-        {routingBusy && <aside className="workspace-route-notice" role="status"><span>正在确认这条请求的项目归属，尚未开始执行。</span><button type="button" onClick={() => { routingRequest.current = null; setRoutingBusy(false); }}>取消判断</button></aside>}
-        {routingDecision && routingDecision.sessionId === session?.id && routingDecision.inputToken === useMessagesStore.getState().inputToken && <aside className="workspace-route-notice workspace-route-choice" role="status">
-          <span>{routingDecision.error || '这条请求的归属还不明确。'} 尚未发送，请选择后再次发送；草稿和附件仍保留。</span>
-          <div><button type="button" onClick={() => { routeChoice.current = { sessionId: routingDecision.sessionId, inputToken: routingDecision.inputToken, workspaceId: null }; setRoutingSelection({ ...routingDecision, label: '日常' }); setRoutingDecision(null); }}>留在日常</button>
-            {routingDecision.candidates.map(project => <button type="button" key={project.id} onClick={() => { routeChoice.current = { sessionId: routingDecision.sessionId, inputToken: routingDecision.inputToken, workspaceId: project.id }; setRoutingSelection({ ...routingDecision, label: project.name }); setRoutingDecision(null); }}>按 {project.name} 项目处理</button>)}</div>
-        </aside>}
-        {routingSelection && routingSelection.sessionId === session?.id && routingSelection.inputToken === useMessagesStore.getState().inputToken && <p className="workspace-route-notice" role="status">已选择 {routingSelection.label}，点击发送后继续。</p>}
         <UpdateNotice />
-        <RuntimeHealthNotice />
-        <ModelConfigurationNotice />
         <TaskDecisionCard decision={taskDecision} />
       <div className={`chat-main${showEmptyState ? ' chat-main--empty' : ''}`}>
       <div className={`chat-transcript${(hasOlder || renderedMessages.some(message => message.role === 'user')) ? ' chat-transcript--indexed' : ''}`}>
@@ -2349,6 +2429,7 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
                   notice={recoveryNotice?.messageId === message.id ? recoveryNotice.text : undefined}
                   onRecover={(action) => { void onContinueTask(message.id, action); }}
                   canLocateFiles={Boolean(onToggleWorkbench || onOpenWorkbenchView)}
+                  approvedWrite={approvedWrite}
                   cardRef={recoveryCardRef} />
               )}
 
@@ -2384,7 +2465,7 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
       <div className="composer">
         <WorkspaceActivityCapsule
           reviewInConversation={!showRunControls && Boolean(resultToReview)}
-          workbenchOpen={workbenchOpen}
+          workbenchOpen={workbenchOpen} onOpenDelegation={onOpenDelegation}
           onOpenTasks={onOpenWorkbenchView ? () => onOpenWorkbenchView('activity') : undefined} />
         {resultToReview && !showRunControls && (resultToReview.id !== latestMessage?.id || hasNewer
           || offscreenRecoveryId === resultToReview.id) && (
@@ -2409,43 +2490,52 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
         {session?.id && waitingFollowUps.length > 0 && <section className="composer-queue" aria-label="待发送队列">
           <header>
             <span>队列 <span className="composer-queue-count">{waitingFollowUps.length}</span></span>
-            {!isStreaming && <button type="button" disabled={Boolean(isStopping || dispatchingFollowUp || historyBlocked || routingBusy || queuedFollowUps[0]?.unconfirmed)}
+            {!isStreaming && <button type="button" disabled={Boolean(isStopping || dispatchingFollowUp || historyBlocked || routingBusy || queuedFollowUps[0]?.unconfirmed || editingFollowUp?.id === queuedFollowUps[0]?.id)}
               onClick={() => { void sendNextFollowUp(); }}>发送下一条</button>}
           </header>
           <ol>
             {waitingFollowUps.map((item, index) => <li key={item.id}>
-              <span className="composer-queue-text" title={item.text}>
-                {item.unconfirmed && <strong>送达待核对 · </strong>}{item.text}
-              </span>
-              <button type="button" aria-label={`上移第 ${index + 1} 条待发消息`} title="上移"
-                disabled={index === 0} onClick={() => {
-                  updateFollowUps(session.id, (items) => {
-                    const position = items.findIndex((candidate) => candidate.id === item.id);
-                    if (position <= 0 || items[position - 1].id === dispatchingFollowUp) return items;
-                    const reordered = [...items];
-                    [reordered[position - 1], reordered[position]] = [reordered[position], reordered[position - 1]];
-                    return reordered;
-                  });
-                }}>↑</button>
-              <button type="button" aria-label={`编辑第 ${index + 1} 条待发消息`} title="移回空输入框编辑"
-                disabled={Boolean(input.trim())} onClick={() => {
-                  setInput(item.text, true);
-                  updateFollowUps(session.id, (items) => items.filter((candidate) => candidate.id !== item.id));
-                  composerInputRef.current?.focus();
-                }}>编辑</button>
-              <button type="button" aria-label={`移除第 ${index + 1} 条待发消息`} title="移除"
-                onClick={() =>
-                  updateFollowUps(session.id, (items) => items.filter((candidate) => candidate.id !== item.id))}>×</button>
+              {editingFollowUp?.id === item.id ? <>
+                <textarea className="composer-queue-text composer-queue-editor" rows={2} autoFocus aria-label="待发消息内容" value={editingFollowUp.text}
+                  onChange={(event) => setEditingFollowUp({ id: item.id, text: event.target.value })} />
+                <button type="button" disabled={!editingFollowUp.text.trim()} onClick={async () => {
+                  if (await updateQueue(session.id, { kind: 'edit', id: item.id, text: editingFollowUp.text })) setEditingFollowUp(null);
+                }}>保存</button>
+                <button type="button" onClick={() => setEditingFollowUp(null)}>取消</button>
+              </> : <>
+                <span className="composer-queue-text" title={item.text}>
+                  {item.unconfirmed && <strong>送达待核对 · </strong>}{item.text}
+                </span>
+                <button type="button" aria-label={`上移第 ${index + 1} 条待发消息`} title="上移"
+                  disabled={index === 0 || item.unconfirmed || waitingFollowUps[index - 1]?.unconfirmed}
+                  onClick={() => { void updateQueue(session.id, { kind: 'moveUp', id: item.id }); }}>↑</button>
+                <button type="button" aria-label={`编辑第 ${index + 1} 条待发消息`} title="编辑"
+                  disabled={item.unconfirmed} onClick={() => setEditingFollowUp({ id: item.id, text: item.text })}>编辑</button>
+                <button type="button" aria-label={`移除第 ${index + 1} 条待发消息`} title="移除"
+                  onClick={() => { void updateQueue(session.id, { kind: 'remove', id: item.id }); }}>×</button>
+              </>}
             </li>)}
           </ol>
         </section>}
+        {session && queueError?.sessionId === session.id && <div className="chat-history-feedback" role="alert">
+          <span>未能更新待发队列。{queueError.text}</span>
+          <button type="button" onClick={() => { void updateQueue(session.id, { kind: 'read' }); }}>重新载入队列</button>
+        </div>}
         {draftSaveFailed && <p className="chat-history-feedback" role="status">未能将草稿更新保存到本机，重新打开前请先复制需要保留的内容。</p>}
+        <ModelConfigurationNotice />
         <ComposerInput
           ref={composerInputRef}
           value={input}
           onChange={(text) => setInput(text, showRunControls)}
-          onSend={onSend}
+          onSend={sendFromComposer}
+          sessionId={session?.id}
           scopeKey={`${activeWorkspaceId ?? ''}:${session?.id ?? ''}`}
+          idleContent={showEmptyState && <>
+            <ChatStarterPrompts isProject={activeWorkspaceKind === 'project'}
+              onDraftSelect={(prompt) => composerInputRef.current?.insertIfEmpty(prompt)} />
+            <ChatKnowledgeSuggestion onDismiss={() => composerInputRef.current?.focus()} />
+          </>}
+          onCancelRouting={routingBusy ? () => { routingRequest.current = null; setRoutingBusy(false); } : undefined}
           runControls={showRunControls && (
             <div className="agent-run-controls">
               <div className="agent-run-status" role="status">
@@ -2475,11 +2565,6 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, workbenchOpen
           disabled={!session || (historyBlocked && currentHistoryAction?.kind !== 'load')}
           sendDisabled={isStopping || historyBlocked || routingBusy || (!isStreaming && Boolean(dispatchingFollowUp))}
         />
-        {showEmptyState && !showRunControls && <ChatStarterPrompts
-          isProject={activeWorkspaceKind === 'project'}
-          hidden={Boolean(input.trim())}
-          onDraftSelect={(prompt) => composerInputRef.current?.insertIfEmpty(prompt)}
-        />}
       </div>
       </div>
       </div>

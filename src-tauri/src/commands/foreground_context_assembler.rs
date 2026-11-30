@@ -90,14 +90,17 @@ impl ForegroundContextAssembler {
     pub fn load_config(
         state: &AppState,
         request: &SendMessageRequest,
+        goal: &str,
     ) -> Result<AgentConfig, String> {
         let mut agent_config = build_agent_config(state, request)?;
+        // Continuation input also contains past tool results. Only the
+        // admitted goal can select skills for a foreground task.
         agent_config.skill_instructions = state
             .skills
             .registry
             .lock()
             .map_err(|error| error.to_string())?
-            .prompt_instructions();
+            .prompt_instructions(goal);
         Ok(agent_config)
     }
 

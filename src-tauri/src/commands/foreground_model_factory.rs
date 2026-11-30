@@ -26,6 +26,8 @@ mod desktop_e2e;
 pub(crate) struct ForegroundModelRequest<'a> {
     pub session_id: &'a str,
     pub requested_thinking_effort: Option<&'a str>,
+    pub model_override: Option<&'a str>,
+    pub fast_mode: Option<bool>,
     pub now: i64,
 }
 
@@ -89,6 +91,7 @@ impl ResolvedForegroundModel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ModelResolutionError {
     InvalidConfiguration,
+    InvalidModelSelection,
     MissingCredentials,
     CredentialStoreUnavailable,
     InvalidThinkingSettings,
@@ -100,6 +103,7 @@ impl std::fmt::Display for ModelResolutionError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let message = match self {
             Self::InvalidConfiguration => "LLM provider configuration is invalid",
+            Self::InvalidModelSelection => "LLM model selection is invalid",
             Self::MissingCredentials => "LLM provider credentials are not configured",
             Self::CredentialStoreUnavailable => "LLM provider credentials are unavailable",
             Self::InvalidThinkingSettings => "LLM reasoning settings are invalid",
@@ -118,6 +122,7 @@ impl ModelResolutionError {
     pub(crate) fn provider_unavailable_message(self) -> Option<&'static str> {
         Some(match self {
             Self::InvalidConfiguration => "模型配置无法读取或不完整。请在“模型设置”中检查服务商和模型后发送新消息；不会自动重试已有操作。",
+            Self::InvalidModelSelection => "所选模型无效。请选择当前连接中的模型后重新发送。",
             Self::MissingCredentials => "尚未配置模型凭据。请在“模型设置”中填写 API Key 或连接 ChatGPT 套餐后发送新消息；不会自动重试已有操作。",
             Self::CredentialStoreUnavailable => "无法读取已保存的模型凭据。请在“模型设置”中检查连接后发送新消息；不会自动重试已有操作。",
             Self::InvalidThinkingSettings => "当前模型的思考设置不可用。请在“模型设置”中检查模型与思考设置后发送新消息；不会自动重试已有操作。",
@@ -171,7 +176,7 @@ impl<'a> ForegroundModelFactory<'a> {
             ));
         }
 
-        let config = self.resolve_config()?;
+        let config = apply_model_override(self.resolve_config()?, request.model_override)?;
         validate_provider_identity(&config)?;
 
         // Preserve the existing foreground ordering: bind the resolved model
@@ -199,12 +204,13 @@ impl<'a> ForegroundModelFactory<'a> {
                 self.app,
                 request.session_id,
                 &execution_permission,
+                request.fast_mode,
             )
         } else {
             if append {
                 invalidate_foreground_websocket_for_app(self.app, request.session_id);
             }
-            create_foreground_provider_for_app(&config, self.app)
+            create_foreground_provider_for_app(&config, self.app, request.fast_mode)
         }
         .map_err(|_| classify_provider_configuration(&config))?;
 
@@ -226,12 +232,12 @@ impl<'a> ForegroundModelFactory<'a> {
         if let Some(model) = desktop_e2e::prepare()? {
             return Ok(model.with_usage_tracking(tracker, request.session_id));
         }
-        let config = self.resolve_config()?;
+        let config = apply_model_override(self.resolve_config()?, request.model_override)?;
         validate_provider_identity(&config)?;
         let thinking_settings =
             resolve_thinking_settings(&config, request.requested_thinking_effort)
                 .map_err(|_| ModelResolutionError::InvalidThinkingSettings)?;
-        let provider = create_foreground_provider_for_app(&config, self.app)
+        let provider = create_foreground_provider_for_app(&config, self.app, request.fast_mode)
             .map_err(|_| classify_provider_configuration(&config))?;
         Ok(resolved_model(config, provider, thinking_settings)
             .with_usage_tracking(tracker, request.session_id))
@@ -240,6 +246,22 @@ impl<'a> ForegroundModelFactory<'a> {
     fn resolve_config(&self) -> Result<ProviderConfig, ModelResolutionError> {
         resolve_model_config(self.app)
     }
+}
+
+pub(crate) fn apply_model_override(
+    mut config: ProviderConfig,
+    model: Option<&str>,
+) -> Result<ProviderConfig, ModelResolutionError> {
+    if let Some(model) = model.map(str::trim) {
+        if model.is_empty()
+            || model.len() > 200
+            || model.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(ModelResolutionError::InvalidModelSelection);
+        }
+        config.model = model.to_owned();
+    }
+    Ok(config)
 }
 
 fn resolved_model(
@@ -509,6 +531,32 @@ mod tests {
             api_key: api_key.to_string(),
             ..ProviderConfig::default()
         }
+    }
+
+    #[test]
+    fn model_override_stays_on_the_bound_connection_and_validates_the_new_model() {
+        let mut original = config("openai", "gpt-6-luna", "synthetic");
+        original.protocol = Some(crate::llm::ModelProtocol::OpenaiResponses);
+        original.base_url = "https://api.openai.com/v1".into();
+        original.credential_ref = Some("fixture".into());
+        let selected = apply_model_override(original.clone(), Some("gpt-6.2-sol")).unwrap();
+        assert_eq!(selected.profile_identity(), original.profile_identity());
+        assert_eq!(
+            selected.credential_identity(),
+            original.credential_identity()
+        );
+        assert_eq!(selected.api_key, original.api_key);
+        assert_eq!(selected.model, "gpt-6.2-sol");
+        assert_eq!(original.model, "gpt-6-luna");
+        assert!(crate::llm::fast_mode_supported(&selected));
+        assert_eq!(
+            apply_model_override(original.clone(), None).unwrap().model,
+            original.model
+        );
+        assert!(matches!(
+            apply_model_override(original, Some("not a model id")),
+            Err(ModelResolutionError::InvalidModelSelection)
+        ));
     }
 
     #[test]

@@ -90,6 +90,7 @@ fn daily_script_manual_request_writes_one_result_across_database_reopen() {
             state,
             &automation.id,
             Some(&request.run_id),
+            None,
             &|| {},
             &|_| {},
         )

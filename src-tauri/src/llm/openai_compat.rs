@@ -38,12 +38,14 @@ pub(crate) fn openai_compatible_request_headers(
 
 /// A generic provider for any OpenAI-compatible API endpoint
 pub struct OpenAiCompatibleProvider {
+    client: Result<reqwest::Client, &'static str>,
     /// Arc<Mutex<...>> allows `refresh_api_key` and `set_model` without &mut self.
     api_key: Arc<Mutex<String>>,
     model: Arc<Mutex<String>>,
     base_url: String,
     max_tokens: u32,
     temperature: f64,
+    service_tier: Option<&'static str>,
     /// Provider label for logging
     label: String,
     last_usage: Arc<Mutex<Option<ProviderUsage>>>,
@@ -59,14 +61,22 @@ impl OpenAiCompatibleProvider {
         label: String,
     ) -> Self {
         Self {
+            client: transport::model_http_client(std::time::Duration::from_secs(60))
+                .map_err(|_| "Cannot initialize Chat Completions connection"),
             api_key: Arc::new(Mutex::new(api_key)),
             model: Arc::new(Mutex::new(model)),
             base_url,
             max_tokens,
             temperature,
+            service_tier: None,
             label,
             last_usage: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub(super) fn with_service_tier(mut self, tier: Option<&'static str>) -> Self {
+        self.service_tier = tier;
+        self
     }
 
     /// Provider-specific transport headers for the shared OpenAI-compatible
@@ -104,6 +114,12 @@ impl OpenAiCompatibleProvider {
 
         if stream {
             body["stream"] = Value::Bool(true);
+        }
+        if let Some(tier) = self
+            .service_tier
+            .filter(|_| super::openai_api_fast_model(&model.trim().to_ascii_lowercase()))
+        {
+            body["service_tier"] = serde_json::json!(tier);
         }
         if let Some((options, tool_support)) = (self.label == "openai")
             .then(|| super::openai_native_chat_reasoning(&model, &self.base_url))
@@ -162,14 +178,8 @@ impl OpenAiCompatibleProvider {
         Ok(body)
     }
 
-    fn http_client(&self) -> Result<reqwest::Client, String> {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(std::time::Duration::from_secs(30))
-            .timeout(std::time::Duration::from_secs(60))
-            .build()
-            .map_err(|e| format!("[{}] Client build failed: {}", self.label, e))
+    fn http_client(&self) -> Result<&reqwest::Client, &str> {
+        self.client.as_ref().map_err(|error| *error)
     }
 
     /// Create from a ProviderConfig

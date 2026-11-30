@@ -192,15 +192,23 @@ pub(crate) fn resolve_reply_memory_controls(
 #[tauri::command]
 pub fn get_learned_preferences(
     state: State<AppState>,
+    query: Option<String>,
 ) -> Result<Vec<crate::agent::adaptive_constraints::LearnedPreference>, String> {
-    get_learned_preferences_impl(&state)
+    get_learned_preferences_impl(&state, query.as_deref())
 }
 
 pub(crate) fn get_learned_preferences_impl(
     state: &AppState,
+    query: Option<&str>,
 ) -> Result<Vec<crate::agent::adaptive_constraints::LearnedPreference>, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
-    crate::agent::adaptive_constraints::learned_preferences(&conn)
+    match query.map(str::trim).filter(|query| !query.is_empty()) {
+        Some(query) => {
+            crate::agent::adaptive_constraints::find_preferences(&conn, query, 50, true, false)
+                .map(|result| result.records)
+        }
+        None => crate::agent::adaptive_constraints::learned_preferences(&conn),
+    }
 }
 
 #[tauri::command]
@@ -3578,13 +3586,21 @@ mod tests {
         }
         let base = project_for_session(&conn, "task-a").unwrap();
         assert!(!base.records.iter().any(|r| r.value == quote));
+        assert!(base
+            .records
+            .iter()
+            .any(|r| r.source_created_at == Some(115)));
+        assert!(base
+            .records
+            .iter()
+            .any(|r| r.key == "own-rule" && r.source_created_at.is_none()));
         let view = project_for_task(&conn, "task-a", "衬衫颜色").unwrap();
         assert_eq!(view.task_matches, 1);
         assert_eq!((view.records.len(), view.omitted), (12, 7));
-        assert!(view
-            .records
-            .iter()
-            .any(|r| r.value == quote && r.explicit && r.scope == "global"));
+        assert!(view.records.iter().any(|r| r.value == quote
+            && r.explicit
+            && r.scope == "global"
+            && r.source_created_at == Some(10)));
         for (i, r) in base
             .records
             .iter()
@@ -3644,9 +3660,14 @@ mod tests {
             assert_eq!(excluded.task_matches, 0);
             outer.rollback().unwrap();
         }
-        let inspected =
-            crate::agent::adaptive_constraints::find_preferences(&conn, "衬衣色泽", 50, false)
-                .unwrap();
+        let inspected = crate::agent::adaptive_constraints::find_preferences(
+            &conn,
+            "衬衣色泽",
+            50,
+            false,
+            true,
+        )
+        .unwrap();
         assert!(inspected.partial, "Keep the explicit inspection fallback");
         assert!(inspected.records.iter().any(|r| r.content == quote));
         for query in ["", "xylophone-unmatched", "衬衣色泽"] {
@@ -4343,6 +4364,206 @@ mod tests {
             .find(|p| p.content == "May favor shorter suggestions")
             .unwrap();
         assert!(!inferred.explicit && !inferred.ready);
+    }
+
+    #[test]
+    fn explicit_feedback_preserves_the_scope_of_one_off_and_enduring_requests() {
+        use crate::agent::adaptive_constraints::{learned_preferences, record_explicit_preference};
+        let (_tmp, conn) = setup_db();
+        conn.execute_batch(
+            "INSERT INTO sessions(id,title,created_at,updated_at) VALUES('s','Main',1,1);",
+        )
+        .unwrap();
+        let durable = "以后我吐槽工作时先听我说，等我问了再给建议";
+        let mixed = format!("这次先听听就好。{durable}。");
+        let comma_joined = format!("今天先听我说，{durable}");
+        let aside = format!("顺便说一下，{durable}。");
+        let separate_clause = format!("今天写详细一点；{durable}。");
+        let conditional = format!("今天先听我说。只有我主动聊起同事时，{durable}。");
+        let private = format!("今天就让我吐槽。{durable}。不要保存。");
+        for (index, (source, quote, allowed)) in [
+            ("今天就让我吐槽", "今天就让我吐槽", false),
+            ("今天只想聊聊，先别提方案。", "先别提方案", false),
+            ("今天我想吐槽，你先听我说。", "你先听我说", false),
+            ("我今天想让你先听我说。", "你先听我说", false),
+            (mixed.as_str(), durable, true),
+            (mixed.as_str(), "以后我吐槽工作时先听我说", false),
+            (comma_joined.as_str(), durable, true),
+            (comma_joined.as_str(), "以后我吐槽工作时先听我说", false),
+            (aside.as_str(), durable, true),
+            (separate_clause.as_str(), durable, true),
+            (conditional.as_str(), durable, false),
+            (private.as_str(), durable, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("u{index}");
+            conn.execute(
+                "INSERT INTO messages(id,session_id,role,content,created_at) VALUES(?1,'s','user',?2,7)",
+                params![id, source],
+            )
+            .unwrap();
+            assert_eq!(
+                record_explicit_preference(&conn, "s", &id, quote, quote).unwrap(),
+                allowed,
+                "{source} → {quote}"
+            );
+        }
+        let learned = learned_preferences(&conn).unwrap();
+        assert_eq!(learned.len(), 1);
+        assert_eq!(learned[0].content, durable);
+        assert_eq!(learned[0].source_created_at, Some(7));
+    }
+
+    #[test]
+    fn preference_keeps_an_adjacent_limiting_sentence() {
+        use crate::agent::adaptive_constraints::record_explicit_preference;
+        let (_file, conn) = setup_db();
+        conn.execute(
+            "INSERT INTO sessions(id,title,created_at,updated_at) VALUES('daily','Main',1,1)",
+            [],
+        )
+        .unwrap();
+        for (at, (source, quote, saved)) in [
+            (
+                "以后先说明背景。仅限给新人讲解的时候。",
+                "以后先说明背景。",
+                false,
+            ),
+            (
+                "以后先说明背景。仅限给新人讲解的时候。",
+                "以后先说明背景。仅限给新人讲解的时候。",
+                true,
+            ),
+            (
+                "Lead with background. Only when teaching beginners.",
+                "Lead with background.",
+                false,
+            ),
+            (
+                "Lead with background. Only when teaching beginners.",
+                "Lead with background. Only when teaching beginners.",
+                true,
+            ),
+            ("以后先说明背景。只在晚上喝牛奶。", "以后先说明背景。", true),
+            (
+                "Lead with background. Keep paragraphs short.",
+                "Lead with background.",
+                true,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("scope-{at}");
+            conn.execute(
+                "INSERT INTO messages(id,session_id,role,content,created_at) VALUES(?1,'daily','user',?2,?3)",
+                params![id, source, at],
+            )
+            .unwrap();
+            assert_eq!(
+                record_explicit_preference(&conn, "daily", &id, quote, quote).unwrap(),
+                saved,
+                "{source} → {quote}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn contextual_preferences_keep_conditions_and_reopen_after_a_plain_language_revision() {
+        const REVIEW: &str = r#"{
+          "memories": [
+            {"category":"preference","content":"先说卡在哪一步"},
+            {"category":"preference","content":"今天写详细一点"}
+          ],
+          "explicit_preferences": [
+            {"memory_index":0,"source_index":0,"quote":"以后聊工作进度时，别先给结论了，先说卡在哪一步"},
+            {"memory_index":1,"source_index":1,"quote":"今天写详细一点"}
+          ],
+          "summary":"更正工作进度的回应方式"
+        }"#;
+        use crate::agent::adaptive_constraints::{project_for_task, record_explicit_preference};
+
+        const OLD: &str = "以后聊工作进度时，先给结论再讲原因";
+        const TEACHING: &str = "以后教我新概念时，先说背景再讲结论";
+        const CHANGED: &str = "以后聊工作进度时，别先给结论了，先说卡在哪一步";
+        const TODAY: &str = "今天写详细一点";
+        let (file, conn) = setup_db();
+        conn.execute_batch(
+            "INSERT INTO sessions(id,title,created_at,updated_at) VALUES('daily','Main',1,1),('project','Project',1,1);",
+        )
+        .unwrap();
+        for (id, parent, content, at) in [
+            ("initial", None, OLD, 1),
+            ("teaching", Some("initial"), TEACHING, 2),
+            ("changed", Some("teaching"), CHANGED, 3),
+            ("today", Some("changed"), TODAY, 4),
+        ] {
+            conn.execute(
+                "INSERT INTO messages(id,session_id,parent_id,role,content,created_at)
+                 VALUES(?1,'daily',?2,'user',?3,?4)",
+                params![id, parent, content, at],
+            )
+            .unwrap();
+        }
+        assert!(record_explicit_preference(&conn, "daily", "initial", OLD, OLD).unwrap());
+        assert!(
+            record_explicit_preference(&conn, "daily", "teaching", TEACHING, TEACHING).unwrap()
+        );
+        let clipped = "先说背景再讲结论";
+        assert!(!record_explicit_preference(&conn, "daily", "teaching", clipped, clipped).unwrap());
+        conn.execute(
+            "UPDATE sessions SET leaf_message_id='today',
+               metadata=json_object('automaticEvolution',json_object(
+                 'through_created_at',2,'through_message_id','teaching','last_attempt_at',?1
+               )) WHERE id='daily'",
+            [Utc::now().timestamp()],
+        )
+        .unwrap();
+        assert!(automatic_evolution_due(&conn, "daily"));
+        let db = Arc::new(Mutex::new(conn));
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        run_evolution_review_impl(
+            db.clone(),
+            "daily",
+            Box::new(StaticProvider(prompts.clone(), ReviewReply::Text(REVIEW))),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(prompts.lock().unwrap().len(), 1);
+        drop(db);
+        let conn = crate::db::init(file.path()).unwrap();
+        for (session, request) in [
+            ("daily", "这项工作进度怎么样"),
+            ("project", "教我一个新概念"),
+        ] {
+            let projection = project_for_task(&conn, session, request).unwrap();
+            assert_eq!(
+                projection
+                    .records
+                    .iter()
+                    .map(|record| record.value.as_str())
+                    .collect::<Vec<_>>(),
+                [CHANGED, TEACHING, OLD]
+            );
+            let config = crate::agent::config::AgentConfig {
+                adaptive_constraints: projection.records,
+                ..Default::default()
+            };
+            let prompt = crate::agent::prompt::build_agent_system_prompt(&config, &[], &vec![]);
+            assert!(prompt.contains("以最新且已经生效的约定为准"));
+            for quote in [OLD, TEACHING, CHANGED, TODAY] {
+                assert!(!prompt.contains(quote));
+            }
+            let opening = crate::agent::adaptive_constraints::render_opening_preference_timeline(
+                &config.adaptive_constraints,
+            );
+            assert!(opening.find(OLD).unwrap() < opening.find(TEACHING).unwrap());
+            assert!(opening.find(TEACHING).unwrap() < opening.find(CHANGED).unwrap());
+            assert!(!opening.contains(TODAY));
+        }
     }
 
     #[test]

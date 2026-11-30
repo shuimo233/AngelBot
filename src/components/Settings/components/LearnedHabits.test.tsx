@@ -20,11 +20,13 @@ describe('LearnedHabits', () => {
 
   it('distinguishes a user-stated preference from a tentative observation', async () => {
     vi.mocked(getLearnedPreferences).mockResolvedValue([
-      { ...habit, explicit: true },
+      { ...habit, explicit: true, sourceCreatedAt: 1_700_000_000 },
+      { ...habit, id: 'older', content: '先列三个可选项', explicit: true },
       { ...habit, id: 'tentative', content: '可能喜欢轻松的问候', ready: false, explicit: false },
     ]);
     render(<LearnedHabits enabled />);
-    expect(await screen.findByText('你明确表达的偏好')).toBeInTheDocument();
+    expect(await screen.findByText(`你在 ${new Date(1_700_000_000_000).toLocaleDateString()} 说过`)).toBeInTheDocument();
+    expect(screen.getByText('已保存的偏好 · 原话未核实')).toBeInTheDocument();
     expect(screen.getByText('观察到的习惯')).toBeInTheDocument();
     expect(screen.getByText('还在了解')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: `不再沿用：${habit.content}` })).toBeEnabled();
@@ -64,5 +66,25 @@ describe('LearnedHabits', () => {
     expect(screen.getByText(habit.content)).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: `不再沿用：${habit.content}` }));
     expect(await screen.findByRole('status')).toHaveTextContent('已停止');
+  });
+
+  it('searches beyond the recent list and dismisses only the chosen result', async () => {
+    const user = userEvent.setup();
+    const older = { ...habit, id: 'old', content: '露营装备用橘色便签' };
+    const similar = { ...habit, id: 'other', content: '露营食材用蓝色便签' };
+    vi.mocked(getLearnedPreferences).mockImplementation(async query =>
+      query === '露营' ? [older, similar] : query ? [] : [habit]);
+    render(<LearnedHabits enabled />);
+    expect(await screen.findByText(habit.content)).toBeInTheDocument();
+    const search = screen.getByRole('searchbox', { name: '搜索全部习惯' });
+    await user.type(search, '露营');
+    await user.click(await screen.findByRole('button', { name: `不再沿用：${older.content}` }));
+    expect(dismissLearnedPreference).toHaveBeenCalledWith(older.id);
+    expect(screen.queryByText(older.content)).not.toBeInTheDocument();
+    expect(screen.getByText(similar.content)).toBeInTheDocument();
+    await user.type(search, 'xyz');
+    expect(await screen.findByText('没有找到匹配的习惯。')).toBeInTheDocument();
+    await user.clear(search);
+    expect(await screen.findByText(habit.content)).toBeInTheDocument();
   });
 });

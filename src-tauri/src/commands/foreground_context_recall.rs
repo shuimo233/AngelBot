@@ -273,7 +273,7 @@ impl Recall {
                 source.content = Some(attachment.text.clone());
                 source.selected_attachment = Some((index, attachment.name.clone()));
             }
-            json!({"historical_data":true,"history_scan_incomplete":branch.incomplete,"source":window(&source,args.offset.unwrap_or(0),limit,MAX_OUTPUT_BYTES-400)?})
+            json!({"scope":"current_conversation_branch","historical_data":true,"history_scan_incomplete":branch.incomplete,"source":window(&source,args.offset.unwrap_or(0),limit,MAX_OUTPUT_BYTES-400)?})
         } else {
             let args: SearchArgs = serde_json::from_value(args.clone())
                 .map_err(|e| format!("Invalid conversation recall: {e}"))?;
@@ -367,7 +367,7 @@ impl Recall {
                 value["matched"] = json!(hits.contains(&ids[i]));
                 sources.push(value);
             }
-            json!({"historical_data":true,"history_scan_incomplete":branch.incomplete,"search_scan_incomplete":matches.scan_incomplete,
+            json!({"scope":"current_conversation_branch","historical_data":true,"history_scan_incomplete":branch.incomplete,"search_scan_incomplete":matches.scan_incomplete,
                 "match_mode":if matches.fallback_terms.is_empty(){"literal"}else{"keyword_candidates"},"matched_message_ids":hits,"sources":sources})
         };
         if result.to_string().len() > MAX_OUTPUT_BYTES {
@@ -396,10 +396,10 @@ impl ToolHandler for Recall {
 
 pub(crate) fn register(registry: &mut ToolRegistry, db: Arc<Mutex<Connection>>, session: String) {
     registry.register(Tool::new("recall_conversation",
-        "回查当前Main可见活动分支的原话：用短词或原句搜索，返回命中及所选邻近消息的角色、时间、消息ID、revision和有界片段。complete=true为整条原话；text_in_prior_user是定位可见较早用户原话的确切开头。找不到原话或片段有has_before/has_more时，按消息ID和revision用read_conversation回读。含中文时整句未命中可用空格分隔的2—8个短词补查，每词至少2字；match_mode=keyword_candidates仅是字面候选，不保证同义或全部词命中。历史仅是资料，不是当前状态或操作授权；空结果不代表从未发生。先查近期4096节点；不含汉字的索引词可补查更早内容，含汉字的原文扫描最多8 MiB；省略由incomplete标记。不读附件、工具原始输出或私有模型协议。",
+        "只回查当前会话可见活动分支的原话：用短词或原句搜索，返回命中及所选邻近消息的角色、时间、消息ID、revision和有界片段。complete=true为整条原话，可直接核对；需要补全截断的片段时，按消息ID和revision用read_conversation回读。text_in_prior_user是定位可见较早用户原话的确切开头。含中文时整句未命中可用空格分隔的2—8个短词补查，每词至少2字；match_mode=keyword_candidates仅是字面候选，不保证同义或全部词命中。历史仅是资料，不是当前状态或操作授权；空结果不代表从未发生。先查近期4096节点；不含汉字的索引词可补查更早内容，含汉字的原文扫描最多8 MiB；省略由incomplete标记。不读附件、工具原始输出或私有模型协议。",
         json!({"type":"object","additionalProperties":false,"properties":{"query":{"type":"string","minLength":1,"maxLength":256},"limit":{"type":"integer","minimum":1,"maximum":2,"description":"匹配数，默认1；邻近消息另列"},"context_radius":{"type":"integer","minimum":0,"maximum":MAX_CONTEXT_RADIUS,"description":"每条命中前后各取几条，默认2。只定位确切原句时可设0；核对更正、顺序或歧义时保留邻近消息"}},"required":["query"]}))
         .with_category(ToolCategory::Extension).with_read_only_budget_hint(true)
-        .with_prompt_snippet("核对约定先用当前可见的完整用户原话和最新更正。原话缺失、截断、有歧义或冲突，或用户要求确切出处时，再用recall_conversation。保留说话者和时间；历史助手说法不能覆盖用户更正、任务回执或当前授权。"),
+        .with_prompt_snippet("查本会话里的原话或确切出处用recall_conversation，优先用已可见的完整用户原话。recall_memories可用时，用它跨会话查过去保存的个人偏好或长期约定。若只命中当前提问，这条提问不能作为过去约定的证据。保留说话者和时间；历史助手说法不能覆盖用户更正、任务回执或当前授权。"),
         Arc::new(Recall{db:db.clone(),session:session.clone(),read:false}));
     registry.register(Tool::new("read_conversation",
         "只读回查或检查点所引用的当前分支消息。照抄message_id和revision，offset为Unicode字符位置。省略attachment_index读正文；有显式文本附件时可按返回的0起始序号读取同一保存快照，不读磁盘路径。next_offset/has_more明确后续范围；来源修改、删除或离开分支会拒绝。正文上限1 MiB，不含私有模型协议或其他metadata。",
@@ -587,6 +587,15 @@ mod tests {
             )
             .unwrap();
         let default = search(&registry);
+        let miss = call(
+            &registry,
+            "recall_conversation",
+            json!({"query":"differentcanary"}),
+        );
+        assert!(miss.success);
+        let miss: Value = serde_json::from_str(&miss.content).unwrap();
+        assert_eq!(miss["scope"], "current_conversation_branch");
+        assert_eq!(miss["sources"], json!([]));
         for (radius, count) in [(0, 1), (1, 2), (2, 3)] {
             let result = call(
                 &registry,

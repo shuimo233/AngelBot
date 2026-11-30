@@ -20,7 +20,7 @@ use crate::agent::event::{AgentEvent, ContentBlockData};
 use crate::agent::execution_kernel::{ExecutionKernel, KernelModelTurnError};
 pub(crate) use crate::agent::foreground_conversation_state::task_facts_from_steps;
 use crate::agent::foreground_conversation_state::{
-    ForegroundContextDecision, ForegroundConversationState, ForegroundHistory,
+    ForegroundContextDecision, ForegroundConversationState, ForegroundHistory, ForegroundTurnClock,
 };
 use crate::agent::foreground_tool_batch_host::{
     ForegroundToolBatchHost, ForegroundToolCallDisposition,
@@ -830,7 +830,10 @@ mod signal_tests {
         let _ = agent.run("original request", &[]).await;
 
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert_eq!(*last_seen_tail.lock().unwrap(), ["late correction"]);
+        let tail = last_seen_tail.lock().unwrap();
+        assert_eq!(tail.len(), 1);
+        let (steering, _) = tail[0].split_once("\n\n").unwrap();
+        assert_eq!(steering, "late correction");
     }
 
     impl ToolHandler for ReadFileProbeForPending {
@@ -2335,6 +2338,7 @@ impl AgentRunner {
     ) -> AgentResponse {
         self.emit(AgentEvent::Error {
             code: crate::agent::event::ErrorCode::MaxIterationsReached,
+            model_failure: None,
             message: message.clone(),
             recoverable: true,
             turn_id: Some(turn_id.to_string()),
@@ -2783,12 +2787,18 @@ impl AgentRunner {
         user_message: &str,
         history: Vec<LlmMessage>,
         attention_context: Option<&str>,
-        turn_clock: Option<TurnClock>,
+        turn_clock: Option<ForegroundTurnClock>,
     ) -> NativeAgentSliceResult {
+        let turn_clock =
+            turn_clock.unwrap_or_else(|| ForegroundTurnClock::Transient(TurnClock::now()));
+        let append_clock = match turn_clock {
+            ForegroundTurnClock::PlanAppend(clock) => Some(clock),
+            ForegroundTurnClock::Transient(_) => None,
+        };
         let (mut initial_messages, tool_schemas) = self.prepare_initial_context(
             user_message,
             ForegroundHistory::Native(&history),
-            turn_clock,
+            append_clock,
         );
         drop(history);
         if let Some(context) = attention_context {
@@ -2806,6 +2816,7 @@ impl AgentRunner {
                 &tool_schemas,
                 &mut protocol_transcript,
                 &mut private_diagnostic,
+                turn_clock,
             )
             .await;
         NativeAgentSliceResult {
@@ -3182,13 +3193,11 @@ impl AgentRunner {
             // session's surface. MCP admission is still independently limited
             // to explicitly enabled servers in the current workspace.
             "full_access" => return false,
-            // Workspace auto applies to write_file and MCP tools whose server
-            // has been explicitly enabled for this workspace. Other file
-            // operations retain their confirmation marker.
-            // This keeps confirmation semantics aligned with the user-selected
-            // execution mode rather than treating MCP as a separate, hidden
-            // fourth permission level.
-            "workspace_auto" if tool_name == "write_file" || tool_name.starts_with("mcp_") => {
+            // Both file writers enforce the active work directory during execution.
+            "workspace_auto"
+                if matches!(tool_name, "write_file" | "edit_file")
+                    || tool_name.starts_with("mcp_") =>
+            {
                 return false
             }
             _ => {}
@@ -3229,6 +3238,7 @@ impl AgentRunner {
             tool_schemas,
             &mut Vec::new(),
             &mut None,
+            ForegroundTurnClock::Transient(TurnClock::now()),
         )
         .await
     }
@@ -3240,6 +3250,7 @@ impl AgentRunner {
         tool_schemas: &[ToolSchema],
         transcript: &mut Vec<LlmMessage>,
         private_diagnostic: &mut Option<String>,
+        turn_clock: ForegroundTurnClock,
     ) -> AgentResponse {
         let session_id = self
             .session_id
@@ -3260,6 +3271,16 @@ impl AgentRunner {
         });
 
         let mut messages = initial_messages;
+        let opening_preferences = if matches!(turn_clock, ForegroundTurnClock::Transient(_))
+            && self.config.preferences.use_long_term_memory
+            && self.config.preferences.evolution_enabled
+        {
+            crate::agent::adaptive_constraints::render_opening_preference_timeline(
+                &self.config.adaptive_constraints,
+            )
+        } else {
+            String::new()
+        };
         let provider_tools =
             (self.tools_enabled && !tool_schemas.is_empty()).then_some(tool_schemas);
 
@@ -3524,10 +3545,16 @@ impl AgentRunner {
                 // a shorter per-request cap or a renewed budget after tools.
                 DEFAULT_WALL_CLOCK_BUDGET.saturating_sub(turn_wall_clock_start.elapsed()),
             );
+            let request = ForegroundConversationState::model_request(
+                &messages,
+                turn_clock,
+                &opening_preferences,
+                &steps,
+            );
             let kernel_result = execution_kernel
                 .run_model_turn(
                     self.provider.as_ref(),
-                    &messages,
+                    &request,
                     provider_tools,
                     self.thinking_settings.as_ref(),
                     Some(delta_sender.clone()),
@@ -3568,6 +3595,7 @@ impl AgentRunner {
                     );
                     self.emit(AgentEvent::Error {
                         code: crate::agent::event::ErrorCode::Timeout,
+                        model_failure: None,
                         message: "本轮时间预算已用尽，模型请求未完成；不会自动重发。".into(),
                         recoverable: true,
                         turn_id: Some(turn_id.clone()),
@@ -4239,6 +4267,7 @@ impl AgentRunner {
                             if failure_limit_reached {
                                 self.emit(AgentEvent::Error {
                                     code: crate::agent::event::ErrorCode::MaxIterationsReached,
+                                    model_failure: None,
                                     message: format!(
                                         "工具失败次数过多（{}次），终止此轮",
                                         recovery_config.max_failures_per_turn
@@ -4406,6 +4435,11 @@ impl AgentRunner {
                     );
                     self.emit(AgentEvent::Error {
                         code: e.kind.event_code(),
+                        model_failure: matches!(
+                            e.kind,
+                            crate::llm::LlmFailureKind::Protocol { .. }
+                        )
+                        .then_some(e.kind),
                         message: notice.to_string(),
                         recoverable: true,
                         turn_id: Some(turn_id.clone()),

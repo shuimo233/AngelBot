@@ -406,10 +406,12 @@ export interface LearnedPreference {
   ready: boolean;
   explicit?: boolean;
   updatedAt: number;
+  /** Unix seconds of the verified user message, when its original quote is available. */
+  sourceCreatedAt?: number;
 }
 
-export async function getLearnedPreferences(): Promise<LearnedPreference[]> {
-  return invoke<LearnedPreference[]>('get_learned_preferences');
+export async function getLearnedPreferences(query = ''): Promise<LearnedPreference[]> {
+  return invoke<LearnedPreference[]>('get_learned_preferences', { query: query.trim() });
 }
 
 export async function dismissLearnedPreference(id: string): Promise<void> {

@@ -1,7 +1,8 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { open } from '@tauri-apps/plugin-dialog';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { isTauriRuntime } from '$lib/invoke';
 import {
   confirmDesktopObservationScope,
   getDesktopTrustedAppStatuses,
@@ -13,6 +14,7 @@ import {
 import { DesktopControlSettings } from './DesktopControlSettings';
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }));
+vi.mock('$lib/invoke', () => ({ isTauriRuntime: vi.fn() }));
 vi.mock('$lib/commands/desktop', () => ({
   confirmDesktopObservationScope: vi.fn(),
   getDesktopTrustedApps: vi.fn(),
@@ -28,7 +30,13 @@ describe('DesktopControlSettings', () => {
     vi.mocked(confirmDesktopObservationScope).mockReset();
     vi.mocked(getDesktopTrustedApps).mockResolvedValue([]);
     vi.mocked(getDesktopTrustedAppStatuses).mockResolvedValue([]);
+    vi.mocked(inspectDesktopDraftTargets).mockReset();
+    vi.mocked(saveDesktopTrustedApp).mockReset();
+    vi.mocked(saveDesktopTrustedApp).mockImplementation(async (app) => ({
+      ...app, capabilities: [...app.capabilities, 'observe', 'observeImage'], createdAt: 1, updatedAt: 1,
+    }));
     vi.mocked(open).mockReset();
+    vi.mocked(isTauriRuntime).mockReturnValue(false);
   });
 
   const savedApp: TrustedDesktopApp = {
@@ -43,12 +51,15 @@ describe('DesktopControlSettings', () => {
   };
 
   it('uses the Windows file picker to configure a trusted application', async () => {
+    vi.mocked(isTauriRuntime).mockReturnValue(true);
     vi.mocked(open).mockResolvedValue('C:\\Program Files\\Example App\\example.exe');
     const user = userEvent.setup();
 
     render(<DesktopControlSettings />);
-    await waitFor(() => expect(getDesktopTrustedApps).toHaveBeenCalled());
-    await user.click(screen.getByRole('button', { name: '选择程序' }));
+    const add = screen.getByRole('button', { name: '添加应用' });
+    expect(screen.queryByLabelText('程序路径')).not.toBeInTheDocument();
+    await waitFor(() => expect(add).toBeEnabled());
+    await user.click(add);
 
     expect(open).toHaveBeenCalledWith(expect.objectContaining({
       directory: false,
@@ -58,7 +69,61 @@ describe('DesktopControlSettings', () => {
       'C:\\Program Files\\Example App\\example.exe',
     );
     expect(screen.getByLabelText('显示名称')).toHaveValue('example');
-    expect(screen.getByLabelText(/内部标识/)).toHaveValue('example');
+    expect(screen.queryByLabelText(/内部标识/)).not.toBeInTheDocument();
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(saveDesktopTrustedApp).not.toHaveBeenCalled();
+  });
+
+  it('allows a manual path in the browser and keeps a cancelled editor unsaved', async () => {
+    vi.mocked(isTauriRuntime).mockReturnValue(false);
+    const user = userEvent.setup();
+    render(<DesktopControlSettings />);
+    const add = screen.getByRole('button', { name: '添加应用' });
+    await waitFor(() => expect(add).toBeEnabled());
+    await user.click(add);
+    expect(screen.queryByRole('button', { name: '选择程序' })).not.toBeInTheDocument();
+    expect(open).not.toHaveBeenCalled();
+    await user.type(screen.getByLabelText('程序路径'), 'C:\\Apps\\手写应用.exe');
+    expect(screen.getByLabelText('显示名称')).toHaveValue('手写应用');
+    await user.click(screen.getByRole('button', { name: '取消' }));
+    expect(screen.queryByLabelText('程序路径')).not.toBeInTheDocument();
+    expect(add).toHaveFocus();
+    expect(saveDesktopTrustedApp).not.toHaveBeenCalled();
+  });
+
+  it('cancels the native picker without saving', async () => {
+    vi.mocked(isTauriRuntime).mockReturnValue(true);
+    vi.mocked(open).mockResolvedValue(null);
+    const user = userEvent.setup();
+    render(<DesktopControlSettings />);
+    const add = screen.getByRole('button', { name: '添加应用' });
+    await waitFor(() => expect(add).toBeEnabled());
+    await user.click(add);
+    expect(screen.queryByLabelText('程序路径')).not.toBeInTheDocument();
+    expect(add).toHaveFocus();
+    expect(saveDesktopTrustedApp).not.toHaveBeenCalled();
+  });
+
+  it('uses a fresh ID for a same-named executable and preserves the old ID when editing', async () => {
+    vi.mocked(isTauriRuntime).mockReturnValue(true);
+    const existing = { ...savedApp, displayName: 'chat' };
+    vi.mocked(getDesktopTrustedApps).mockResolvedValue([existing]);
+    vi.mocked(open).mockResolvedValue('D:\\Other\\chat.exe');
+    const user = userEvent.setup();
+    render(<DesktopControlSettings />);
+    const add = screen.getByRole('button', { name: '添加应用' });
+    await waitFor(() => expect(add).toBeEnabled());
+    await user.click(add);
+    expect(screen.getByLabelText('显示名称')).toHaveValue('chat');
+    await user.click(screen.getByRole('button', { name: '添加并允许查看' }));
+    expect(saveDesktopTrustedApp).toHaveBeenCalledWith(expect.objectContaining({
+      id: expect.stringMatching(/^app-[a-f\d-]{36}$/i),
+      executablePath: 'D:\\Other\\chat.exe', displayName: 'chat', capabilities: ['launch'],
+    }));
+    await user.click(await screen.findByRole('button', { name: '编辑' }));
+    expect(screen.getByLabelText('程序路径')).toHaveValue(existing.executablePath);
+    await user.click(screen.getByRole('button', { name: '保存配置' }));
+    expect(saveDesktopTrustedApp).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'chat', executablePath: existing.executablePath }));
   });
 
   it('shows when a configured application must be repaired', async () => {
@@ -89,15 +154,14 @@ describe('DesktopControlSettings', () => {
   it('allows a view-only app without a separate observation checkbox', async () => {
     const user = userEvent.setup();
     render(<DesktopControlSettings />);
-    await waitFor(() => expect(getDesktopTrustedApps).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByRole('button', { name: '添加应用' })).toBeEnabled());
+    await user.click(screen.getByRole('button', { name: '添加应用' }));
     await user.type(screen.getByLabelText('程序路径'), 'C:\\Apps\\viewer.exe');
-    await user.type(screen.getByLabelText('显示名称'), 'Viewer');
-    await user.type(screen.getByLabelText(/内部标识/), 'viewer');
     await user.click(screen.getByLabelText('允许打开应用'));
     expect(screen.queryByLabelText(/允许 AngelBot 查看应用当前页面/)).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '添加并允许查看' }));
     await waitFor(() => expect(saveDesktopTrustedApp).toHaveBeenCalledWith(expect.objectContaining({
-      id: 'viewer',
+      displayName: 'viewer',
       capabilities: [],
       draftSelector: null,
     })));
@@ -106,17 +170,16 @@ describe('DesktopControlSettings', () => {
   it('keeps generic text filling off until the user grants it for an app', async () => {
     const user = userEvent.setup();
     render(<DesktopControlSettings />);
-    await waitFor(() => expect(getDesktopTrustedApps).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByRole('button', { name: '添加应用' })).toBeEnabled());
+    await user.click(screen.getByRole('button', { name: '添加应用' }));
 
     expect(screen.getByLabelText('允许填写普通文本字段')).not.toBeChecked();
     await user.type(screen.getByLabelText('程序路径'), 'C:\\Apps\\editor.exe');
-    await user.type(screen.getByLabelText('显示名称'), 'Editor');
-    await user.type(screen.getByLabelText(/内部标识/), 'editor');
     await user.click(screen.getByLabelText('允许填写普通文本字段'));
     await user.click(screen.getByRole('button', { name: '添加并允许查看' }));
 
     await waitFor(() => expect(saveDesktopTrustedApp).toHaveBeenCalledWith(expect.objectContaining({
-      id: 'editor',
+      displayName: 'editor',
       capabilities: ['launch', 'fill'],
       draftSelector: null,
     })));
@@ -128,7 +191,7 @@ describe('DesktopControlSettings', () => {
     const user = userEvent.setup();
     render(<DesktopControlSettings />);
 
-    expect(screen.getByLabelText('操作控件')).not.toBeChecked();
+    expect(screen.queryByLabelText('操作控件')).not.toBeInTheDocument();
     await user.click(await screen.findByRole('button', { name: '编辑' }));
     expect(screen.getByLabelText('操作控件')).not.toBeChecked();
     await user.click(screen.getByRole('button', { name: '保存配置' }));
@@ -145,7 +208,7 @@ describe('DesktopControlSettings', () => {
     await waitFor(() => expect(saveDesktopTrustedApp).toHaveBeenLastCalledWith(expect.objectContaining({
       id: 'chat', capabilities: ['launch', 'interact'],
     })));
-    expect(screen.getByLabelText('操作控件')).not.toBeChecked();
+    expect(screen.queryByLabelText('操作控件')).not.toBeInTheDocument();
   });
 
   it('loads an existing explicit interaction grant and labels it distinctly from observation', async () => {
@@ -230,16 +293,85 @@ describe('DesktopControlSettings', () => {
     })));
   });
 
-  it('requires a saved app before discovering, and reports empty or failed scans', async () => {
+  it('registers a new app before looking for a draft target and saves the draft grant separately', async () => {
+    vi.mocked(isTauriRuntime).mockReturnValue(true);
+    vi.mocked(open).mockResolvedValue('C:\\Apps\\new-chat.exe');
+    vi.mocked(inspectDesktopDraftTargets).mockImplementation(async (appId) => ({ appId, candidates: [{ name: '新消息' }] }));
+    vi.mocked(saveDesktopTrustedApp).mockImplementation(async (app) => {
+      const saved = { ...app, capabilities: [...app.capabilities, 'observe', 'observeImage'] as TrustedDesktopApp['capabilities'], createdAt: 2, updatedAt: 2 };
+      vi.mocked(getDesktopTrustedApps).mockResolvedValue([saved]);
+      return saved;
+    });
     const user = userEvent.setup();
-    const view = render(<DesktopControlSettings />);
+    render(<DesktopControlSettings />);
+    const add = screen.getByRole('button', { name: '添加应用' });
+    await waitFor(() => expect(add).toBeEnabled());
+    await user.click(add);
     await user.click(screen.getByLabelText('允许填写消息草稿'));
-    expect(screen.getByRole('button', { name: '查找当前窗口的输入框' })).toBeDisabled();
-    expect(screen.getByText(/新应用请先只勾选/)).toBeInTheDocument();
+    expect(screen.getByLabelText('允许填写普通文本字段')).not.toBeChecked();
+    expect(screen.getByLabelText('操作控件')).not.toBeChecked();
+    expect(inspectDesktopDraftTargets).not.toHaveBeenCalled();
+    expect(saveDesktopTrustedApp).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: '添加并查找输入框' }));
 
+    const choice = await screen.findByRole('button', { name: '选择“新消息”' });
+    const [registration] = vi.mocked(saveDesktopTrustedApp).mock.calls[0];
+    expect(registration).toMatchObject({ displayName: 'new-chat', capabilities: ['launch'], draftSelector: null });
+    expect(inspectDesktopDraftTargets).toHaveBeenCalledWith(registration.id);
+    expect(screen.getByRole('heading', { name: '编辑应用' })).toBeVisible();
+    expect(screen.getByLabelText('允许填写消息草稿')).toBeChecked();
+    expect(screen.getByRole('button', { name: '保存配置' })).toBeDisabled();
+    await user.click(choice);
+    expect(saveDesktopTrustedApp).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByRole('button', { name: '保存配置' }));
+    expect(saveDesktopTrustedApp).toHaveBeenLastCalledWith(expect.objectContaining({
+      id: registration.id, capabilities: ['launch', 'draft'], draftSelector: '新消息',
+    }));
+  });
+
+  it('keeps the new app editable and skips inspection when the executable is already registered', async () => {
+    vi.mocked(isTauriRuntime).mockReturnValue(true);
+    vi.mocked(getDesktopTrustedApps).mockResolvedValue([savedApp]);
+    vi.mocked(open).mockResolvedValue(savedApp.executablePath);
+    vi.mocked(saveDesktopTrustedApp).mockRejectedValueOnce('This executable is already trusted under another application ID');
+    const user = userEvent.setup();
+    render(<DesktopControlSettings />);
+    const add = screen.getByRole('button', { name: '添加应用' });
+    await waitFor(() => expect(add).toBeEnabled());
+    await user.click(add);
+    await user.click(screen.getByLabelText('允许填写消息草稿'));
+    await user.click(screen.getByRole('button', { name: '添加并查找输入框' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('此程序已在列表中，请从对应的一行编辑。');
+    const [attempt] = vi.mocked(saveDesktopTrustedApp).mock.calls[0];
+    expect(attempt.id).not.toBe(savedApp.id);
+    expect(inspectDesktopDraftTargets).not.toHaveBeenCalled();
+    expect(screen.getByRole('heading', { name: '添加应用' })).toBeVisible();
+    expect(screen.getByLabelText('程序路径')).toHaveValue(savedApp.executablePath);
+  });
+
+  it('does not start a window inspection after leaving the settings page', async () => {
+    vi.mocked(isTauriRuntime).mockReturnValue(true);
+    vi.mocked(open).mockResolvedValue('C:\\Apps\\new-chat.exe');
+    let completeSave!: (saved: TrustedDesktopApp) => void;
+    vi.mocked(saveDesktopTrustedApp).mockImplementationOnce(() => new Promise((resolve) => { completeSave = resolve; }));
+    const user = userEvent.setup();
+    const { unmount } = render(<DesktopControlSettings />);
+    const add = screen.getByRole('button', { name: '添加应用' });
+    await waitFor(() => expect(add).toBeEnabled());
+    await user.click(add);
+    await user.click(screen.getByLabelText('允许填写消息草稿'));
+    await user.click(screen.getByRole('button', { name: '添加并查找输入框' }));
+    const [registration] = vi.mocked(saveDesktopTrustedApp).mock.calls[0];
+    unmount();
+    await act(async () => completeSave({ ...registration, createdAt: 2, updatedAt: 2 }));
+    expect(inspectDesktopDraftTargets).not.toHaveBeenCalled();
+    expect(saveDesktopTrustedApp).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports empty or failed scans for a saved app', async () => {
+    const user = userEvent.setup();
     vi.mocked(getDesktopTrustedApps).mockResolvedValue([savedApp]);
     vi.mocked(inspectDesktopDraftTargets).mockResolvedValueOnce({ appId: 'chat', candidates: [] });
-    view.unmount();
     render(<DesktopControlSettings />);
     await user.click(await screen.findByRole('button', { name: '编辑' }));
     await user.click(screen.getByLabelText('允许填写消息草稿'));

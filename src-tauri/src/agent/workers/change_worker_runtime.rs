@@ -489,10 +489,10 @@ fn run_codex_candidate(
     if remaining <= 0 {
         return None;
     }
-    let heartbeat = || Heartbeat {
+    let heartbeat = |phase: codex_cli::CodexPhase| Heartbeat {
         attempt_id: context.attempt.attempt_id.clone(),
         epoch: context.attempt.epoch,
-        stage: "codex_running".into(),
+        stage: phase.heartbeat_stage().into(),
         progress_percent: 0,
         budget_remaining: "bounded".into(),
         evidence_refs: vec![],
@@ -501,14 +501,15 @@ fn run_codex_candidate(
         "Implement this bounded coding task in the current candidate checkout. Leave changes uncommitted for independent review. Do not push, change Git configuration, edit outside the checkout, or use network tools. Run only relevant local checks.\n\nTask: {}\n\nAcceptance criteria: {}",
         context.brief.goal, context.brief.completion_criteria.join("; ")
     );
-    sink.heartbeat(heartbeat()).ok()?;
+    sink.heartbeat(heartbeat(codex_cli::CodexPhase::Launch))
+        .ok()?;
     let timeout = MODEL_TIMEOUT.min(Duration::from_millis(remaining as u64));
     let run = provider.with_candidate_executor(
         &access.identity,
         access.capability.clone(),
         |candidate| {
-            codex_cli::run(executable, candidate, prompt, cancelled, timeout, || {
-                sink.heartbeat(heartbeat()).is_ok()
+            codex_cli::run(executable, candidate, prompt, cancelled, timeout, |phase| {
+                sink.heartbeat(heartbeat(phase)).is_ok()
             })
         },
     );

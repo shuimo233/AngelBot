@@ -1,0 +1,48 @@
+.right-panel-content:has(> .delegation-detail) { padding: 0; overflow: hidden; }
+.delegation-detail {
+  display: flex; flex-direction: column; height: 100%; min-height: 0;
+  color: var(--color-text); background: var(--color-surface);
+}
+.delegation-content { flex: 1; min-height: 0; overflow: auto; padding: 12px clamp(14px, 4cqw, 28px) 26px; }
+.delegation-detail button { font: inherit; cursor: pointer; }
+.delegation-detail button:focus-visible { outline: 2px solid var(--ui-focus); outline-offset: 2px; }
+.delegation-back, .delegation-link {
+  background: none; border: none; color: var(--color-text-secondary); padding: 3px 0; font-size: .9em !important;
+}
+.delegation-content > h3 { margin: 13px 0 3px; font-size: 1.36em; line-height: 1.4; overflow-wrap: anywhere; }
+.delegation-content > h3:focus { outline: none; }
+.delegation-phase, .delegation-reviewed { color: var(--color-text-secondary); margin: 4px 0 16px; font-size: .91em; }
+.delegation-phase::before { content: ''; display: inline-block; width: .45em; height: .45em; margin-right: .5em; vertical-align: .12em; border-radius: 50%; background: var(--color-accent, currentColor); }
+.delegation-summary, .delegation-questions { overflow-wrap: anywhere; }
+.delegation-questions { border-inline-start: 2px solid var(--color-border); padding-inline-start: 10px; }
+.delegation-files > h4 { margin: 18px 0 6px; font-size: .95em; }
+.delegation-files > h4 small { margin-left: 4px; font-weight: normal; color: var(--color-muted); }
+.delegation-picker { display: flex; flex-wrap: wrap; gap: 5px; margin: 4px 0 8px; }
+.delegation-picker button, .delegation-views button { border: none; background: transparent; color: var(--color-text-secondary); border-radius: 4px; padding: 4px 7px; overflow-wrap: anywhere; }
+.delegation-picker button[aria-pressed=true], .delegation-views button[aria-pressed=true] { background: var(--color-surface-hover); color: var(--color-text); }
+.delegation-document { border: 1px solid var(--color-border); border-radius: 9px; overflow: hidden; }
+.delegation-path { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; padding: 9px 12px; border-bottom: 1px solid var(--color-border); background: var(--color-surface-hover); overflow-wrap: anywhere; }
+.delegation-path span { font-size: .84em; color: var(--color-text-secondary); }
+.delegation-views { display: flex; gap: 3px; padding: 4px 6px; border-bottom: 1px solid var(--color-border); font-size: .84em; }
+.delegation-code { overflow: auto; max-height: 52vh; padding: 6px 0; }
+.delegation-diff-nav { display: flex; align-items: center; gap: 4px; padding: 3px 8px; color: var(--color-text-secondary); font-size: .84em; }
+.delegation-diff-nav span { margin-inline-end: auto; font-variant-numeric: tabular-nums; }
+.delegation-diff-nav button { border: none; border-radius: 4px; padding: 4px 7px; background: transparent; color: inherit; }
+.delegation-diff-nav button:hover:enabled { background: var(--color-surface-hover); color: var(--color-text); }
+.delegation-diff-nav button:disabled { color: var(--color-muted); opacity: .6; cursor: default; }
+.delegation-line { display: grid; grid-template-columns: 4ch minmax(max-content, 1fr); width: max-content; min-width: 100%; font: .87em/1.75 Consolas, monospace; }
+.delegation-line span { text-align: right; color: var(--color-muted); user-select: none; }
+.delegation-line code { white-space: pre; padding: 0 9px; font: inherit; }
+.delegation-line.added { background: color-mix(in srgb, #60995c 17%, transparent); }
+.delegation-line.removed { background: color-mix(in srgb, #c56c67 15%, transparent); }
+.delegation-note { padding: 7px 12px; color: var(--color-text-secondary); font-size: .9em; }
+.delegation-document .file-preview-content { max-height: 52vh; overflow: auto; }
+.delegation-reading .file-preview-markdown { max-height: 52vh; overflow: auto; padding: 12px 16px; }
+.delegation-reading .file-preview-markdown > * + * { margin-block-start: .65em; }
+.delegation-reading .file-preview-markdown :is(ul, ol) { padding-inline-start: 1.6em; }
+.delegation-reading .document-html-preview { height: clamp(14rem, 52vh, 36rem); }
+.delegation-reviewed { margin-top: 11px; }
+.delegation-footer { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 6px 10px; border-top: 1px solid var(--color-border); padding: 10px clamp(12px, 4cqw, 24px); }
+.delegation-footer p { margin: 0; flex: 0 0 100%; overflow-wrap: anywhere; }
+.delegation-apply { border: 0; border-radius: var(--radius-control); padding: 6px 14px; background: var(--color-text); color: var(--color-surface); }
+.delegation-apply:disabled { opacity: .6; cursor: default; }

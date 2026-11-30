@@ -1500,6 +1500,7 @@ struct InspectDesktopCapabilitiesHandler {
 struct OpenTrustedAppHandler {
     db: Arc<Mutex<Connection>>,
     adapter: Arc<dyn crate::desktop_control::DesktopAdapter>,
+    executable_paths: HashMap<String, String>,
 }
 
 struct ObserveTrustedAppWindowHandler {
@@ -1747,6 +1748,14 @@ impl ToolHandler for OpenTrustedAppHandler {
             Ok(value) => value,
             Err(error) => return ToolResult::error(self.name(), error),
         };
+        // The confirmation surface is assembled before the pending step is
+        // durably armed. Reject a settings replacement that lands before dispatch.
+        if self.executable_paths.get(&app.id) != Some(&app.executable_path) {
+            return ToolResult::error(
+                self.name(),
+                "Trusted executable changed; request opening the app again",
+            );
+        }
         desktop_result(
             self.name(),
             self.adapter
@@ -2456,13 +2465,18 @@ pub fn register_desktop_handlers(
         }),
     );
     if !launch_ids.is_empty() {
+        let executable_paths = trusted_apps
+            .iter()
+            .filter(|app| launch_ids.contains(&app.id))
+            .map(|app| (app.id.clone(), app.executable_path.clone()))
+            .collect();
         registry.register(
             Tool::new(
                 "open_trusted_app",
                 "Open an enabled application from the user's trusted desktop allowlist. Pass only one of the configured app IDs; arbitrary executable paths and arguments are not accepted. A dispatched receipt means only that Windows received the launch request; observe the app to establish readiness before requesting a field write.",
                 serde_json::json!({"type":"object","properties":{"app_id":{"type":"string","enum":launch_ids,"description":"Configured trusted application ID"}},"required":["app_id"],"additionalProperties":false}),
             ).with_confirmation(true).with_category(ToolCategory::Platform),
-            Arc::new(OpenTrustedAppHandler { db: db.clone(), adapter: adapter.clone() }),
+            Arc::new(OpenTrustedAppHandler { db: db.clone(), adapter: adapter.clone(), executable_paths }),
         );
     }
     if !observe_ids.is_empty() {

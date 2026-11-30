@@ -278,6 +278,11 @@ impl<'a> ForegroundToolSurface<'a> {
             session_id.clone(),
             self.state.db.clone(),
         );
+        crate::commands::foreground_delegation_control::register_status_reader(
+            &mut registry,
+            session_id.clone(),
+            self.state.db.clone(),
+        );
         // An absent service cannot accept any of these calls. Do not advertise
         // dead capabilities; a running service still exposes the entire fixed
         // contract, including controls for work created later in this turn.
@@ -481,7 +486,7 @@ mod tests {
         delegated_sandbox_root_from_app_data_dir, normalize_agent_execution_permission,
         ForegroundToolSurface,
     };
-    use crate::agent::{ToolCall, ToolCancellation, ToolExecutionContext};
+    use crate::agent::{ToolCall, ToolCancellation, ToolExecutionContext, ToolRegistry};
     use crate::AppState;
     use rusqlite::{params, Connection};
     use serde_json::json;
@@ -1052,6 +1057,67 @@ mod tests {
                 .contains("recall_memories"),
             "one request's opt-out must not mutate a different registry"
         );
+    }
+
+    #[test]
+    fn delegation_status_is_read_only_scoped_and_keeps_terminal_executor_identity() {
+        let workspace = tempfile::tempdir().unwrap();
+        let state = state_with_pending_network_confirmation(workspace.path());
+        let surface = ForegroundToolSurface::new(&state, None);
+        let tools = surface.build_for_session("network-session".into()).unwrap();
+        let other = surface.build_for_session("personal-main".into()).unwrap();
+        let db = state.db.lock().unwrap();
+        for time in 1..=14 {
+            let (id, executor, status) = if time == 1 {
+                ("external".to_owned(), "codex_cli", "completed")
+            } else {
+                (format!("local-{time}"), "internal", "running")
+            };
+            db.execute("INSERT INTO work_packages(id,session_id,owner_profile_id,workspace_key,task_shape,worker_profile,worker_policy_version,scope_digest,capability_scope_ref,capability_expires_at,candidate_version,status,created_at,updated_at)
+                VALUES (?1,'network-session',1,'wk','change','implementer',1,'scope','approved',100,0,'active',1,1)", [&id]).unwrap();
+            db.execute("INSERT INTO delegations(id,session_id,message_id,parent_run_id,work_package_id,objective,brief_json,status,state_version,created_at,updated_at,executor)
+                VALUES (?1,'network-session','network-reply','network-reply',?1,'same objective','{}',?2,0,1,?3,?4)", rusqlite::params![id,status,time,executor]).unwrap();
+        }
+        let before = db.total_changes();
+        drop(db);
+        let read = |registry: &ToolRegistry, args| {
+            registry
+                .execute(
+                    &ToolCall::new("get_delegation_status".into(), args),
+                    "lookup",
+                    workspace.path(),
+                )
+                .result
+        };
+        let filtered = read(&tools, json!({"executor":"codex_cli"}));
+        assert!(filtered.success, "{}", filtered.content);
+        let data: serde_json::Value = serde_json::from_str(&filtered.content).unwrap();
+        let tasks = data["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["id"], "external");
+        assert_eq!(tasks[0]["status"], "completed");
+        assert_eq!(tasks[0]["executor"], "codex_cli");
+        assert!(tasks[0]["stage"].is_null());
+        let exact = read(&tools, json!({"delegation_id":"external"}));
+        assert!(exact.success);
+        assert_eq!(exact.content, filtered.content);
+        let recent = read(&tools, json!({}));
+        assert!(recent.success);
+        let recent: serde_json::Value = serde_json::from_str(&recent.content).unwrap();
+        assert_eq!(recent["tasks"].as_array().unwrap().len(), 5);
+        assert_eq!(recent["tasks"][0]["id"], "local-14");
+        let foreign = read(&other, json!({"delegation_id":"external"}));
+        let missing = read(&tools, json!({"delegation_id":"missing"}));
+        assert!(foreign.success && missing.success);
+        assert_eq!(foreign.content, missing.content);
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&missing.content).unwrap()["tasks"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!read(&other, json!({"session_id":"network-session"})).success);
+        assert_eq!(state.db.lock().unwrap().total_changes(), before);
     }
 
     #[test]

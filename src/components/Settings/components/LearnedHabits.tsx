@@ -4,9 +4,12 @@ import {
   getLearnedPreferences,
   type LearnedPreference,
 } from '$lib/commands/memory';
+import { Input } from '../../../ui';
 
 export function LearnedHabits({ enabled }: { enabled: boolean }) {
   const [habits, setHabits] = useState<LearnedPreference[]>([]);
+  const [search, setSearch] = useState('');
+  const query = search.trim();
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -19,19 +22,27 @@ export function LearnedHabits({ enabled }: { enabled: boolean }) {
     setError(null);
     setNotice(null);
     try {
-      const records = await getLearnedPreferences();
+      const records = await getLearnedPreferences(query);
       if (request === revision.current) setHabits(records);
     } catch {
       if (request === revision.current) setError('暂时无法读取习惯记录，请重试。');
     } finally {
       if (request === revision.current) setLoading(false);
     }
-  }, []);
+  }, [query]);
 
   useEffect(() => {
-    void load();
-    return () => { revision.current += 1; };
-  }, [load]);
+    setHabits([]);
+    setError(null);
+    setNotice(null);
+    setLoading(true);
+    const timer = query ? window.setTimeout(() => void load(), 200) : undefined;
+    if (!query) void load();
+    return () => {
+      window.clearTimeout(timer);
+      revision.current += 1;
+    };
+  }, [load, query]);
 
   const dismiss = async (habit: LearnedPreference) => {
     const request = ++revision.current;
@@ -56,39 +67,41 @@ export function LearnedHabits({ enabled }: { enabled: boolean }) {
       <div className="evolution-proposals-header">
         <div>
           <h4>交流偏好与习惯</h4>
-          <p>你明确表达的稳定偏好可直接沿用；观察到的习惯仍需重复证据。不再沿用会停止使用这条记录，不会删除原对话或其他记忆。</p>
+          <p>这里的记录来自平时聊天。你可以随时停止沿用。</p>
         </div>
-        <button className="btn btn-secondary btn-sm" onClick={() => void load()} disabled={loading || busyId !== null}>
-          {loading ? '读取中...' : '刷新习惯'}
+        <button className="btn btn-ghost btn-sm" aria-label="刷新习惯" onClick={() => void load()} disabled={loading || busyId !== null}>
+          {loading ? '读取中…' : '刷新'}
         </button>
       </div>
+      <Input type="search" aria-label="搜索全部习惯" placeholder="搜索全部习惯"
+        value={search} onChange={(event) => setSearch(event.target.value)} disabled={busyId !== null} />
       {error && <p className="proposal-error" role="alert">{error}</p>}
       {notice && <p role="status">{notice}</p>}
       {!loading && !error && habits.length === 0 && (
         <p className="proposal-empty">
-          {enabled
+          {query ? '没有找到匹配的习惯。' : enabled
             ? '暂时没有可显示的习惯记录。自然聊天就好，不必逐条填写。'
             : '暂时没有可显示的习惯记录；偏好学习已暂停。'}
         </p>
       )}
-      <div className="proposal-list" role="list" aria-label="近期习惯记录">
+      <div className="personality-habit-list" role="list" aria-label={query ? '习惯搜索结果' : '近期习惯记录'} aria-busy={loading}>
         {habits.map((habit) => (
-          <div className="proposal-item" role="listitem" key={habit.id}>
+          <div className="personality-habit" role="listitem" key={habit.id}>
+            <p>{habit.content}</p>
             <div className="proposal-meta">
               <span>{!enabled ? '已暂停沿用' : habit.ready ? '可作为回应参考' : '还在了解'}</span>
-              <span>{habit.explicit ? '你明确表达的偏好' : '观察到的习惯'}</span>
+              <span>{!habit.explicit ? '观察到的习惯' : habit.sourceCreatedAt == null
+                ? '已保存的偏好 · 原话未核实'
+                : `你在 ${new Date(habit.sourceCreatedAt * 1000).toLocaleDateString()} 说过`}</span>
             </div>
-            <p>{habit.content}</p>
-            <div className="proposal-actions">
               <button
-                className="btn btn-secondary btn-sm"
+                className="btn btn-ghost btn-sm"
                 aria-label={`不再沿用：${habit.content}`}
                 onClick={() => void dismiss(habit)}
                 disabled={loading || busyId !== null}
               >
                 {busyId === habit.id ? '正在停止...' : '不再沿用'}
               </button>
-            </div>
           </div>
         ))}
       </div>

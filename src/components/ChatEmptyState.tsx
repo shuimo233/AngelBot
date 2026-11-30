@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useKnowledgeStore } from '$stores/knowledge';
 import { useNavigationStore } from '$stores/navigation';
 import { useWorkspacesStore } from '$stores/workspaces';
@@ -7,14 +7,7 @@ import { AssistantAvatar, useActiveAssistantName } from './AssistantAvatar';
 export { pickTodayAutomations } from './WorkspaceReminders';
 
 const DISMISS_PREFIX = 'angelbot.emptyState.dismissed.';
-
-export type SuggestionAction = 'open-knowledge';
-
-export interface EmptyStateSuggestion {
-  key: string;
-  text: string;
-  action: SuggestionAction;
-}
+const KNOWLEDGE_SUGGESTION_KEY = 'no-knowledge';
 
 export interface StarterPrompt {
   key: string;
@@ -68,41 +61,31 @@ export function greetingForHour(hour: number): string {
   return '晚上好';
 }
 
-/** 建议全部来自真实本地状态；null 表示尚未加载完成。 */
-export function buildSuggestions(input: { knowledgeCount: number | null }): EmptyStateSuggestion[] {
-  const suggestions: EmptyStateSuggestion[] = [];
-  if (input.knowledgeCount === 0) {
-    suggestions.push({ key: 'no-knowledge', text: '添加你的第一条资料，让 AngelBot 能引用它', action: 'open-knowledge' });
-  }
-  return suggestions;
-}
-
-export function isSuggestionDismissed(key: string): boolean {
+function isSuggestionDismissed(): boolean {
   try {
-    return localStorage.getItem(DISMISS_PREFIX + key) === '1';
+    return localStorage.getItem(DISMISS_PREFIX + KNOWLEDGE_SUGGESTION_KEY) === '1';
   } catch {
     return false;
   }
 }
 
-export function dismissSuggestion(key: string): void {
+function dismissSuggestion(): void {
   try {
-    localStorage.setItem(DISMISS_PREFIX + key, '1');
+    localStorage.setItem(DISMISS_PREFIX + KNOWLEDGE_SUGGESTION_KEY, '1');
   } catch {
     // localStorage 不可用时忽略，建议下次仍会展示
   }
 }
 
-export function ChatStarterPrompts({ isProject, hidden, onDraftSelect }: {
+export function ChatStarterPrompts({ isProject, onDraftSelect }: {
   isProject: boolean;
-  hidden: boolean;
   onDraftSelect: (prompt: string) => void;
 }) {
   return (
-    <section className="messages-empty-starters" aria-label="对话示例" aria-hidden={hidden || undefined}>
+    <section className="messages-empty-starters" aria-label="对话示例">
       {starterPromptsForWorkspace(isProject).map((starter) => (
         <button key={starter.key} type="button" className="messages-empty-starter"
-          disabled={hidden} onClick={() => onDraftSelect(starter.prompt)}>
+          onClick={() => onDraftSelect(starter.prompt)}>
           {starter.title}
         </button>
       ))}
@@ -112,71 +95,46 @@ export function ChatStarterPrompts({ isProject, hidden, onDraftSelect }: {
 
 export function ChatEmptyState() {
   const assistantName = useActiveAssistantName();
-  const knowledgeEntries = useKnowledgeStore((state) => state.entries);
-  const knowledgeLoading = useKnowledgeStore((state) => state.isLoading);
-  const setPage = useNavigationStore((state) => state.setPage);
-  const workspaces = useWorkspacesStore((state) => state.workspaces);
-  const activeWorkspaceId = useWorkspacesStore((state) => state.activeWorkspaceId);
-
-  const [dismissedKeys, setDismissedKeys] = useState<string[]>([]);
-
-  useEffect(() => {
-    if (knowledgeEntries.length === 0 && !knowledgeLoading) {
-      void useKnowledgeStore.getState().loadKnowledge();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const activeWorkspace = workspaces.find((workspace) => workspace.id === activeWorkspaceId);
-  const isProject = activeWorkspace?.kind === 'project';
-
-  const suggestions = useMemo(
-    () => buildSuggestions({
-      knowledgeCount: knowledgeLoading ? null : knowledgeEntries.length,
-    }).filter((item) => !dismissedKeys.includes(item.key) && !isSuggestionDismissed(item.key)),
-    [knowledgeEntries.length, knowledgeLoading, dismissedKeys],
-  );
-
-  const handleSuggestion = (suggestion: EmptyStateSuggestion) => {
-    if (suggestion.action === 'open-knowledge') setPage('knowledge');
-  };
-
-  const handleDismiss = (key: string) => {
-    dismissSuggestion(key);
-    setDismissedKeys((prev) => [...prev, key]);
-  };
+  const activeWorkspaceKind = useWorkspacesStore((state) =>
+    state.workspaces.find((workspace) => workspace.id === state.activeWorkspaceId)?.kind);
 
   return (
     <div className="messages-empty">
-      {activeWorkspace?.kind === 'personal' ? <div className="messages-empty-identity">
+      {activeWorkspaceKind === 'personal' ? <div className="messages-empty-identity">
         <AssistantAvatar />
         <div><p className="messages-empty-name">{assistantName}</p><h2 className="messages-empty-title">{greetingForHour(new Date().getHours())}</h2></div>
       </div> : <h2 className="messages-empty-title">{greetingForHour(new Date().getHours())}</h2>}
-      {isProject && <p className="messages-empty-hint">在工作台查看文件和任务。</p>}
+      {activeWorkspaceKind === 'project' && <p className="messages-empty-hint">在工作台查看文件和任务。</p>}
+    </div>
+  );
+}
 
-      {suggestions.length > 0 && (
-        <ul className="messages-empty-suggestions">
-          {suggestions.map((suggestion) => (
-            <li key={suggestion.key} className="messages-empty-suggestion">
-              <button
-                type="button"
-                className="messages-empty-suggestion-action"
-                onClick={() => handleSuggestion(suggestion)}
-              >
-                {suggestion.text}
-              </button>
-              <button
-                type="button"
-                className="messages-empty-suggestion-dismiss"
-                aria-label={`忽略建议：${suggestion.text}`}
-                onClick={() => handleDismiss(suggestion.key)}
-              >
-                ×
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
+export function ChatKnowledgeSuggestion({ onDismiss }: { onDismiss?: () => void }) {
+  const hasKnowledge = useKnowledgeStore((state) => state.entries.length > 0);
+  const hasLoaded = useKnowledgeStore((state) => state.hasLoaded);
+  const knowledgeLoading = useKnowledgeStore((state) => state.isLoading);
+  const knowledgeError = useKnowledgeStore((state) => state.error);
+  const setPage = useNavigationStore((state) => state.setPage);
+  const [dismissed, setDismissed] = useState(isSuggestionDismissed);
+  const [checked, setChecked] = useState(false);
+
+  useEffect(() => {
+    if (dismissed || hasKnowledge || hasLoaded || checked) return;
+    setChecked(true);
+    const state = useKnowledgeStore.getState();
+    if (!state.isLoading && !state.hasLoaded) void state.loadKnowledge();
+  }, [checked, dismissed, hasKnowledge, hasLoaded]);
+
+  if (dismissed || hasKnowledge || !hasLoaded || knowledgeLoading || knowledgeError) return null;
+  return (
+    <div className="messages-empty-suggestion">
+      <button type="button" className="messages-empty-suggestion-action" onClick={() => setPage('knowledge')}>
+        添加第一条资料
+      </button>
+      <button type="button" className="messages-empty-suggestion-dismiss" aria-label="忽略添加资料建议"
+        onClick={() => { dismissSuggestion(); setDismissed(true); onDismiss?.(); }}>
+        ×
+      </button>
     </div>
   );
 }

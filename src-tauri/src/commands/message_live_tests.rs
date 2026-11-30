@@ -696,6 +696,8 @@ fn configured_model_completes_bounded_file_task() {
             personality: None,
             preferences: None,
             thinking_effort: Some("low".into()),
+            model_override: None,
+            fast_mode: None,
             web_search_setup: None,
         };
         if phase == "resume" && permission == "ask" {
@@ -976,7 +978,7 @@ async fn verify_live_learning(
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }).await.expect("the production automatic learning hook must commit a review checkpoint");
-    let habits = crate::commands::memory::get_learned_preferences_impl(state).unwrap();
+    let habits = crate::commands::memory::get_learned_preferences_impl(state, None).unwrap();
     for habit in &habits {
         // Only the synthetic requests above exist in this disposable DB.
         println!(
@@ -1020,10 +1022,12 @@ async fn verify_live_learning(
     }
     let dismissed = &habits[0].id;
     crate::commands::memory::dismiss_learned_preference_impl(state, dismissed).unwrap();
-    assert!(crate::commands::memory::get_learned_preferences_impl(state)
-        .unwrap()
-        .iter()
-        .all(|h| &h.id != dismissed));
+    assert!(
+        crate::commands::memory::get_learned_preferences_impl(state, None)
+            .unwrap()
+            .iter()
+            .all(|h| &h.id != dismissed)
+    );
     crate::commands::memory::resolve_reply_memory_controls(
         &state.db.lock().unwrap(),
         "live-session",

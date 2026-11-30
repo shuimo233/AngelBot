@@ -1,4 +1,4 @@
-import type { Persona, TavernCharacterCard } from '$types';
+import type { Persona, TavernCharacterCard, TraitConfig } from '$types';
 
 type JsonObject = Record<string, unknown>;
 
@@ -19,6 +19,22 @@ function object(value: unknown): JsonObject | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? value as JsonObject
     : null;
+}
+
+function copyCardData(data: JsonObject): JsonObject {
+  const copy = { ...data };
+  delete copy.scenario;
+  return copy;
+}
+
+/** Older profiles kept the Tavern scene both on the card and in its preserved export data. */
+export function withoutTavernScenario(card: TavernCharacterCard & { scenario?: unknown }): TavernCharacterCard {
+  const raw = object(card.rawData);
+  if (!Object.prototype.hasOwnProperty.call(card, 'scenario') && !(raw && 'scenario' in raw)) return card;
+  const clean = { ...card };
+  delete clean.scenario;
+  if (raw && 'scenario' in raw) clean.rawData = copyCardData(raw);
+  return clean;
 }
 
 /** V1/V2/V3 text-persona subset. Assets and high-priority card instructions never run. */
@@ -46,11 +62,9 @@ export function parseTavernCard(value: unknown): ParsedTavernCard {
 
   const description = text(data.description);
   const personality = text(data.personality);
-  const scenario = text(data.scenario);
   const card: TavernCharacterCard = {
     specVersion: isV3 ? '3.0' : isV2 ? '2.0' : '1.0',
     personality,
-    scenario,
     mesExample: text(data.mes_example),
     systemPrompt: text(data.system_prompt),
     postHistoryInstructions: text(data.post_history_instructions),
@@ -58,7 +72,7 @@ export function parseTavernCard(value: unknown): ParsedTavernCard {
     creatorNotes: text(data.creator_notes),
     creator: text(data.creator),
     tags: strings(data.tags),
-    rawData: { ...data },
+    rawData: copyCardData(data),
   };
 
   return { name, description, firstMes: text(data.first_mes), avatar: isV3 ? undefined : text(data.avatar) || undefined, card };
@@ -127,7 +141,6 @@ export function cardDescription(card: ParsedTavernCard): string {
   return [
     card.description && `角色描述：\n${card.description}`,
     card.card.personality && `性格：\n${card.card.personality}`,
-    card.card.scenario && `场景：\n${card.card.scenario}`,
     // NOTE: systemPrompt and postHistoryInstructions are deliberately excluded.
     // Injecting them here puts model-specific identities (e.g. "You are Claude")
     // directly into the persona description, causing DeepSeek and other models to
@@ -136,6 +149,61 @@ export function cardDescription(card: ParsedTavernCard): string {
 }
 
 export const PERSONA_NOTES_LIMIT = 4096;
+
+export type PersonalityCardFields = {
+  roleBackground: string;
+  interactionHabits: string;
+  dialogueExamples: string;
+};
+
+export function getPersonalityCardFields(profile: Persona): PersonalityCardFields {
+  const legacyLocal = !profile.characterCard && profile.interactionHabits === undefined;
+  return {
+    roleBackground: legacyLocal ? '' : profile.bio,
+    interactionHabits: legacyLocal ? profile.bio : profile.interactionHabits ?? '',
+    dialogueExamples: profile.dialogueExamples ?? profile.characterCard?.mesExample ?? '',
+  };
+}
+
+export function updatePersonalityCardFields(profile: Persona, patch: Partial<PersonalityCardFields>): Partial<Persona> {
+  const fields = { ...getPersonalityCardFields(profile), ...patch };
+  return {
+    bio: fields.roleBackground,
+    interactionHabits: fields.interactionHabits,
+    dialogueExamples: profile.characterCard ? undefined : fields.dialogueExamples,
+    ...(profile.characterCard && {
+      characterCard: { ...profile.characterCard, mesExample: fields.dialogueExamples },
+    }),
+  };
+}
+
+function mapPersonalityTraits(tone: string, personality: string): TraitConfig {
+  const archetypeDefaults: Record<string, TraitConfig> = {
+    balanced:   { tone: 0, verbosity: 0, formality: 0, humor: 0, dependence: 0, intimacy: 0, patience: 0 },
+    cheerful:   { tone: -3, verbosity: 3, formality: 1, humor: 3, dependence: 2, intimacy: 2, patience: 2 },
+    serious:    { tone: 2, verbosity: -1, formality: -2, humor: -3, dependence: -2, intimacy: -2, patience: 1 },
+    cute:       { tone: -4, verbosity: 2, formality: 2, humor: 2, dependence: 3, intimacy: 3, patience: 3 },
+    cool:       { tone: 3, verbosity: -2, formality: -1, humor: 1, dependence: -2, intimacy: -2, patience: -1 },
+  };
+  const base = archetypeDefaults[personality] ?? archetypeDefaults.balanced;
+  const toneMap: Record<string, number> = { friendly: -2, neutral: 0, professional: 2, tsundere: 3, gentle: -4, energetic: -3 };
+  const toneOffset = toneMap[tone] ?? 0;
+  return { ...base, tone: toneOffset };
+}
+
+export function personalityCardForModel(profile: Persona) {
+  const fields = getPersonalityCardFields(profile);
+  return {
+    ...fields,
+    roleBackground: profile.characterCard ? cardDescription({
+      name: profile.name, description: fields.roleBackground, firstMes: profile.greeting, card: profile.characterCard,
+    }) : fields.roleBackground,
+    name: profile.name,
+    greeting: profile.greeting,
+    supplement: profile.personaNotes ?? '',
+    traits: profile.traits ?? mapPersonalityTraits(profile.tone, profile.personality),
+  };
+}
 
 export type TavernBookEntry = { sourceId: string; label: string; content: string };
 export type TavernBookPreview = {
@@ -170,28 +238,53 @@ export function appendTavernNotes(current: string, selected: TavernBookEntry[]):
 }
 
 export function applyTavernCard(card: ParsedTavernCard): Partial<Persona> {
+  const extensions = object(card.card.rawData?.extensions);
+  const habitsField = extensions?.angelbot_habits_field;
+  const habits = habitsField === 'description' ? card.description
+    : habitsField === 'personality' ? card.card.personality
+    : text(extensions?.angelbot_interaction_habits);
   return {
     name: card.name,
     avatar: card.avatar || '',
-    bio: card.description,
+    bio: habitsField === 'description' ? '' : card.description,
+    interactionHabits: habits,
+    dialogueExamples: undefined,
     greeting: card.firstMes,
-    characterCard: card.card,
+    characterCard: habitsField === 'personality' ? { ...card.card, personality: '' } : card.card,
     personaNotes: '',
   };
 }
 
-export function exportTavernCard(profile: Persona, description = profile.bio): JsonObject {
+export function exportTavernCard(profile: Persona): JsonObject {
   const card = profile.characterCard;
   const isV3 = card?.specVersion === '3.0';
   const raw = card?.rawData ?? {};
+  const { roleBackground, interactionHabits, dialogueExamples } = getPersonalityCardFields(profile);
+  const extensions = { ...object(raw.extensions) };
+  let description = roleBackground;
+  let personality = card?.personality ?? '';
+  delete extensions.angelbot_habits_field;
+  delete extensions.angelbot_interaction_habits;
+  if (interactionHabits) {
+    if (!card && profile.interactionHabits === undefined) {
+      // Older local profiles exported their single text field as the Tavern description.
+      description = interactionHabits;
+      extensions.angelbot_habits_field = 'description';
+    } else if (!personality) {
+      personality = interactionHabits;
+      extensions.angelbot_habits_field = 'personality';
+    } else {
+      extensions.angelbot_interaction_habits = interactionHabits;
+    }
+  }
   const data: JsonObject = {
     ...raw,
     name: profile.name || 'AngelBot',
     description,
-    personality: card?.personality ?? '',
-    scenario: card?.scenario ?? '',
+    personality,
+    scenario: '', // Required string in the external Tavern format.
     first_mes: profile.greeting || '',
-    mes_example: card?.mesExample ?? '',
+    mes_example: dialogueExamples,
     creator_notes: card?.creatorNotes ?? '',
     system_prompt: card?.systemPrompt ?? '',
     post_history_instructions: card?.postHistoryInstructions ?? '',
@@ -199,7 +292,7 @@ export function exportTavernCard(profile: Persona, description = profile.bio): J
     creator: card?.creator ?? 'AngelBot',
     tags: card?.tags ?? [],
     character_version: raw.character_version === undefined ? '' : raw.character_version,
-    extensions: raw.extensions === undefined ? {} : raw.extensions,
+    extensions,
   };
   const book = object(raw.character_book);
   if (book) {

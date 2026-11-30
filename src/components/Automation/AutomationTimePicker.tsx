@@ -3,6 +3,7 @@ import { Button, Dialog, IconButton } from '../../ui';
 import { normalizeDailySchedule } from './dailySchedule';
 
 const pad = (number: number) => String(number).padStart(2, '0');
+const lateRunHint = '延迟超过 15 分钟则跳过本次。';
 function parseTime(value: string): [number, number] {
   const time = normalizeDailySchedule(value)?.slice(-5);
   return time ? [Number(time.slice(0, 2)), Number(time.slice(3))] : [9, 0];
@@ -65,8 +66,8 @@ export function AutomationTimePicker({ value, onChange, taskTitle, disabled, ski
 
   const clockIcon = <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg>;
   return <div className={taskTitle ? 'automation-time-picker automation-time-picker--inline' : 'automation-time-picker'}>
-    {taskTitle ? <Button className="automation-card-time" variant="ghost" title="更改每日执行时间" aria-label={`更改 ${taskTitle} 的执行时间 · ${normalizeDailySchedule(value)}`} aria-haspopup="dialog" aria-expanded={open} disabled={disabled} onClick={show}>
-      {clockIcon}<span>{normalizeDailySchedule(value)}</span>
+    {taskTitle ? <Button className="secondary automation-card-time" variant="secondary" title="更改每日执行时间" aria-label={`更改 ${taskTitle} 的执行时间 · ${normalizeDailySchedule(value)}`} aria-haspopup="dialog" aria-expanded={open} disabled={disabled} onClick={show}>
+      更改时间
     </Button> : <>
       <span id={labelId} className="automation-time-label">每天执行时间</span>
       <div className="automation-time-value" role="group" aria-labelledby={labelId}>
@@ -120,10 +121,10 @@ export function AutomationTimePicker({ value, onChange, taskTitle, disabled, ski
           })}
         </div>
         <small>{part === 'hour' ? '内圈为 00、13–23 时。' : '方向键可逐分钟调整。'}</small>
-        {taskTitle && skipIfLate && <small>超过计划时间 15 分钟将跳过本次。</small>}
+        {taskTitle && skipIfLate && <small>{lateRunHint}</small>}
         {error && <p className="automation-error" role="alert">{error}</p>}
         <div className="automation-clock-actions"><Button disabled={saving} onClick={close}>取消</Button><Button variant="primary" disabled={saving} onClick={() => part === 'hour' ? setPart('minute') : void confirm()}>{saving ? '保存中…' : part === 'hour' ? '选择分钟' : taskTitle ? '保存时间' : '确定'}</Button></div>
     </Dialog>
-    {!taskTitle && <small>{skipIfLate ? '使用本机时间，迟到超过 15 分钟将跳过本次。' : '使用本机时间。到点时需保持 AngelBot 运行。'}</small>}
+    {!taskTitle && <small>按本机时间执行，请保持 AngelBot 运行。{skipIfLate && lateRunHint}</small>}
   </div>;
 }

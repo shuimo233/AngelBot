@@ -25,6 +25,7 @@ fn completed(_: &AppState, _: &Automation) -> ScriptRunResult {
         exit_code: Some(0),
         output: "fixture".into(),
         supervisor_input_id: None,
+        maa_tasks: None,
     }
 }
 
@@ -137,7 +138,10 @@ fn execute(state: &AppState, origin: Origin<'_>, now: i64) -> Result<bool, Strin
 fn manual_request_receipt_is_persisted_before_launch_and_duplicate_cannot_relaunch() {
     let state = setup();
     let run_id = "a509f7f8-846e-43c2-9cef-39bfd9a430e1";
-    let origin = Origin::ManualRequest(run_id);
+    let origin = Origin::ManualRequest {
+        run_id,
+        expected_unknown_run_id: None,
+    };
     let Admission::Started(ticket) = admit(&state, "script", origin, 15, &|| {}).unwrap() else {
         panic!("expected the first request to claim execution");
     };
@@ -161,6 +165,71 @@ fn manual_request_receipt_is_persisted_before_launch_and_duplicate_cannot_relaun
             .unwrap(),
         1
     );
+}
+
+#[test]
+fn confirmed_restart_requires_the_same_effective_unreviewed_unknown_receipt() {
+    let state = setup();
+    {
+        let conn = state.db.lock().unwrap();
+        conn.execute_batch(
+            "INSERT INTO automation_runs(id,automation_id,status,summary,started_at)
+             VALUES ('unknown','script','attention_required','等待核对',1),
+                    ('different','script','completed','另一轮已结束',2),
+                    ('skipped','script','skipped','本次未执行',3);",
+        )
+        .unwrap();
+    }
+    let request = Origin::ManualRequest {
+        run_id: "confirmed-restart",
+        expected_unknown_run_id: Some("unknown"),
+    };
+    assert!(
+        matches!(admit(&state, "script", request, 15, &|| {}), Err(error) if error == UNKNOWN_RUN_CHANGED)
+    );
+    {
+        let conn = state.db.lock().unwrap();
+        conn.execute("DELETE FROM automation_runs WHERE id='different'", [])
+            .unwrap();
+        conn.execute(
+            "UPDATE automation_runs SET owner_reviewed_at=4 WHERE id='unknown'",
+            [],
+        )
+        .unwrap();
+    }
+    assert!(
+        matches!(admit(&state, "script", request, 16, &|| {}), Err(error) if error == UNKNOWN_RUN_CHANGED)
+    );
+    {
+        let conn = state.db.lock().unwrap();
+        assert!(!manual_run_exists(&conn, "script", "confirmed-restart").unwrap());
+        conn.execute(
+            "UPDATE automation_runs SET owner_reviewed_at=NULL WHERE id='unknown'",
+            [],
+        )
+        .unwrap();
+    }
+    let Admission::Started(ticket) = admit(&state, "script", request, 17, &|| {}).unwrap() else {
+        panic!("expected the exact confirmed unknown receipt to admit one run");
+    };
+    assert_eq!(ticket.run_id, "confirmed-restart");
+    execute_ticket(&state, ticket, &|| {}, &|state, automation, _, _| {
+        completed(state, automation)
+    })
+    .unwrap();
+    assert!(matches!(
+        admit(&state, "script", request, 18, &|| {}).unwrap(),
+        Admission::Consumed
+    ));
+    let outdated = Origin::ManualRequest {
+        run_id: "another-request",
+        expected_unknown_run_id: Some("unknown"),
+    };
+    assert!(
+        matches!(admit(&state, "script", outdated, 18, &|| {}), Err(error) if error == UNKNOWN_RUN_CHANGED)
+    );
+    let conn = state.db.lock().unwrap();
+    assert!(!manual_run_exists(&conn, "script", "another-request").unwrap());
 }
 
 #[test]
@@ -193,6 +262,7 @@ fn invalid_saved_process_config_rejects_manual_runs_and_pauses_only_affected_sch
                 &state,
                 id,
                 Some("a509f7f8-846e-43c2-9cef-39bfd9a430e1"),
+                None,
                 &|| {},
                 &|_| panic!("the invalid script must not receive an execution ticket"),
             ),

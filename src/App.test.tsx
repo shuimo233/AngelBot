@@ -1,12 +1,17 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { useState } from 'react';
+import { ReplyFileDelivery } from './components/CompletedFileTask';
+import { ToolActionApproval } from './components/ToolActionApproval';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
 import { useSettingsStore } from './stores/settings';
 import type { Workspace } from './lib/commands/workspace';
 import { readSessionFile } from './lib/commands/file';
+import * as activityCommands from './lib/commands/workspace-activity';
 import { useSessionsStore } from './stores/sessions';
 import { useThemeStore } from './stores/theme';
 import type { ChatReplyTarget } from './lib/chat-reply-notification';
+import { openCurrentModelConnection, openModelSettings } from './lib/model-config';
 
 const appMocks = vi.hoisted(() => ({
   settings: {
@@ -21,6 +26,7 @@ const appMocks = vi.hoisted(() => ({
   setPage: vi.fn(),
   listenForReply: vi.fn(),
   reportVisibleChat: vi.fn(),
+  settingsModal: vi.fn(),
 }));
 
 // Keep the real App lifecycle, with deterministic children/stores and no IPC,
@@ -28,8 +34,9 @@ const appMocks = vi.hoisted(() => ({
 vi.mock('./components/Sidebar', () => ({
   Sidebar: () => <aside className="sidebar">{useSettingsStore((state) => state.profile.name)}<button>布局测试入口</button></aside>,
 }));
-vi.mock('./components/ChatArea', () => ({ ChatArea: ({ replyTarget }: { replyTarget?: ChatReplyTarget }) =>
-  <main data-notification-reply={replyTarget?.messageId}><input aria-label="对话草稿" /></main>,
+vi.mock('./components/ChatArea', () => ({ ChatArea: ({ replyTarget, onOpenDelegation }: { replyTarget?: ChatReplyTarget; onOpenDelegation?: (id: string) => void }) =>
+  <main data-notification-reply={replyTarget?.messageId}><input aria-label="对话草稿" />
+    <button data-delegation-id="fix-export" onClick={() => onOpenDelegation?.('fix-export')}>查看导出改动</button></main>,
 }));
 vi.mock('./lib/chat-reply-notification', () => ({
   listenForChatReplyActivation: appMocks.listenForReply,
@@ -45,7 +52,7 @@ vi.mock('./lib/commands/file', () => ({
 }));
 vi.mock('./components/Automation/AutomationPage', () => ({ AutomationPage: () => null }));
 vi.mock('./components/Library/LibraryPage', () => ({ LibraryPage: () => null }));
-vi.mock('./components/Settings', () => ({ SettingsModal: () => null }));
+vi.mock('./components/Settings', () => ({ SettingsModal: (props: unknown) => { appMocks.settingsModal(props); return null; } }));
 vi.mock('./components/CommandPalette', () => ({ CommandPalette: () => null }));
 vi.mock('./stores/settings', () => ({
   useSettingsStore: (selector: (state: unknown) => unknown) => selector(appMocks.settings),
@@ -113,6 +120,18 @@ describe('App', () => {
   afterEach(() => {
     expect(globalThis.fetch).not.toHaveBeenCalled();
     vi.unstubAllGlobals();
+  });
+
+  it('routes connection recovery to the active editor and ordinary model entry to the overview', () => {
+    render(<App />);
+    act(() => openCurrentModelConnection());
+    expect(appMocks.settingsModal).toHaveBeenLastCalledWith(expect.objectContaining({
+      isOpen: true, initialPage: 'api', initialModelConnection: 'current',
+    }));
+    act(() => openModelSettings());
+    expect(appMocks.settingsModal).toHaveBeenLastCalledWith(expect.objectContaining({
+      isOpen: true, initialPage: 'api', initialModelConnection: undefined,
+    }));
   });
 
   it('does not make due scheduling depend on mounting or remounting the page', async () => {
@@ -192,6 +211,66 @@ describe('App', () => {
     expect(menu).toHaveFocus();
   });
 
+  it.each([
+    ['docs/weekly.md', '# 本周周报\n\n| 项目 | 进度 |\n| --- | --- |\n| 资料整理 | 已完成 |'],
+    ['docs/weekly.html', '<!doctype html><html><body><h1>本周周报</h1><table><tr><th>项目</th><th>进度</th></tr><tr><td>资料整理</td><td>已完成</td></tr></table></body></html>'],
+  ])('reads the weekly report %s before approval and from the delivered file', async (path, content) => {
+    const sessionId = 'personal-main';
+    appMocks.activeWorkspaceId = 'personal';
+    appMocks.workspaces = [{ id: 'personal', name: 'AngelBot 日常', kind: 'personal', createdAt: 1, updatedAt: 1, activeSessionId: sessionId }];
+    useSessionsStore.setState({ activeSessionId: sessionId, activeSession: { id: sessionId, title: '', createdAt: 1, updatedAt: 1, contextVersion: 0 } });
+    const writes = new Map<string, string>();
+    const approve = vi.fn(() => writes.set(path, content));
+    vi.mocked(readSessionFile).mockImplementationOnce(async (_, file) => ({ success: writes.has(file), content: writes.get(file) }));
+
+    // The synthetic write receipt replaces the model and disk; approval, reply
+    // links, App's locate handler, and the file reader are production components.
+    function ReportReply() {
+      const [done, setDone] = useState(false);
+      return done ? <ReplyFileDelivery files={[{ path, readBack: false }]} /> :
+        <ToolActionApproval toolName="write_file" arguments={{ path, content }} layout="compact"
+          onResolve={(decision) => { if (decision === 'approved') { approve(); setDone(true); } }} />;
+    }
+    function readReport(surface: ReturnType<typeof within>) {
+      if (path.endsWith('.md')) {
+        expect(surface.getByRole('heading', { name: '本周周报' })).toBeVisible();
+        return surface.getByRole('table');
+      }
+      const frame = surface.getByTitle('HTML 阅读预览');
+      expect(frame).toHaveAttribute('sandbox', '');
+      const doc = new DOMParser().parseFromString(frame.getAttribute('srcdoc')!, 'text/html');
+      expect(doc.querySelector('h1')?.textContent).toBe('本周周报');
+      return doc.querySelector('table');
+    }
+    render(<><section aria-label="周报回复"><ReportReply /></section><App /></>);
+    const row = screen.getByRole('region', { name: '周报回复' });
+    const reply = within(row);
+    const preview = reply.getByRole('button', { name: '预览文档' });
+    const approveButton = reply.getByRole('button', { name: '允许一次' });
+    const stableReplyText = row.textContent;
+    preview.focus();
+    fireEvent.click(preview);
+    const dialog = screen.getByRole('dialog', { name: path });
+    const reader = within(dialog);
+    expect(row).not.toContainElement(dialog);
+    expect(readReport(reader)?.textContent).toContain('资料整理已完成');
+    expect(row.textContent).toBe(stableReplyText);
+    fireEvent.click(reader.getByRole('button', { name: '查看原文' }));
+    expect(reader.getByRole('region', { name: '拟写入的正文' }).textContent).toBe(content);
+    expect(row.textContent).toBe(stableReplyText);
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(dialog).not.toBeInTheDocument();
+    expect(preview).toHaveFocus();
+    expect(approve).not.toHaveBeenCalled();
+    expect(readSessionFile).not.toHaveBeenCalled();
+    fireEvent.click(approveButton);
+    fireEvent.click(reply.getByRole('button', { name: `在工作台中定位 ${path}` }));
+    const workbench = within(await screen.findByRole('complementary', { name: '工作侧栏' }));
+    await waitFor(() => expect(readReport(workbench)?.textContent).toContain('资料整理已完成'));
+    expect(readSessionFile).toHaveBeenCalledWith(sessionId, path);
+    expect(approve).toHaveBeenCalledTimes(1);
+  });
+
   it('never dispatches an old file locator into a new workspace or restored directory scope', async () => {
     appMocks.workspaces = [{ id: 'personal', name: 'AngelBot 日常', kind: 'personal', createdAt: 1, updatedAt: 1, activeSessionId: 'personal-main' }];
     appMocks.activeWorkspaceId = 'personal';
@@ -216,6 +295,34 @@ describe('App', () => {
     view.rerender(<App />);
     expect(screen.getByRole('complementary', { name: '工作侧栏' })).not.toHaveTextContent('plan.md');
     await waitFor(() => expect(readSessionFile).toHaveBeenCalledTimes(2));
+  });
+
+  it('opens the selected delegation directly and drops the target when the main session changes', async () => {
+    const project: Workspace = { id: 'project', name: '笔记', kind: 'project', activeSessionId: 'main-1', createdAt: 1, updatedAt: 1 };
+    appMocks.workspaces = [project]; appMocks.activeWorkspaceId = project.id;
+    const session = { id: 'main-1', title: '笔记', createdAt: 1, updatedAt: 1, contextVersion: 0 };
+    useSessionsStore.setState({ activeSession: session, activeSessionId: session.id });
+    const read = vi.spyOn(activityCommands, 'getWorkspaceDelegationDetail').mockResolvedValue({
+      delegationId: 'fix-export', files: [], previews: [], handoffStatus: null, approval: null,
+      item: { id:'fix-export', goal:'保留标题空格', status:'running', activity:'Codex 已开始处理', updatedAt:1,
+        reviewerStatus:null, summary:null, keyFacts:[], milestonesCompleted:0, milestonesTotal:0,
+        verificationsPassed:0, verificationsTotal:0, evidenceCount:0 },
+    });
+    const view = render(<App />);
+    const task = screen.getByRole('button', { name: '查看导出改动' });
+    fireEvent.click(task);
+    expect(await screen.findByRole('heading', { name: '保留标题空格' })).toBeInTheDocument();
+    expect(read).toHaveBeenCalledWith(project.id, session.id, 'fix-export', undefined);
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    await waitFor(() => expect(task).toHaveFocus());
+    fireEvent.click(task);
+    expect(await screen.findByRole('heading', { name: '保留标题空格' })).toBeInTheDocument();
+    project.activeSessionId = 'main-2';
+    act(() => useSessionsStore.setState({ activeSession: { ...session, id: 'main-2' }, activeSessionId: 'main-2' }));
+    view.rerender(<App />);
+    expect(screen.queryByRole('region', { name: '委派任务详情' })).not.toBeInTheDocument();
+    expect(read.mock.calls.some(([workspace, main, id]) =>
+      workspace === project.id && main === 'main-2' && id === 'fix-export')).toBe(false);
   });
 
   it('opens workbench shortcuts from chat and honors a repeated view request after a tab change', async () => {

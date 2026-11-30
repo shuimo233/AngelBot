@@ -1035,6 +1035,32 @@ fn recover_interrupted_run_in_conn(
     Ok(true)
 }
 
+/// Rebuild the notice from known error codes and protocol fields. The recorded
+/// message can contain private provider diagnostics and is never displayed here.
+fn journal_model_failure(payload: &str) -> Option<crate::llm::LlmFailureKind> {
+    use crate::llm::LlmFailureKind;
+    let event: serde_json::Value = serde_json::from_str(payload).ok()?;
+    if event.get("type")?.as_str()? != "Error" {
+        return None;
+    }
+    let data = event.get("data")?;
+    let kind = LlmFailureKind::from_event_code(data.get("code")?.as_str()?)?;
+    if kind != LlmFailureKind::Unclassified {
+        return Some(kind);
+    }
+    let details = data
+        .get("model_failure")
+        .and_then(|field| serde::Deserialize::deserialize(field).ok());
+    match details {
+        Some(protocol @ LlmFailureKind::Protocol { http_status, .. })
+            if http_status.is_none_or(|status| (100..=599).contains(&status)) =>
+        {
+            Some(protocol)
+        }
+        _ => Some(kind),
+    }
+}
+
 fn promote_interrupted_run(
     tx: &rusqlite::Transaction<'_>,
     run_id: &str,
@@ -1071,36 +1097,29 @@ fn promote_interrupted_run(
             }
         }
     }
-    // Project only the trusted event kind/code, never its diagnostic message.
-    // Older databases without a journal retain the interruption fallback.
     let model_failure = if table_exists(tx, "agent_run_events")? {
         tx.query_row(
-            "SELECT CASE WHEN json_valid(payload) THEN
-                 CASE WHEN json_extract(payload, '$.type') = 'Error'
-                    AND json_type(payload, '$.data.code') = 'text'
-                    THEN json_extract(payload, '$.data.code') END
-                 END
-             FROM agent_run_events
+            "SELECT payload FROM agent_run_events
              WHERE run_id = ?1 AND session_id = ?2 AND event_type = 'Error'
              ORDER BY sequence DESC LIMIT 1",
             params![run_id, session_id],
-            |row| row.get::<_, Option<String>>(0),
+            |row| row.get::<_, String>(0),
         )
         .optional()
         .map_err(|error| error.to_string())?
-        .flatten()
         .as_deref()
-        .and_then(crate::llm::LlmFailureKind::from_event_code)
+        .and_then(journal_model_failure)
     } else {
         None
     };
     let content = if external_reserved {
-        "此前的工具操作可能已开始。任务状态已安全保留，请先检查实际结果，再发起新的请求。系统不会自动重试。"
+        "此前的工具操作可能已开始。任务状态已安全保留，请先检查实际结果，再发起新的请求。系统不会自动重试。".to_string()
     } else if let Some(kind) = model_failure {
-        kind.visible_notice()
-            .unwrap_or("模型请求未能完成。任务状态已安全保留，请检查模型连接后继续。")
+        kind.visible_detail().unwrap_or_else(|| {
+            "模型请求未能完成。任务状态已安全保留，请检查模型连接后继续。".into()
+        })
     } else {
-        "主 Agent 本轮未能完成。任务状态已安全保留，你可以继续此会话。"
+        "主 Agent 本轮未能完成。任务状态已安全保留，你可以继续此会话。".into()
     };
     tx.execute(
         "UPDATE task_runs
@@ -2711,6 +2730,42 @@ mod tests {
     }
 
     #[test]
+    fn journal_only_restores_known_protocol_details_for_a_model_error() {
+        use crate::llm::{LlmFailureKind, LlmProtocolStage};
+        let detail =
+            serde_json::json!({"Protocol": {"stage": "LoadCredentials","http_status": null}});
+        let failure = |code: &str, detail: &serde_json::Value| {
+            journal_model_failure(
+                &serde_json::json!({"type":"Error", "data": {
+                    "code":code, "message":"private-diagnostic", "model_failure":detail
+                }})
+                .to_string(),
+            )
+        };
+        assert_eq!(
+            failure("LlmError", &detail),
+            Some(LlmFailureKind::Protocol {
+                stage: LlmProtocolStage::LoadCredentials,
+                http_status: None
+            })
+        );
+        assert_eq!(
+            failure("LlmTimedOut", &detail),
+            Some(LlmFailureKind::TimedOut)
+        );
+        for invalid in [
+            serde_json::json!({"Protocol":{"stage":"private-diagnostic"}}),
+            serde_json::json!({"Protocol":{"stage":"LoadCredentials","http_status":644}}),
+            serde_json::json!("Authentication"),
+        ] {
+            assert_eq!(
+                failure("LlmError", &invalid),
+                Some(LlmFailureKind::Unclassified)
+            );
+        }
+    }
+
+    #[test]
     fn persisted_model_failure_remains_visible_after_recovery() {
         let generic = "模型请求未能完成。任务状态已安全保留，请检查模型连接后继续。";
         let quota = "当前模型用量已达限制。请检查服务商额度，恢复后可继续任务。";
@@ -2773,6 +2828,7 @@ mod tests {
                             &run.session_id,
                             &crate::agent::event::AgentEvent::Error {
                                 code: code.clone(),
+                                model_failure: None,
                                 message:
                                     "Bearer private-test-key https://private.example/?input=secret"
                                         .into(),
@@ -2815,6 +2871,7 @@ mod tests {
                             &run.session_id,
                             &crate::agent::event::AgentEvent::Error {
                                 code: crate::agent::event::ErrorCode::Unknown,
+                                model_failure: None,
                                 message: "must not replace the saved projection".into(),
                                 recoverable: true,
                                 turn_id: None,

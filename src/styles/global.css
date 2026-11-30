@@ -23,6 +23,53 @@
   min-width: 0;
 }
 
+.workspace-activity-capsule--tasks {
+  display: grid;
+  gap: 2px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.delegation-task-link {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 7px;
+  font: inherit;
+  text-align: left;
+  color: var(--color-text);
+  background: var(--color-surface);
+  cursor: pointer;
+}
+
+.delegation-task-link:is(:hover, :focus-visible) {
+  background: var(--color-surface-hover);
+}
+
+.delegation-task-link__goal {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.delegation-task-link__stage,
+.delegation-task-link__arrow {
+  color: var(--color-text-secondary);
+  font-size: 12px;
+}
+
+.delegation-task-link__stage {
+  flex: 0 1 auto;
+}
+
 .workspace-activity-capsule--shortcut {
   justify-content: flex-end;
   padding: 0 var(--ui-space-2);
@@ -1771,35 +1818,30 @@ body,
 }
 
 .agent-run-disclosure {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 5px;
-  width: 100%;
+  flex-wrap: wrap;
+  gap: var(--ui-space-1) var(--ui-space-2);
+  max-width: 100%;
   box-sizing: border-box;
-  min-height: 36px;
-  padding: 7px 10px;
+  min-height: 30px;
+  padding: var(--ui-space-1) var(--ui-space-2);
   background: transparent;
-  border: 1px solid var(--color-border);
-  border-radius: 7px;
+  border: 0;
+  border-radius: var(--ui-radius-control);
   color: var(--color-text-secondary);
-  font-size: 11px;
+  font-size: var(--ui-size-sm);
   text-align: left;
   cursor: pointer;
   font-family: inherit;
 }
 
 .agent-run-disclosure:hover {
-  background: color-mix(in srgb, var(--color-bg) 82%, transparent);
-  color: var(--color-text);
+  background: var(--ui-subtle);
 }
 
-.agent-run-disclosure--completed { border-color: color-mix(in srgb, #16a34a 35%, var(--color-border)); }
-.agent-run-disclosure--running { border-color: color-mix(in srgb, var(--color-accent) 35%, var(--color-border)); }
-.agent-run-disclosure--failed { border-color: color-mix(in srgb, var(--color-danger, #d14343) 42%, var(--color-border)); }
-.agent-run-disclosure--needs_approval { border-color: color-mix(in srgb, #b45309 42%, var(--color-border)); }
-.agent-run-disclosure--unknown { border-color: color-mix(in srgb, #b45309 42%, var(--color-border)); }
-
-.agent-run-disclosure-title { flex: 1 1 auto; }
+.agent-run-disclosure--failed .agent-run-disclosure-title { color: var(--color-danger); }
+.agent-run-disclosure-title { font-weight: var(--ui-weight-emphasis); }
 
 .agent-run-disclosure-count {
   color: var(--color-muted);
@@ -1812,10 +1854,32 @@ body,
   outline-offset: 2px;
 }
 
-.agent-run-disclosure-chevron {
-  width: 10px;
-  font-size: 9px;
-  text-align: center;
+.agent-run-disclosure-action,
+.agent-run-integrated .agent-run-history-trigger {
+  color: var(--color-accent);
+}
+
+.agent-run-disclosure:hover .agent-run-disclosure-action {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.ui-dialog.agent-run-dialog {
+  width: min(540px, 100%);
+}
+
+.agent-run-dialog ol[aria-label="已记录的运行步骤"] {
+  display: grid;
+  gap: var(--ui-space-2);
+  margin: 0;
+  padding-inline-start: var(--ui-space-5);
+  font-size: var(--ui-size-base);
+}
+
+.agent-run-dialog-footer {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: var(--ui-space-4);
 }
 
 .agent-run-header {

@@ -1,5 +1,5 @@
 import { parseMcpToolIdentity } from './tool-display';
-import type { DesktopActionOperation, DesktopConfirmationOperation, DesktopControlAction } from './commands/desktop';
+import type { DesktopActionOperation, DesktopConfirmationOperation, DesktopControlAction, TrustedDesktopApp } from './commands/desktop';
 
 type ToolArguments = Record<string, unknown>;
 
@@ -71,9 +71,10 @@ function parseArguments(value: string | unknown): ToolArguments {
 }
 
 /** Exact display payload; missing content is not an empty-file request. */
-export function fileWriteContentForPreview(rawArguments: unknown): string | null {
-  const content = parseArgumentObject(rawArguments)?.content;
-  return typeof content === 'string' ? content : null;
+export function fileWriteForPreview(rawArguments: unknown) {
+  const args = parseArgumentObject(rawArguments);
+  if (typeof args?.content !== 'string') return null;
+  return { path: typeof args.path === 'string' ? args.path : '', content: args.content };
 }
 
 export function projectCommandForPreview(rawArguments: unknown): string | null {
@@ -90,6 +91,13 @@ export function projectCommandForPreview(rawArguments: unknown): string | null {
 const MEMORY_CATEGORIES = new Map([
   ['fact', '事实'], ['preference', '偏好'], ['event', '事项'], ['knowledge', '参考资料'],
 ]);
+
+export function applicationIdForToolConfirmation(toolName: string, rawArguments: unknown): string | null {
+  if (toolName !== 'open_trusted_app' && toolName !== 'create_automation') return null;
+  const args = parseArguments(rawArguments);
+  const id = toolName === 'open_trusted_app' ? args.app_id : args.executorKind === 'maa' ? args.appId : null;
+  return typeof id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(id) ? id : null;
+}
 
 export function memoryContentForPreview(rawArguments: unknown): string | null {
   const args = parseArgumentObject(rawArguments);
@@ -123,6 +131,12 @@ function textArgument(args: ToolArguments, key: string) {
 
 function shortened(value: string, limit = 96) {
   return value.length > limit ? `${value.slice(0, limit)}…` : value;
+}
+
+export const CODEX_DELEGATION_NOTICE = '本机 Codex 会将任务所需的项目内容发给 Codex 服务，候选差异会发送给 AngelBot 配置的审校模型。改动经你确认后才写回项目。';
+
+export function codexDelegationGoal(rawArguments: unknown) {
+  return textArgument(parseArguments(rawArguments), 'goal');
 }
 
 type NetworkExplorationAction = 'search' | 'fetch';
@@ -211,10 +225,16 @@ const WINDOWS_SETTING_LABELS: Record<string, string> = {
  * Describe a pending side effect without exposing message bodies, file
  * contents, credentials, selectors, or raw external-service arguments.
  */
-export function getToolConfirmationSummary(toolName: string, rawArguments: string | unknown) {
+export function getToolConfirmationSummary(
+  toolName: string,
+  rawArguments: unknown,
+  trustedApp?: Pick<TrustedDesktopApp, 'id' | 'displayName'>,
+) {
   const args = parseArguments(rawArguments);
   const path = textArgument(args, 'path');
   const appId = textArgument(args, 'app_id');
+  const appName = trustedApp && trustedApp.id === applicationIdForToolConfirmation(toolName, args)
+    ? trustedApp.displayName : null;
 
   switch (toolName) {
     case 'remember_fact': {
@@ -253,8 +273,8 @@ export function getToolConfirmationSummary(toolName: string, rawArguments: strin
     case 'create_automation': {
       const title = textArgument(args, 'title');
       const schedule = textArgument(args, 'schedule');
-      const kind = args.executorKind === 'maa' ? 'MAA 自动化' : '自动化';
-      const summary = `创建${kind}${title ? `：${shortened(title, 56)}` : ''}${schedule ? `（${shortened(schedule, 40)}）` : ''}`;
+      const action = args.executorKind === 'maa' ? '创建 MAA 自动化' : '创建自动化';
+      const summary = `${action}${title ? `：${shortened(title, 56)}` : ''}${schedule ? `（${shortened(schedule, 40)}）` : ''}`;
       if (args.executorKind !== 'maa') return summary;
       const maaAppId = textArgument(args, 'appId');
       const emulator = args.launchEmulator === true ? '启动已配置的模拟器'
@@ -264,10 +284,11 @@ export function getToolConfirmationSummary(toolName: string, rawArguments: strin
       const timeoutLabel = timeout === undefined || timeout === null ? '3600 秒（默认）'
         : typeof timeout === 'number' && Number.isInteger(timeout) && timeout >= 10 && timeout <= 3600
           ? `${timeout} 秒` : '超时参数无效，需校验';
-      return `${summary}；${maaAppId ? `可信应用 ID：${shortened(maaAppId, 64)}` : '应用待校验'}；${emulator}；最长等待 ${timeoutLabel}。以后按计划无人值守运行 MAA 当前 GUI 勾选队列，按现有消耗设置执行；仅回收本次启动的进程，不接管已打开的 MAA，不会修改游戏任务或消耗设置。创建不是立即运行；到点执行需要 AngelBot 保持运行。`;
+      const app = appName ? `应用：${appName}` : maaAppId ? `可信应用 ID：${shortened(maaAppId, 64)}` : '应用待校验';
+      return `${summary}；${app}；${emulator}；最长等待 ${timeoutLabel}。以后按计划无人值守运行 MAA 当前 GUI 勾选队列，按现有消耗设置执行；仅回收本次启动的进程，不接管已打开的 MAA，不会修改游戏任务或消耗设置。创建不是立即运行；到点执行需要 AngelBot 保持运行。`;
     }
     case 'open_trusted_app':
-      return appId ? `打开已信任应用：${shortened(appId, 64)}` : '打开一个已信任应用';
+      return appName ? `打开已信任应用：${appName}` : appId ? `打开已信任应用（ID：${shortened(appId, 64)}）` : '打开一个已信任应用';
     case 'observe_trusted_app_window':
       return args.mode === 'image'
         ? WINDOW_IMAGE_CONFIRMATION_SUMMARY
@@ -304,7 +325,7 @@ export function getToolConfirmationSummary(toolName: string, rawArguments: strin
     case 'delegate_network_exploration':
       return networkExplorationSummary(args);
     case 'delegate_codex_change':
-      return `使用本机 Codex 登录委派当前项目的候选修改。执行所需项目内容会发送给 Codex，候选差异会发送给 AngelBot 配置的审校模型。不会直接应用到项目。任务：${textArgument(args, 'goal') ?? '未提供目标'}`;
+      return `${textArgument(args, 'goal') ?? '未提供任务目标'}\n${CODEX_DELEGATION_NOTICE}`;
     case 'materialize_delegated_change':
       return '将已审校的候选修改写入当前项目';
     default:

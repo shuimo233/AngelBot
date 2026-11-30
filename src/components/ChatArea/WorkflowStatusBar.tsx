@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useMessagesStore } from '$stores/messages';
 import { useSettingsStore } from '$stores/settings';
 import { getMemoryStats, type MemoryStats } from '$lib/commands/memory';
+import { getPersonalityCardFields } from '$lib/tavern-card';
 import './WorkflowStatusBar.css';
 
 interface ActiveStep {
@@ -57,6 +58,9 @@ export function WorkflowStatusBar({ expanded }: { expanded: boolean }) {
   }, [messages]);
 
   if (!expanded) return null;
+
+  const { roleBackground, interactionHabits } = getPersonalityCardFields(profile);
+  const personaSummary = interactionHabits.trim() || roleBackground.trim();
 
   return (
     <aside className="workflow-status-bar">
@@ -117,7 +121,7 @@ export function WorkflowStatusBar({ expanded }: { expanded: boolean }) {
         <div className="workflow-persona-preview">
           <div className="workflow-persona-name">{profile.name.trim() || 'AngelBot'}</div>
           <div className="workflow-persona-bio">
-            {profile.bio ? (profile.bio.length > 80 ? profile.bio.slice(0, 80) + '…' : profile.bio) : '—'}
+            {personaSummary.length > 80 ? `${personaSummary.slice(0, 80)}…` : personaSummary || '—'}
           </div>
         </div>
       </div>

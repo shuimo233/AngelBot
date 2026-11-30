@@ -12,6 +12,14 @@ export function openModelSettings(): void {
   window.dispatchEvent(new CustomEvent('open-settings', { detail: 'api' }));
 }
 
+export type CurrentModelSettingsTarget = { page: 'api'; connection: 'current' };
+
+export function openCurrentModelConnection(): void {
+  window.dispatchEvent(new CustomEvent<CurrentModelSettingsTarget>('open-settings', {
+    detail: { page: 'api', connection: 'current' },
+  }));
+}
+
 /** Single readiness interface shared by chat guidance and settings. */
 export function getModelConfigReadiness(
   config: ApiConfig,

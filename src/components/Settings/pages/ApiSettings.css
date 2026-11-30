@@ -1,3 +1,32 @@
+.model-provider-choices {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
+  gap: var(--ui-space-2);
+}
+
+.model-provider-choices > .ui-button { justify-content: start; white-space: normal; }
+
+.model-connection-dialog {
+  --settings-font-ui: var(--ui-size-base);
+  --settings-font-caption: var(--ui-size-sm);
+  --settings-font-title: var(--ui-size-reading);
+  width: min(760px, 100%);
+}
+
+.model-connection-editor-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ui-space-2);
+  color: var(--ui-text-secondary);
+  font-size: var(--ui-size-sm);
+}
+
+@media (max-width: 600px) {
+  .model-connection-overlay { padding: 0; }
+  .model-connection-overlay .model-connection-dialog { min-height: 100dvh; border-radius: 0; }
+}
+
 .model-connection-settings > .settings-section {
   gap: var(--ui-space-2);
 }

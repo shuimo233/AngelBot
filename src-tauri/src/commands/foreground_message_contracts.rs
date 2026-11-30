@@ -91,6 +91,10 @@ pub struct PersonalityPayload {
     pub name: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default, rename = "interactionHabits")]
+    pub interaction_habits: Option<String>,
+    #[serde(default, rename = "dialogueExamples")]
+    pub dialogue_examples: Option<String>,
     #[serde(default)]
     pub greeting: Option<String>,
     #[serde(default)]
@@ -100,7 +104,7 @@ pub struct PersonalityPayload {
     pub supplement: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct TraitsPayload {
     #[serde(default)]
     pub tone: i32,
@@ -146,6 +150,8 @@ pub struct ForegroundInteractionPayload {
     pub personality: Option<PersonalityPayload>,
     pub preferences: Option<PreferencesPayload>,
     pub thinking_effort: Option<String>,
+    pub model_override: Option<String>,
+    pub fast_mode: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -181,6 +187,10 @@ pub struct SendMessageRequest {
     pub preferences: Option<PreferencesPayload>,
     #[serde(default, rename = "thinkingEffort")]
     pub thinking_effort: Option<String>,
+    #[serde(default, rename = "modelOverride")]
+    pub model_override: Option<String>,
+    #[serde(default, rename = "fastMode")]
+    pub fast_mode: Option<bool>,
     #[serde(default, rename = "webSearchSetup")]
     pub web_search_setup: Option<WebSearchSetupPayload>,
 }
@@ -198,4 +208,8 @@ pub struct EditAndResendMessageRequest {
     pub preferences: Option<PreferencesPayload>,
     #[serde(default, rename = "thinkingEffort")]
     pub thinking_effort: Option<String>,
+    #[serde(default, rename = "modelOverride")]
+    pub model_override: Option<String>,
+    #[serde(default, rename = "fastMode")]
+    pub fast_mode: Option<bool>,
 }

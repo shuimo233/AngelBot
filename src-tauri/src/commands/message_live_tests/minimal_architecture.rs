@@ -7,6 +7,7 @@ use crate::agent::adaptive_constraints::{
     learned_preferences, project_for_session, project_for_task, record_explicit_preference,
 };
 use crate::agent::config::{AdaptiveConstraint, AgentConfig};
+use crate::agent::prompt::TurnClock;
 use crate::agent::{AgentResponse, AgentSliceOutcome, ToolRegistry};
 use crate::llm::{LlmFailure, LlmProvider, LlmResponse, Message, ThinkingSettings, ToolSchema};
 use serde::Deserialize;
@@ -206,11 +207,17 @@ fn complete_order_response(response: LlmResponse) -> bool {
 }
 
 const LOOKUP_CURRENT: &str = "When current or historical preferences matter and authorized lookup is available, use recall_memories (user-stated preferences are included by default); set include_learned_habits=true only to inspect inferred habits.";
+const TIMELINE_LOOKUP: &str = "当偏好会影响答案且线索不足时，调用 recall_memories（若可用），必要时用命中原话的适用场景、时间或近义词补查更新；以适用前提和实际生效时间判断，被撤回的约定不恢复旧值。用户询问历史时核对对应原话。";
 const LOOKUP_AWARE: &str = "A host lookup for this request already placed up to two matching user-stated candidates first; the rest are recent records. Use relevant shown originals when sufficient for this task; use recall_memories for missing details or unresolved later corrections and conditions. Do not repeat lookup solely because the view has omissions. User-stated preferences are included by default; set include_learned_habits=true only to inspect inferred habits.";
 
 fn completed_lookup_contract(system: &str) -> String {
-    assert_eq!(system.matches(LOOKUP_CURRENT).count(), 1);
-    system.replace(LOOKUP_CURRENT, LOOKUP_AWARE)
+    let contract = if system.contains(LOOKUP_CURRENT) {
+        LOOKUP_CURRENT
+    } else {
+        TIMELINE_LOOKUP
+    };
+    assert_eq!(system.matches(contract).count(), 1);
+    system.replace(contract, LOOKUP_AWARE)
 }
 
 fn lookup_frame(frame: &serde_json::Value, aware: bool) -> serde_json::Value {
@@ -242,7 +249,10 @@ fn lookup_frame(frame: &serde_json::Value, aware: bool) -> serde_json::Value {
         ]
     );
     let system = frame["messages"][0]["content"].as_str().unwrap();
-    assert_eq!(system.matches(LOOKUP_CURRENT).count(), 1);
+    assert_eq!(
+        system.matches(LOOKUP_CURRENT).count() + system.matches(TIMELINE_LOOKUP).count(),
+        1
+    );
     let mut result = frame.clone();
     if aware {
         result["messages"][0]["content"] = json!(completed_lookup_contract(system));
@@ -472,12 +482,21 @@ fn archive_hash(conn: &rusqlite::Connection) -> String {
     ].into_iter().chain(PREFERENCE_STATE_QUERIES))
 }
 
+fn clock_parts(text: &str) -> Option<(&str, &str, &str)> {
+    let marker = format!("\n\n{}\n[当前时间: ", TurnClock::CONTEXT_MARKER);
+    let (before, rest) = text.rsplit_once(&marker)?;
+    let (clock, after) = rest.split_once(']')?;
+    Some((before, clock, after))
+}
+
 fn frozen_clock(text: &str, clock: &str) -> String {
-    let Some((before, rest)) = text.split_once("## 当前时间\n本机当前时间为 ") else {
+    let Some((before, _, after)) = clock_parts(text) else {
         return text.into();
     };
-    let (_, after) = rest.split_once("。解释").expect("known clock layer");
-    format!("{before}## 当前时间\n本机当前时间为 {clock}。解释{after}")
+    format!(
+        "{before}\n\n{}\n[当前时间: {clock}]{after}",
+        TurnClock::CONTEXT_MARKER
+    )
 }
 
 fn local_clock(clock: &str) -> String {
@@ -488,36 +507,17 @@ fn local_clock(clock: &str) -> String {
 }
 
 fn move_clock_after_history(messages: &mut Vec<Message>) {
-    const HEADING: &str = "\n\n## 当前时间\n本机当前时间为 ";
     let Some(user_index) = messages.iter().rposition(|message| message.role == "user") else {
         return;
     };
-    let Some(system) = messages[..user_index]
-        .iter_mut()
-        .find(|message| message.role == "system" && message.content.contains(HEADING))
-    else {
+    let Some((before, clock, after)) = clock_parts(&messages[user_index].content) else {
         return;
     };
-    let (before, rest) = system
-        .content
-        .rsplit_once(HEADING)
-        .expect("known clock layer");
-    let (clock, policy) = rest
-        .split_once("\n\n## 每轮决策")
-        .expect("known turn policy");
-    let content = format!("{}{clock}", HEADING.trim_start());
-    system.content = format!("{before}\n\n## 每轮决策{policy}");
-    messages.insert(
-        user_index,
-        Message {
-            role: "developer".into(),
-            content,
-            tool_calls: None,
-            tool_call_id: None,
-            protocol_state: None,
-            tool_images: Vec::new(),
-        },
-    );
+    let host_clock = TurnClock::parse(clock)
+        .expect("known host clock")
+        .to_message();
+    messages[user_index].content = format!("{before}{after}");
+    messages.insert(user_index, host_clock);
 }
 
 enum ProbeClock {
@@ -575,9 +575,11 @@ impl LlmProvider for PairedClock {
         match &self.clock {
             ProbeClock::AfterHistory => move_clock_after_history(&mut messages),
             ProbeClock::Fixed(clock) => {
-                for m in messages.iter_mut().filter(|m| m.role == "system") {
-                    m.content = frozen_clock(&m.content, clock);
-                    if self.lookup_aware {
+                if let Some(user) = messages.iter_mut().rfind(|m| m.role == "user") {
+                    user.content = frozen_clock(&user.content, clock);
+                }
+                if self.lookup_aware {
+                    for m in messages.iter_mut().filter(|m| m.role == "system") {
                         m.content = completed_lookup_contract(&m.content);
                     }
                 }
@@ -662,6 +664,8 @@ impl Reader<'_> {
                     scope: "global".into(),
                     confidence: 1.0,
                     explicit: p.explicit,
+                    source_created_at: None,
+                    source_order: None,
                 })
                 .collect();
         }
@@ -733,27 +737,31 @@ impl Reader<'_> {
 
 #[test]
 fn cache_probe_moves_only_the_fresh_clock_before_the_current_user() {
-    let clock = "## 当前时间\n本机当前时间为 2026-11-11T00:00:01+08:00。解释relative";
+    let clock = "2026-11-11T00:00:01+08:00";
     let policy = "## 每轮决策\nCurrent turn policy";
     let mut messages: Vec<Message> = serde_json::from_value(json!([
-        {"role":"system","content":format!("Stable rules\n\n{clock}\n\n{policy}")},
+        {"role":"system","content":format!("Stable rules\n\n{policy}")},
         {"role":"user","content":"previous user"},
         {"role":"assistant","content":"previous reply"},
-        {"role":"user","content":"current user"},
+        {"role":"user","content":format!("current user\n\n{}\n[当前时间: {clock}]",TurnClock::CONTEXT_MARKER)},
         {"role":"tool","content":"recorded result","tool_call_id":"same-call"}
     ]))
     .unwrap();
-    let original = serde_json::to_value(&messages[1..]).unwrap();
     move_clock_after_history(&mut messages);
     assert_eq!(messages[0].content, format!("Stable rules\n\n{policy}"));
     assert_eq!(messages[3].role, "developer");
-    assert_eq!(messages[3].content, clock);
-    messages.remove(3);
-    assert_eq!(serde_json::to_value(&messages[1..]).unwrap(), original);
+    assert_eq!(
+        TurnClock::from_message(&messages[3]).unwrap().to_rfc3339(),
+        clock
+    );
+    assert_eq!(messages[1].content, "previous user");
+    assert_eq!(messages[2].content, "previous reply");
+    assert_eq!(messages[4].content, "current user");
+    assert_eq!(messages[5].tool_call_id.as_deref(), Some("same-call"));
 }
 
 #[test]
-fn minimal_architecture_contract_is_read_only_and_freezes_only_system_clock() {
+fn minimal_architecture_contract_is_read_only_and_freezes_only_current_clock() {
     assert_eq!(
         local_clock("2026-11-05T18:29:00+08:00"),
         "2026年11月05日18时29分00秒（UTC+08:00）"
@@ -789,10 +797,16 @@ fn minimal_architecture_contract_is_read_only_and_freezes_only_system_clock() {
     for name in ["remember_fact", "update_memory", "forget_memory"] {
         assert!(!source_registry.contains(name));
     }
-    let original = "prefix\n## 当前时间\n本机当前时间为 old。解释relative\n\npolicy";
+    let original = format!(
+        "question\n\n{}\n[当前时间: old]\nquoted preference",
+        TurnClock::CONTEXT_MARKER
+    );
     assert_eq!(
-        frozen_clock(original, "fixed"),
-        "prefix\n## 当前时间\n本机当前时间为 fixed。解释relative\n\npolicy"
+        frozen_clock(&original, "fixed"),
+        format!(
+            "question\n\n{}\n[当前时间: fixed]\nquoted preference",
+            TurnClock::CONTEXT_MARKER
+        )
     );
     assert_eq!(
         frozen_clock("unrelated source", "fixed"),
@@ -885,6 +899,8 @@ fn minimal_architecture_contract_is_read_only_and_freezes_only_system_clock() {
         scope: "global".into(),
         confidence: 1.0,
         explicit: true,
+        source_created_at: None,
+        source_order: None,
     });
     config.adaptive_constraints_omitted = 34;
     lookup["messages"][0]["content"] = json!(crate::agent::prompt::build_agent_system_prompt(

@@ -556,7 +556,7 @@ where
                     super::delegation_runtime::WorkerEvent::Heartbeat(heartbeat) => self
                         .scheduler
                         .runtime_mut()
-                        .heartbeat(heartbeat)
+                        .bound_worker_heartbeat(heartbeat)
                         .map_err(|_| DelegationServiceError::Scheduler)?,
                     super::delegation_runtime::WorkerEvent::Delivery { delivery, .. } => {
                         self.receive_delivery_for_review(&delivery, limits)?;

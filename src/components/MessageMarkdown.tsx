@@ -41,8 +41,8 @@ export function WorkspaceFileLink({ path, children }: { path: string; children: 
 }
 
 /** One rendering contract for both live segments and persisted messages. */
-export function MessageMarkdown({ content, filePreview = false, deliveredFiles }: {
-  content: string; filePreview?: boolean; deliveredFiles?: readonly { path: string }[];
+export function MessageMarkdown({ content, filePreview = false, allowWorkspaceLinks = true, deliveredFiles }: {
+  content: string; filePreview?: boolean; allowWorkspaceLinks?: boolean; deliveredFiles?: readonly { path: string }[];
 }) {
   return (
     <ReactMarkdown
@@ -70,7 +70,7 @@ export function MessageMarkdown({ content, filePreview = false, deliveredFiles }
         a({ href, children, ...props }) {
           const path = workspaceFilePathFromHref(href);
           if (!path) return filePreview ? <span>{children}</span> : <a href={href} {...props}>{children}</a>;
-          if (deliveredFiles?.some(file => file.path === path)) return <span>{children}</span>;
+          if (!allowWorkspaceLinks || deliveredFiles?.some(file => file.path === path)) return <span>{children}</span>;
           return <WorkspaceFileLink path={path}>{children}</WorkspaceFileLink>;
         },
         ...(filePreview && {

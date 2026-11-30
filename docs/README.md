@@ -36,3 +36,13 @@ scripts/verify.py、e2e/       canonical 离线验证与显式隔离旅程
 ```
 
 源码按职责组织，不单纯为减少文件数合并不同层级的模块。公开文件以 Git 跟踪状态及 `.gitignore` 明确允许项为准；运行数据、凭据、截图、日志和构建产物不进入提交。
+
+## 本机生成的文件
+
+| 位置 | 用途 |
+| --- | --- |
+| `dist/web/` | 前端生产构建。普通 Vite 构建只刷新这一层 |
+| `dist/windows/` | 默认 Windows Release 的快捷入口。原生程序在 `src-tauri/target/release/`，NSIS 安装包在其 `bundle/nsis/` 下 |
+| `logs/runs/<任务>/<运行>/` | 新的手工验收记录。一次运行的日志、截图和结论放在同一个目录。已有自动化回放按各脚本的证据路径读取 |
+| `logs/archive/` | 本机迁入的历史输出。旧路径可查随归档保存的迁移清单 |
+| `artwork/local/prototypes/<主题>/` | 可直接打开的本机界面原型，与产品美术和自动截图分开 |

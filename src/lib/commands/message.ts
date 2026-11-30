@@ -196,6 +196,8 @@ export interface ForegroundInteractionPayload {
   personality?: PersonalityPayload;
   preferences?: FlatPreferences | null;
   thinkingEffort?: ThinkingEffort;
+  modelOverride?: string;
+  fastMode?: boolean;
 }
 
 export interface SendMessageArgs extends ForegroundInteractionPayload {
@@ -254,6 +256,8 @@ export function searchConversationPage(args: { sessionId: string; query: string;
 /** Foreground persona projection, shared by send and edit/resend. */
 export type PersonalityPayload = Partial<Pick<PersonalityTemplate, 'id' | 'name' | 'description' | 'greeting' | 'traits'>> & {
   supplement?: string;
+  interactionHabits?: string;
+  dialogueExamples?: string;
 };
 
 export async function sendMessage(args: SendMessageArgs): Promise<Message> {
@@ -267,6 +271,8 @@ export async function sendMessage(args: SendMessageArgs): Promise<Message> {
       personality: args.personality ?? null,
       preferences: args.preferences ?? null,
       thinkingEffort: args.thinkingEffort ?? null,
+      modelOverride: args.modelOverride ?? null,
+      fastMode: args.fastMode ?? null,
       webSearchSetup: args.webSearchSetup ?? null,
     },
   }).finally(announceDevChatRepliesUpdate));
@@ -361,6 +367,8 @@ export async function editAndResendMessage(args: ForegroundInteractionPayload & 
       personality: args.personality ?? null,
       preferences: args.preferences ?? null,
       thinkingEffort: args.thinkingEffort ?? null,
+      modelOverride: args.modelOverride ?? null,
+      fastMode: args.fastMode ?? null,
     },
   }).finally(announceDevChatRepliesUpdate));
 }

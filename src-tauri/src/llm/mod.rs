@@ -480,6 +480,7 @@ pub enum ThinkingEffort {
     High,
     XHigh,
     Max,
+    Ultra,
 }
 
 impl ThinkingEffort {
@@ -492,6 +493,7 @@ impl ThinkingEffort {
             "high" => Ok(Self::High),
             "xhigh" => Ok(Self::XHigh),
             "max" => Ok(Self::Max),
+            "ultra" => Ok(Self::Ultra),
             value => Err(format!("Unsupported reasoning effort: {value}")),
         }
     }
@@ -505,6 +507,7 @@ impl ThinkingEffort {
             Self::High => "high",
             Self::XHigh => "xhigh",
             Self::Max => "max",
+            Self::Ultra => "ultra",
         }
     }
 }
@@ -530,7 +533,7 @@ pub struct ThinkingSettings {
     pub budget_tokens: Option<u32>,
 }
 
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ThinkingCapability {
     pub options: Vec<ThinkingEffort>,
     pub default_effort: Option<ThinkingEffort>,
@@ -538,14 +541,10 @@ pub struct ThinkingCapability {
 }
 
 impl ThinkingCapability {
-    fn new(options: &'static [ThinkingEffort]) -> Self {
-        let default_effort = [ThinkingEffort::Medium, ThinkingEffort::High]
-            .into_iter()
-            .find(|effort| options.contains(effort))
-            .or_else(|| options.first().copied());
+    fn new(config: &ProviderConfig, options: &'static [ThinkingEffort]) -> Self {
         Self {
             options: options.to_vec(),
-            default_effort,
+            default_effort: default_reasoning_effort(config, options),
             notice: None,
         }
     }
@@ -553,7 +552,7 @@ impl ThinkingCapability {
 
 pub fn thinking_capability(config: &ProviderConfig) -> ThinkingCapability {
     let mut capability = reasoning_protocol(config)
-        .map(|(_, options)| ThinkingCapability::new(options))
+        .map(|(_, options)| ThinkingCapability::new(config, options))
         .unwrap_or_default();
     if config.effective_protocol() == ModelProtocol::OpenaiChatCompletions
         && config.provider == "openai"
@@ -575,6 +574,96 @@ fn model_matches(model: &str, name: &str) -> bool {
                     || (snapshot.len() == 10
                         && chrono::NaiveDate::parse_from_str(snapshot, "%Y-%m-%d").is_ok())
             })
+}
+
+// The Codex model catalog advertises these options for ChatGPT plan requests.
+// The public API has a separate reasoning contract and does not advertise ultra.
+fn chatgpt_plan_reasoning(model: &str) -> Option<(&'static [ThinkingEffort], ThinkingEffort)> {
+    use ThinkingEffort::{High, Low, Max, Medium, Ultra, XHigh};
+    let is_model = |name| model_matches(model, name);
+    let options = &[Low, Medium, High, XHigh, Max, Ultra];
+    if [
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "gpt-6.1-terra",
+        "gpt-6.1-sol",
+        "gpt-5.6-sol",
+    ]
+    .into_iter()
+    .any(is_model)
+    {
+        Some((options, Low))
+    } else if ["gpt-6-astra", "gpt-6-sol", "gpt-5.6-terra"]
+        .into_iter()
+        .any(is_model)
+    {
+        Some((options, Medium))
+    } else if ["gpt-6-luna", "gpt-5.6-luna"].into_iter().any(is_model) {
+        Some((&[Low, Medium, High, XHigh, Max], Medium))
+    } else {
+        None
+    }
+}
+
+fn default_reasoning_effort(
+    config: &ProviderConfig,
+    options: &[ThinkingEffort],
+) -> Option<ThinkingEffort> {
+    if config.auth_mode == ModelAuthMode::ChatgptPlan {
+        if let Some((_, default)) =
+            chatgpt_plan_reasoning(&config.model.trim().to_ascii_lowercase())
+        {
+            return Some(default);
+        }
+    }
+    [ThinkingEffort::Medium, ThinkingEffort::High]
+        .into_iter()
+        .find(|effort| options.contains(effort))
+        .or_else(|| options.first().copied())
+}
+
+pub(crate) fn fast_mode_supported(config: &ProviderConfig) -> bool {
+    let base_url = config.base_url.trim().trim_end_matches('/');
+    if config.provider != "openai" || config.auth_mode == ModelAuthMode::None {
+        return false;
+    }
+    let model = config.model.trim().to_ascii_lowercase();
+    let official_route = match config.effective_protocol() {
+        ModelProtocol::OpenaiResponses => matches!(
+            base_url,
+            "" | "https://api.openai.com"
+                | "https://api.openai.com/v1"
+                | "https://api.openai.com/v1/responses"
+        ),
+        ModelProtocol::OpenaiChatCompletions => {
+            matches!(base_url, "" | "https://api.openai.com/v1")
+        }
+        ModelProtocol::AnthropicMessages => false,
+    };
+    if !official_route {
+        return false;
+    }
+    if config.auth_mode == ModelAuthMode::ChatgptPlan {
+        return config.effective_protocol() == ModelProtocol::OpenaiResponses
+            && chatgpt_plan_reasoning(&model).is_some();
+    }
+    openai_api_fast_model(&model)
+}
+
+fn openai_api_fast_model(model: &str) -> bool {
+    // Fast mode is a separate OpenAI service tier. Only documented models qualify.
+    [
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "gpt-6.1-sol",
+        "gpt-6.1-terra",
+        "gpt-6-astra",
+        "gpt-6-sol",
+        "gpt-6-luna",
+        "gpt-5.6-sol",
+    ]
+    .into_iter()
+    .any(|name| model_matches(model, name))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -677,7 +766,11 @@ fn reasoning_protocol(
                         | "https://api.openai.com/v1/responses"
                 ) =>
         {
-            let (efforts, _) = openai_reasoning_model(&model)?;
+            let plan_efforts = (config.auth_mode == ModelAuthMode::ChatgptPlan)
+                .then(|| chatgpt_plan_reasoning(&model).map(|(options, _)| options))
+                .flatten();
+            let efforts = plan_efforts
+                .or_else(|| openai_reasoning_model(&model).map(|(options, _)| options))?;
             Some((ThinkingProtocol::OpenAiResponses, efforts))
         }
         ModelProtocol::OpenaiChatCompletions if config.provider == "openai" => {
@@ -691,6 +784,10 @@ fn reasoning_protocol(
         }
         ModelProtocol::OpenaiChatCompletions
             if config.provider == "deepseek"
+                && matches!(
+                    config.base_url.trim().trim_end_matches('/'),
+                    "" | "https://api.deepseek.com" | "https://api.deepseek.com/v1"
+                )
                 && [
                     "deepseek-v4-pro",
                     "deepseek-v4-flash",
@@ -702,7 +799,16 @@ fn reasoning_protocol(
         {
             Some((ThinkingProtocol::DeepSeek, &[Off, Low, High, Max]))
         }
-        ModelProtocol::AnthropicMessages if model.starts_with("claude-") => {
+        ModelProtocol::AnthropicMessages
+            if config.provider == "anthropic"
+                && model.starts_with("claude-")
+                && matches!(
+                    config.base_url.trim().trim_end_matches('/'),
+                    "" | "https://api.anthropic.com"
+                        | "https://api.anthropic.com/v1"
+                        | "https://api.anthropic.com/v1/messages"
+                ) =>
+        {
             let (protocol, options): (_, &'static [ThinkingEffort]) =
                 if ["claude-opus-4-6", "claude-sonnet-4-6"]
                     .into_iter()
@@ -773,17 +879,16 @@ pub fn resolve_thinking_settings(
     config: &ProviderConfig,
     requested_effort: Option<&str>,
 ) -> Result<Option<ThinkingSettings>, String> {
-    let requested = ThinkingEffort::parse(requested_effort)?;
+    let requested = requested_effort
+        .map(|effort| ThinkingEffort::parse(Some(effort)))
+        .transpose()?;
     let Some((protocol, options)) = reasoning_protocol(config) else {
         return Ok(None);
     };
-    let effort = if options.contains(&requested) {
-        requested
-    } else {
-        ThinkingCapability::new(options)
-            .default_effort
-            .expect("reasoning protocol has choices")
-    };
+    let effort = requested
+        .filter(|effort| options.contains(effort))
+        .or_else(|| default_reasoning_effort(config, options))
+        .expect("reasoning protocol has choices");
     let budget_tokens = if protocol == ThinkingProtocol::AnthropicManual {
         match effort {
             ThinkingEffort::Medium => Some(1_024),
@@ -801,7 +906,7 @@ pub fn resolve_thinking_settings(
 }
 
 /// Closed, non-secret recovery categories supplied by a provider adapter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LlmFailureKind {
     Unclassified,
     QuotaExceeded,
@@ -819,7 +924,7 @@ pub enum LlmFailureKind {
 }
 
 /// Only fixed states are safe to show; an adapter error string is not.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LlmProtocolStage {
     PrepareRequest,
     LoadCredentials,

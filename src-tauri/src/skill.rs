@@ -361,21 +361,61 @@ impl SkillRegistry {
         Ok(count)
     }
 
-    /// Return a bounded, text-only description of installed skills for the
-    /// system prompt. Source instructions are explicitly treated as untrusted
-    /// data by the prompt layer and never executed by the registry.
-    pub fn prompt_instructions(&self) -> Vec<crate::agent::config::SkillPromptInstruction> {
+    /// Select bounded text guidance before reading source bodies. Imported
+    /// policy templates stay available for every task, while SKILL.md guidance
+    /// is selected by name or by overlap with the installed metadata.
+    pub fn prompt_instructions(
+        &self,
+        task: &str,
+    ) -> Vec<crate::agent::config::SkillPromptInstruction> {
         const MAX_SKILLS: usize = 12;
+        const MAX_RELEVANT_SKILLS: usize = 3;
         const MAX_PER_SKILL_CHARS: usize = 4_000;
         const MAX_TOTAL_CHARS: usize = 12_000;
-        let mut entries = self.skills.values().collect::<Vec<_>>();
-        entries.sort_by(|a, b| a.id.cmp(&b.id));
-        let mut remaining = MAX_TOTAL_CHARS;
-        entries
-            .into_iter()
-            .take(MAX_SKILLS)
+        let task = task.to_lowercase();
+        let query = crate::fts::MemoryQuery::new(&task);
+        let mut entries = self
+            .skills
+            .values()
             .filter_map(|manifest| {
                 let source = self.source_files.get(&manifest.id)?;
+                let name = source.file_name()?.to_str()?;
+                let is_template = matches!(name, "AGENTS.md" | "CLAUDE.md" | ".cursorrules")
+                    || name.ends_with(".mdc");
+                let (priority, score) = if is_template {
+                    // Reserve space for configured policies before optional
+                    // bodies, including skills named in this request.
+                    (0, 0)
+                } else if mentions_skill(&task, &manifest.id)
+                    || mentions_skill(&task, &manifest.name)
+                {
+                    (1, 0)
+                } else {
+                    let score = query.direct_score(&manifest.description)?;
+                    // A shared generic word or a handful of loose characters
+                    // is too weak to attach third-party guidance automatically.
+                    if score < 4 {
+                        return None;
+                    }
+                    (2, score)
+                };
+                Some((priority, score, manifest, source))
+            })
+            .collect::<Vec<_>>();
+        entries.sort_by(|(a_rank, a_score, a, _), (b_rank, b_score, b, _)| {
+            a_rank
+                .cmp(b_rank)
+                .then_with(|| b_score.cmp(a_score))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let mut remaining = MAX_TOTAL_CHARS;
+        let mut related = 0;
+        entries
+            .into_iter()
+            .filter_map(|(priority, _, manifest, source)| {
+                if remaining == 0 || priority == 2 && related >= MAX_RELEVANT_SKILLS {
+                    return None;
+                }
                 let raw = fs::read_to_string(source).ok()?;
                 let instructions = raw
                     .chars()
@@ -385,6 +425,7 @@ impl SkillRegistry {
                     return None;
                 }
                 remaining = remaining.saturating_sub(instructions.chars().count());
+                related += usize::from(priority == 2);
                 Some(crate::agent::config::SkillPromptInstruction {
                     id: manifest.id.clone(),
                     name: manifest.name.clone(),
@@ -392,6 +433,7 @@ impl SkillRegistry {
                     instructions,
                 })
             })
+            .take(MAX_SKILLS)
             .collect()
     }
 
@@ -455,6 +497,17 @@ impl SkillRegistry {
         }
         Ok(count)
     }
+}
+
+fn mentions_skill(task: &str, alias: &str) -> bool {
+    let alias = alias.trim().to_lowercase();
+    let word_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    !alias.is_empty()
+        && task.match_indices(&alias).any(|(start, matched)| {
+            let end = start + matched.len();
+            !(alias.starts_with(word_char) && task[..start].ends_with(word_char)
+                || alias.ends_with(word_char) && task[end..].starts_with(word_char))
+        })
 }
 
 fn managed_skill_store() -> PathBuf {
@@ -611,12 +664,117 @@ Author: Test Author
 
         let mut registry = SkillRegistry::new();
         registry.register_from_file(&skill_file).unwrap();
-        let instructions = registry.prompt_instructions();
+        let instructions = registry.prompt_instructions("Use /review-skill for this change.");
 
         assert_eq!(instructions.len(), 1);
         assert_eq!(instructions[0].id, "review-skill");
         assert!(instructions[0].instructions.contains("read_file tool"));
         assert!(!registry.has_action("review-skill", "read_file"));
+    }
+
+    #[test]
+    fn prompt_instructions_keep_policy_templates_and_select_task_skills() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut registry = SkillRegistry::new();
+        let add = |registry: &mut SkillRegistry, folder: &str, file: &str, text: &str| {
+            let folder = directory.path().join(folder);
+            fs::create_dir(&folder).unwrap();
+            let file = folder.join(file);
+            fs::write(&file, text).unwrap();
+            registry.register_from_file(&file).unwrap();
+        };
+        add(
+            &mut registry,
+            "policy",
+            "AGENTS.md",
+            "# Project Policy\nKeep exact source links.",
+        );
+        add(
+            &mut registry,
+            "basic",
+            "SKILL.md",
+            "# Review\nDescription: General linting tools\nBasic review marker.",
+        );
+        add(
+            &mut registry,
+            "full",
+            "SKILL.md",
+            "# Review Extra\nDescription: Reconcile invoice totals\nUse the payment statement.",
+        );
+        add(
+            &mut registry,
+            "chinese",
+            "SKILL.md",
+            "# 会议纪要\nDescription: 整理会议要点\n列出会议决定。",
+        );
+        let ids = |task| {
+            registry
+                .prompt_instructions(task)
+                .into_iter()
+                .map(|skill| skill.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("Let's discuss lunch."), ["project-policy"]);
+        assert_eq!(ids("Check this invoice."), ["project-policy"]);
+        assert_eq!(
+            ids("Please reconcile these invoice totals."),
+            ["project-policy", "review-extra"]
+        );
+        assert_eq!(
+            ids("Use /review-extra."),
+            ["project-policy", "review-extra"]
+        );
+        assert_eq!(
+            ids("请用会议纪要整理一下。"),
+            ["project-policy", "会议纪要"]
+        );
+    }
+
+    #[test]
+    fn prompt_instructions_cap_related_skill_count_and_body() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut registry = SkillRegistry::new();
+        for index in (0..5).rev() {
+            let folder = directory.path().join(index.to_string());
+            fs::create_dir(&folder).unwrap();
+            let file = folder.join("SKILL.md");
+            fs::write(
+                &file,
+                format!(
+                    "# Workflow {index}\nDescription: Reconcile invoice totals\n{}",
+                    "字".repeat(5_000)
+                ),
+            )
+            .unwrap();
+            registry.register_from_file(&file).unwrap();
+        }
+        let instructions = registry.prompt_instructions("Reconcile invoice totals");
+        assert_eq!(
+            instructions
+                .iter()
+                .map(|skill| skill.id.as_str())
+                .collect::<Vec<_>>(),
+            ["workflow-0", "workflow-1", "workflow-2"]
+        );
+        assert!(instructions
+            .iter()
+            .all(|skill| skill.instructions.chars().count() == 4_000));
+
+        let policy_path = directory.path().join("AGENTS.md");
+        let policy = "# Project Policy\nKeep original source links.";
+        fs::write(&policy_path, policy).unwrap();
+        registry.register_from_file(&policy_path).unwrap();
+        let instructions =
+            registry.prompt_instructions("Use /workflow-0, /workflow-1 and /workflow-2.");
+        assert_eq!(instructions.len(), 4);
+        assert_eq!(instructions[0].instructions, policy);
+        assert_eq!(
+            instructions
+                .iter()
+                .map(|skill| skill.instructions.chars().count())
+                .sum::<usize>(),
+            12_000
+        );
     }
 
     #[test]

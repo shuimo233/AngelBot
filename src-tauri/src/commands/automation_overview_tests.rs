@@ -52,6 +52,30 @@ impl Fixture {
 }
 
 #[test]
+fn exact_history_receipt_survives_pagination_and_requires_its_workspace_and_task() {
+    let fixture = Fixture::new();
+    fixture.add("daily", "Daily", "script", Some(&fixture.workspace_id));
+    fixture.add("other", "Other", "script", Some("other-workspace"));
+    fixture.receipt("daily", "old-failure", "failed", 1);
+    for started in 2..=22 {
+        fixture.receipt("daily", &format!("later-{started}"), "completed", started);
+    }
+    let recent = get_automation_runs_impl(&fixture.state, "daily").unwrap();
+    assert_eq!(recent.len(), 20);
+    assert!(recent.iter().all(|run| run.id != "old-failure"));
+    let lookup = |workspace, task, run| {
+        get_automation_run_impl(&fixture.state, workspace, task, run).unwrap()
+    };
+    let old = lookup(&fixture.workspace_id, "daily", "old-failure").unwrap();
+    assert_eq!(old.id, "old-failure");
+    assert_eq!(old.status, "failed");
+    assert_eq!(old.output, "secret-output");
+    assert!(lookup("other-workspace", "daily", "old-failure").is_none());
+    assert!(lookup("other-workspace", "other", "old-failure").is_none());
+    assert!(lookup(&fixture.workspace_id, "daily", "missing").is_none());
+}
+
+#[test]
 fn overview_is_workspace_scoped_and_querying_never_changes_receipts_or_schedules() {
     let fixture = Fixture::new();
     fixture.add("visible", "MAA daily", "maa", Some(&fixture.workspace_id));
@@ -133,11 +157,13 @@ fn workspace_miss_remains_countable_after_a_newer_manual_success() {
         .unwrap();
     let first = fixture.overview().items.pop().unwrap();
     assert_eq!(first.last_missed_at, Some(10));
+    assert_eq!(first.last_occurrence_run_id.as_deref(), Some("missed"));
     assert_eq!(first.most_recent_miss_at, Some(10));
     assert!(first.latest_run.is_none());
     fixture.receipt("owned", "manual-success", "completed", 1001);
     let next = fixture.overview().items.pop().unwrap();
     assert_eq!(next.last_missed_at, None);
+    assert_eq!(next.last_occurrence_run_id, None);
     assert_eq!(next.most_recent_miss_at, Some(10));
     assert_eq!(next.latest_run.unwrap().id, "manual-success");
 }
@@ -458,14 +484,12 @@ fn dashboard_contains_global_definitions_and_bounded_receipts_but_not_output_or_
     let owned = items.iter().find(|item| item["id"] == "owned").unwrap();
     assert_eq!(owned["scriptPath"], "C:/private/secret.py");
     assert_eq!(owned["latestRun"]["id"], "live");
-    assert!(owned["latestRun"]["summary"]
-        .as_str()
-        .unwrap()
-        .starts_with(&format!("{}…", "长".repeat(400))));
-    assert!(owned["latestRun"]["summary"]
-        .as_str()
-        .unwrap()
-        .contains("不代表已显示或已读"));
+    let bounded_summary = format!("{}…", "长".repeat(400));
+    assert_eq!(
+        owned["latestRun"]["summary"].as_str(),
+        Some(bounded_summary.as_str())
+    );
+    assert_eq!(owned["latestRun"]["notificationStatus"], "requested");
     assert!(owned["latestRun"].get("output").is_none());
     assert!(
         owned["latestRun"].get("stopControl").is_none(),
@@ -477,6 +501,13 @@ fn dashboard_contains_global_definitions_and_bounded_receipts_but_not_output_or_
         "skipped"
     );
     assert!(!value.to_string().contains("secret-output"));
+    let history = get_automation_runs_impl(&fixture.state, "owned").unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(
+        history[0].summary,
+        format!("{raw_summary} 已请求系统结果通知，不代表已显示或已读。")
+    );
+    assert_eq!(history[0].notification_status.as_deref(), Some("requested"));
     assert_eq!(fixture.state.db.lock().unwrap().total_changes(), before);
     assert!(get_workspace_automation_overview_impl(&fixture.state, "").is_err());
 }
@@ -602,6 +633,7 @@ fn same_second_receipts_preserve_owned_results_and_muted_notifications() {
     assert_eq!(item.id, "only-skip");
     assert!(item.latest_run.is_none());
     assert_eq!(item.last_skipped_at, Some(30));
+    assert_eq!(item.last_occurrence_run_id.as_deref(), Some("skip"));
 
     fixture.add(
         "notice",

@@ -7,8 +7,8 @@ export function useActiveAssistantName() {
   return useSettingsStore((state) => state.activeProfile?.name.trim() || 'AngelBot');
 }
 
-export function AssistantAvatar({ small = false }: { small?: boolean }) {
-  const avatar = useSettingsStore((state) => state.activeProfile?.avatar);
+export function AssistantAvatar({ small = false, draftAvatar }: { small?: boolean; draftAvatar?: string }) {
+  const avatar = useSettingsStore((state) => draftAvatar ?? state.activeProfile?.avatar);
   const [failed, setFailed] = useState<string>();
   // Imported cards can contain arbitrary URLs. Only saved, embedded raster
   // images are rendered; opening a chat never fetches a remote avatar.

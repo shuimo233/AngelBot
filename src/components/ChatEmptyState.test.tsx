@@ -3,8 +3,8 @@ import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ChatEmptyState,
+  ChatKnowledgeSuggestion,
   ChatStarterPrompts,
-  buildSuggestions,
   greetingForHour,
   pickTodayAutomations,
   starterPromptsForWorkspace,
@@ -23,6 +23,7 @@ vi.mock('$lib/commands/memory', () => ({
 }));
 
 import { getWorkspaceAutomationOverview } from '$lib/commands/automation';
+import { getMemories } from '$lib/commands/memory';
 
 const getAutomationsMock = vi.mocked(getWorkspaceAutomationOverview);
 
@@ -81,17 +82,6 @@ describe('pickTodayAutomations', () => {
   });
 });
 
-describe('buildSuggestions', () => {
-  it('没有资料时给出资料库建议', () => {
-    const suggestions = buildSuggestions({ knowledgeCount: 0 });
-    expect(suggestions.map((item) => item.key)).toEqual(['no-knowledge']);
-  });
-
-  it('数据未加载完成时不给建议', () => {
-    expect(buildSuggestions({ knowledgeCount: null })).toEqual([]);
-  });
-});
-
 describe('starterPromptsForWorkspace', () => {
   it('个人空间和项目给出不同的任务起点', () => {
     expect(starterPromptsForWorkspace(false).map((item) => item.key)).toEqual([
@@ -114,7 +104,7 @@ describe('ChatEmptyState', () => {
     });
     useKnowledgeStore.setState({ entries: [{
       id: 'k1', content: '偏好浓缩咖啡', category: 'knowledge', importance: 5, source: 'knowledge', createdAt: 1, updatedAt: 1, scope: 'global', isPermanent: false, forgetStage: 'active',
-    }], isLoading: false, error: null });
+    }], isLoading: false, hasLoaded: false, error: null });
     useNavigationStore.setState({ currentPage: 'chat' });
   });
 
@@ -146,24 +136,10 @@ describe('ChatEmptyState', () => {
   it('个人空间任务起点只写入草稿，不直接发送', async () => {
     const user = userEvent.setup();
     const onDraftSelect = vi.fn();
-    render(<ChatStarterPrompts isProject={false} hidden={false} onDraftSelect={onDraftSelect} />);
+    render(<ChatStarterPrompts isProject={false} onDraftSelect={onDraftSelect} />);
 
     await user.click(screen.getByRole('button', { name: /整理今天的安排/ }));
     expect(onDraftSelect).toHaveBeenCalledWith('帮我把今天要处理的事情整理成按优先级排序的行动清单。先问我缺少的关键信息。');
-  });
-
-  it('用户已在输入时不再展示会覆盖草稿的任务起点', () => {
-    const onDraftSelect = vi.fn();
-    const { rerender } = render(<ChatStarterPrompts isProject={false} hidden={false} onDraftSelect={onDraftSelect} />);
-    const starter = screen.getByRole('button', { name: /整理今天的安排/ });
-
-    rerender(<ChatStarterPrompts isProject={false} hidden onDraftSelect={onDraftSelect} />);
-    expect(starter).toBeInTheDocument();
-    expect(starter).toBeDisabled();
-    expect(screen.queryByRole('region', { name: '对话示例' })).not.toBeInTheDocument();
-
-    rerender(<ChatStarterPrompts isProject={false} hidden={false} onDraftSelect={onDraftSelect} />);
-    expect(screen.getByRole('button', { name: /整理今天的安排/ })).toBeEnabled();
   });
 
   it('项目空状态提示从哪里查看文件与任务', () => {
@@ -177,7 +153,7 @@ describe('ChatEmptyState', () => {
   });
 
   it('项目任务起点优先读取和诊断，不默认修改', () => {
-    render(<ChatStarterPrompts isProject hidden={false} onDraftSelect={vi.fn()} />);
+    render(<ChatStarterPrompts isProject onDraftSelect={vi.fn()} />);
 
     expect(screen.getByRole('button', { name: /了解当前项目/ })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /检查近期变更/ })).toBeInTheDocument();
@@ -211,25 +187,52 @@ describe('ChatEmptyState', () => {
   it('资料库为空时显示建议，点击后跳转到资料库', async () => {
     const user = userEvent.setup();
     useKnowledgeStore.setState({ entries: [], isLoading: false, error: null });
-    render(<ChatEmptyState />);
+    render(<ChatKnowledgeSuggestion />);
 
-    const suggestion = await screen.findByText('添加你的第一条资料，让 AngelBot 能引用它');
+    const suggestion = await screen.findByRole('button', { name: '添加第一条资料' });
     await user.click(suggestion);
     expect(useNavigationStore.getState().currentPage).toBe('knowledge');
+  });
+
+  it('reuses a shared in-flight load and the known empty library across draft edits', async () => {
+    useKnowledgeStore.setState({ entries: [], isLoading: false, error: null, hasLoaded: false });
+    let finish: (entries: []) => void = () => {};
+    const read = vi.mocked(getMemories).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const { rerender } = render(<ChatKnowledgeSuggestion />);
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+    rerender(null);
+    rerender(<ChatKnowledgeSuggestion />);
+    expect(screen.queryByRole('button', { name: '添加第一条资料' })).not.toBeInTheDocument();
+    await act(async () => finish([]));
+    expect(await screen.findByRole('button', { name: '添加第一条资料' })).toBeVisible();
+    for (let edit = 0; edit < 2; edit++) {
+      rerender(null);
+      rerender(<ChatKnowledgeSuggestion />);
+      expect(screen.getByRole('button', { name: '添加第一条资料' })).toBeVisible();
+    }
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the empty library suggestion hidden when knowledge cannot be checked', async () => {
+    useKnowledgeStore.setState({ entries: [], isLoading: false, error: null, hasLoaded: false });
+    const read = vi.mocked(getMemories).mockRejectedValueOnce(new Error('read failed'));
+    render(<ChatKnowledgeSuggestion />);
+    await waitFor(() => expect(useKnowledgeStore.getState().error).toBe('read failed'));
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('button', { name: '添加第一条资料' })).not.toBeInTheDocument();
   });
 
   it('忽略建议后写入 localStorage 且不再出现', async () => {
     const user = userEvent.setup();
     useKnowledgeStore.setState({ entries: [], isLoading: false, error: null });
-    const { unmount } = render(<ChatEmptyState />);
+    const { unmount } = render(<ChatKnowledgeSuggestion />);
 
-    await user.click(await screen.findByRole('button', { name: '忽略建议：添加你的第一条资料，让 AngelBot 能引用它' }));
+    await user.click(await screen.findByRole('button', { name: '忽略添加资料建议' }));
     expect(localStorage.getItem('angelbot.emptyState.dismissed.no-knowledge')).toBe('1');
-    expect(screen.queryByText('添加你的第一条资料，让 AngelBot 能引用它')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '添加第一条资料' })).not.toBeInTheDocument();
 
     unmount();
-    render(<ChatEmptyState />);
-    await waitFor(() => expect(screen.queryByText('添加你的第一条资料，让 AngelBot 能引用它')).not.toBeInTheDocument());
-    expect(screen.queryByText('添加你的第一条资料，让 AngelBot 能引用它')).not.toBeInTheDocument();
+    render(<ChatKnowledgeSuggestion />);
+    await waitFor(() => expect(screen.queryByRole('button', { name: '添加第一条资料' })).not.toBeInTheDocument());
   });
 });

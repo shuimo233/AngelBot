@@ -6,10 +6,14 @@ import {
   getProviderMeta,
   providerProtocolLabel,
 } from '$lib/providers';
-import { toRustConfig, useSettingsStore } from '$stores/settings';
+import { hasUnsavedApiConfig, toRustConfig, useSettingsStore } from '$stores/settings';
+import { useConversationModelOptionsStore } from '$stores/conversationModelOptions';
+import { useThinkingEffortStore } from '$stores/thinkingEffort';
+import { getThinkingChoices, modelConnectionIdentity, modelSpeedChoice, MODEL_SPEED_CHOICES, resolveThinkingEffort } from '$lib/modelCapabilities';
+import { getModelConfigReadiness } from '$lib/model-config';
 import type { ApiConfig, ApiProvider } from '$types';
-import { Button, Dialog, Input, Select, SelectField } from '../../../ui';
-import { SettingsSection } from '../components/SettingsSection';
+import { Button, Dialog, Input, RadioChoices, Select, SelectField } from '../../../ui';
+import { SettingsRow, SettingsSection } from '../components/SettingsSection';
 import './ApiSettings.css';
 
 type TestState = 'idle' | 'testing' | 'success' | 'error';
@@ -47,10 +51,33 @@ function credentialSummary(config: ApiConfig, requiresKey: boolean, savedCredent
   return '尚未配置';
 }
 
-export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {}) {
-  const { apiConfig, activeApiConfig, apiConfigLoaded, updateApiConfig, loadApiConfig } = useSettingsStore();
+export function ApiSettings({ saveAction, saveError, saving, openCurrentConnection, onCurrentConnectionHandled, onEditorClosed }: {
+  saveAction?: React.ReactNode;
+  saveError?: string;
+  saving?: boolean;
+  openCurrentConnection?: boolean;
+  onCurrentConnectionHandled?: () => void;
+  onEditorClosed?: () => void;
+} = {}) {
+  const { apiConfig, activeApiConfig, apiConfigLoaded, apiConfigLoadError, updateApiConfig, loadApiConfig, discardApiConfigDraft } = useSettingsStore();
+  const { effort, legacyEffort, setEffort } = useThinkingEffortStore();
+  const defaultFastMode = useConversationModelOptionsStore((state) => state.defaultFastMode);
+  const setDefaultFastMode = useConversationModelOptionsStore((state) => state.setDefaultFastMode);
+  const readiness = getModelConfigReadiness(activeApiConfig, apiConfigLoaded, apiConfigLoadError);
+  const currentModel = readiness.kind === 'ready' && apiConfig.model.trim() === activeApiConfig.model
+    && modelConnectionIdentity(apiConfig) === modelConnectionIdentity(activeApiConfig);
+  const defaultEffort = currentModel ? resolveThinkingEffort(activeApiConfig, effort, legacyEffort) : undefined;
+  const supportsFast = currentModel && activeApiConfig.fastModeSupported === true;
+  const [editing, setEditing] = useState(false);
+  const [edited, setEdited] = useState(false);
+  const [discard, setDiscard] = useState<{ nextProvider?: ApiProvider } | null>(null);
+  const entryButton = useRef<HTMLButtonElement | null>(null);
+  const currentButton = useRef<HTMLButtonElement>(null);
+  const endpointInput = useRef<HTMLInputElement>(null);
+  const shouldRestoreEntryFocus = useRef(false);
   const [generationOpen, setGenerationOpen] = useState(false);
   const [showApiKey, setShowApiKey] = useState(false);
+  const [endpointValidation, setEndpointValidation] = useState<'idle' | 'blur' | 'test'>('idle');
   const [testState, setTestState] = useState<TestState>('idle');
   const [testError, setTestError] = useState('');
   const [toolRoundTrip, setToolRoundTrip] = useState<ToolRoundTrip | null>(null);
@@ -70,6 +97,17 @@ export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {
   }, [apiConfigLoaded, loadApiConfig]);
 
   useEffect(() => () => { testOperation.current += 1; }, []);
+
+  useEffect(() => {
+    if (editing || discard || !shouldRestoreEntryFocus.current) return;
+    shouldRestoreEntryFocus.current = false;
+    const target = entryButton.current?.isConnected ? entryButton.current : currentButton.current;
+    target?.focus({ preventScroll: true });
+  }, [discard, editing]);
+
+  useEffect(() => {
+    if (endpointValidation === 'test') endpointInput.current?.focus();
+  }, [endpointValidation]);
 
   const provider = apiConfig.provider as ApiProvider;
   const meta = getProviderMeta(provider);
@@ -91,10 +129,13 @@ export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {
   const endpointRequired = meta.endpointMode === 'required';
   const missingModel = !apiConfig.model.trim();
   const missingEndpoint = endpointRequired && !apiConfig.baseUrl.trim();
+  const invalidEndpoint = !isPlan && !missingEndpoint && draftEndpoint === null;
+  const showEndpointError = invalidEndpoint && endpointValidation !== 'idle';
   const planReady = Boolean(!apiConfig.planStatusError && planBusy !== 'checking'
     && planStatus?.connected && planStatus.planEnabled && !planStatus.needsSignIn && planStatus.credentialRef);
   const missingCredentials = isPlan ? !planReady : authMode === 'api_key' && !hasCredentials;
   const canTest = !missingModel && !missingEndpoint && !missingCredentials;
+  const showTestHelp = testState === 'idle' && canTest && !invalidEndpoint;
 
   const applyPlanStatus = (status: ChatgptPlanStatus) => {
     setPlanStatus(status);
@@ -113,7 +154,7 @@ export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {
   };
 
   useEffect(() => {
-    if (!isPlan) return;
+    if (!editing || !isPlan) return;
     let cancelled = false;
     setPlanStatus(null);
     setPlanBusy('checking');
@@ -126,20 +167,20 @@ export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {
     return () => { cancelled = true; planOperation.current += 1; };
     // A status read never starts OAuth or saves the model configuration.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isPlan, planCheck]);
+  }, [editing, isPlan, planCheck]);
 
   useEffect(() => {
     setPlanModels([]);
     setPlanModelsLoading(false);
     setPlanModelsError('');
-    if (!isPlan || !planStatus?.connected || !planStatus.planEnabled || planStatus.needsSignIn) return;
+    if (!editing || !isPlan || !planStatus?.connected || !planStatus.planEnabled || planStatus.needsSignIn) return;
     let cancelled = false;
     setPlanModelsLoading(true);
     void chatgptPlanModels().then((models) => { if (!cancelled) setPlanModels(models); })
       .catch((error: unknown) => { if (!cancelled) setPlanModelsError(`无法读取账号模型列表，可手动填写已授权模型：${String(error)}`); })
       .finally(() => { if (!cancelled) setPlanModelsLoading(false); });
     return () => { cancelled = true; };
-  }, [isPlan, planStatus?.connected, planStatus?.planEnabled, planStatus?.needsSignIn, planStatus?.credentialRef]);
+  }, [editing, isPlan, planStatus?.connected, planStatus?.planEnabled, planStatus?.needsSignIn, planStatus?.credentialRef]);
 
   const handlePlanSignIn = async (changeAccount = false) => {
     const operation = ++planOperation.current;
@@ -147,6 +188,7 @@ export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {
     try {
       const status = await (changeAccount ? chatgptPlanChangeAccount() : chatgptPlanSignIn());
       if (operation !== planOperation.current) return;
+      setEdited(true);
       applyPlanStatus(status);
       if (status.planEnabled) {
         try { if (!localStorage.getItem('angelbot_chatgpt_plan_notice_ack')) setPlanNotice(true); }
@@ -196,17 +238,19 @@ export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {
 
   const updateConnection = (partial: Partial<ApiConfig>) => {
     updateApiConfig(partial);
+    setEdited(true);
     resetTest();
   };
 
   const updateEndpoint = (baseUrl: string) => {
     const next = normalizedApiEndpoint(baseUrl, meta.defaultBaseUrl);
+    setEndpointValidation('idle');
     updateConnection(next !== null && next === draftEndpoint ? { baseUrl } : { baseUrl, apiKey: '' });
   };
 
-  const handleProviderChange = (nextProvider: ApiProvider) => {
+  const prepareProvider = (nextProvider: ApiProvider) => {
     const nextMeta = getProviderMeta(nextProvider);
-    updateConnection({
+    updateApiConfig({
       provider: nextProvider,
       model: nextMeta.models[0]?.value ?? '',
       baseUrl: nextMeta.defaultBaseUrl,
@@ -215,13 +259,69 @@ export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {
       credentialSource: 'none',
       protocol: undefined,
       authMode: nextMeta.requiresKey ? 'api_key' : 'none',
+      reasoning: undefined, fastModeSupported: undefined,
       credentialRef: null, planConnected: false, planEnabled: false, planAccountLabel: null, planStatusError: null,
     });
+  };
+
+  const enterEditor = (nextProvider: ApiProvider, discardExisting = false) => {
+    const hasDraft = !discardExisting && hasUnsavedApiConfig(apiConfig, activeApiConfig);
+    if (hasDraft && apiConfig.provider !== nextProvider) {
+      setDiscard({ nextProvider });
+      return;
+    }
+    if (!hasDraft) {
+      discardApiConfigDraft();
+      if (nextProvider !== activeApiConfig.provider) prepareProvider(nextProvider);
+    }
+    resetTest();
+    setEndpointValidation('idle');
+    setEdited(hasDraft);
+    setPlanError('');
     setShowApiKey(false);
+    setEditing(true);
+  };
+
+  useEffect(() => {
+    if (!openCurrentConnection || !apiConfigLoaded) return;
+    onCurrentConnectionHandled?.();
+    if (editing || apiConfigLoadError) return;
+    entryButton.current = currentButton.current;
+    if (hasUnsavedApiConfig(apiConfig, activeApiConfig)) {
+      setDiscard({ nextProvider: activeApiConfig.provider });
+      return;
+    }
+    enterEditor(activeApiConfig.provider);
+    // Handle one navigation request; subsequent draft changes stay in the editor.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openCurrentConnection, apiConfigLoaded]);
+
+  const exitEditor = () => {
+    resetTest();
+    shouldRestoreEntryFocus.current = true;
+    planOperation.current += 1;
+    discardApiConfigDraft();
+    setGenerationOpen(false);
+    setPlanNotice(false);
+    setEditing(false);
+    setEdited(false);
+    setShowApiKey(false);
+    onEditorClosed?.();
+  };
+
+  const requestReturn = () => {
+    if (saving || planBusy === 'signing-in' || planBusy === 'disconnecting') return;
+    if (edited && hasUnsavedApiConfig(apiConfig, activeApiConfig)) setDiscard({});
+    else exitEditor();
   };
 
   const handleTestConnection = async () => {
     if (!canTest) return;
+    if (invalidEndpoint) {
+      if (showEndpointError) endpointInput.current?.focus();
+      else setEndpointValidation('test');
+      return;
+    }
     const operation = ++testOperation.current;
     const testedConfig = apiConfig;
     const isCurrent = () => operation === testOperation.current && useSettingsStore.getState().apiConfig === testedConfig;
@@ -251,25 +351,27 @@ export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {
       ? toolRoundTrip === 'verified' ? '连接测试通过' : '对话连接正常，工具往返未验证'
       : testState === 'error'
         ? '连接测试失败'
-        : missingCredentials
-          ? isPlan ? '需要 ChatGPT 套餐授权' : '需要 API Key'
-          : missingModel
-            ? '需要模型标识'
-            : missingEndpoint
-              ? '需要 API 地址'
-              : '尚未测试';
+        : showEndpointError
+          ? '检查 API 地址'
+          : missingCredentials
+            ? isPlan ? '需要 ChatGPT 套餐授权' : '需要 API Key'
+            : missingModel
+              ? '需要模型标识'
+              : missingEndpoint
+                ? '需要 API 地址'
+                : '尚未测试';
 
   const connectionActions = (
     <section className="model-test-panel" aria-label="连接测试">
       <div className="model-test-copy" aria-live="polite">
         <strong data-state={testState === 'success' && toolRoundTrip !== 'verified' ? 'partial' : testState}>{statusText}</strong>
         {testState === 'success' && toolRoundTrip && <small>{TOOL_CHECK_DETAIL[toolRoundTrip]}</small>}
-        {testState === 'idle' && canTest && <small id="model-test-help">最多 3 次请求，可能消耗额度。测试不会保存。</small>}
+        {showTestHelp && <small id="model-test-help">最多 3 次请求，可能消耗额度。测试不会保存。</small>}
       </div>
       <div className="model-test-commands">
         <Button
           className="model-test-action"
-          aria-describedby={testState === 'idle' && canTest ? 'model-test-help' : undefined}
+          aria-describedby={showTestHelp ? 'model-test-help' : undefined}
           onClick={() => { void handleTestConnection(); }}
           disabled={testState === 'testing' || !canTest}
           busy={testState === 'testing'}
@@ -297,17 +399,44 @@ export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {
       </section>
   );
 
+  const activeProvider = getProviderMeta(activeApiConfig.provider);
   return (
-    <div className="model-connection-settings">
-      {connectionOverview}
-      <SettingsSection title="连接方式">
+    <div className="settings-page-content model-connections-home">
+      <SettingsSection title="当前使用" status={readiness.kind === 'ready' ? '正在使用' : undefined}>
+        <div className="settings-rows">
+          <SettingsRow title={activeProvider.name} description={activeApiConfig.model || '尚未选择模型'}>
+            <Button ref={currentButton} variant="secondary" aria-haspopup="dialog" disabled={!apiConfigLoaded} onClick={(event) => {
+              entryButton.current = event.currentTarget;
+              enterEditor(activeProvider.id);
+            }}>
+              配置当前连接
+            </Button>
+          </SettingsRow>
+        </div>
+      </SettingsSection>
+      <SettingsSection title="服务商">
+        <div className="model-provider-choices">
+          {ALL_PROVIDERS.filter((item) => item.id !== activeProvider.id).map((item) => (
+            <Button key={item.id} variant="secondary" aria-haspopup="dialog" disabled={!apiConfigLoaded} onClick={(event) => {
+              entryButton.current = event.currentTarget;
+              enterEditor(item.id);
+            }}>{item.name}</Button>
+          ))}
+        </div>
+      </SettingsSection>
+
+      <Dialog open={editing} title={`${meta.name}连接`} className="model-connection-dialog"
+        overlayClassName="model-connection-overlay" initialFocusSelector=".model-connection-return" onClose={requestReturn}>
+        <div className="model-connection-settings">
+          <div className="model-connection-editor-heading">
+            <Button size="small" variant="ghost" className="model-connection-return"
+              disabled={saving || planBusy === 'signing-in' || planBusy === 'disconnecting'} onClick={requestReturn}>返回</Button>
+            <span>{activeApiConfig.provider === provider && !hasUnsavedApiConfig(apiConfig, activeApiConfig) ? '当前使用' : '保存后使用此连接'}</span>
+          </div>
+          {connectionOverview}
+          {saveError && <p className="model-error" role="alert">{saveError}</p>}
+      {(provider === 'openai' || provider === 'custom') && <SettingsSection title="连接方式">
         <div className="model-panel model-field-grid model-provider-grid">
-          <SelectField label="服务商" wrapperClassName="model-field" value={provider}
-            onChange={(event) => handleProviderChange(event.target.value as ApiProvider)}>
-            {ALL_PROVIDERS.map((item) => (
-              <option key={item.id} value={item.id}>{item.name}</option>
-            ))}
-          </SelectField>
           {(provider === 'openai' || provider === 'custom') && (
             <SelectField label="认证方式" wrapperClassName="model-field" value={authMode}
               onChange={(event) => {
@@ -330,7 +459,7 @@ export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {
             </SelectField>
           )}
         </div>
-      </SettingsSection>
+      </SettingsSection>}
 
       {isPlan && (
         <SettingsSection title="ChatGPT 套餐">
@@ -342,8 +471,8 @@ export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {
             <div className="model-account-actions">
               {apiConfig.planStatusError ? (
                 <Button variant="secondary" disabled={planBusy !== 'idle'} onClick={() => setPlanCheck((count) => count + 1)}>重新检查连接状态</Button>
-              ) : planStatus && (
-                <Button variant={planStatus.connected && planStatus.planEnabled && !planStatus.needsSignIn ? 'secondary' : 'primary'}
+              ) : planStatus && !planReady && (
+                <Button variant="primary"
                   busy={planBusy === 'signing-in'} disabled={planBusy !== 'idle'} onClick={() => { void handlePlanSignIn(); }}>Continue with ChatGPT</Button>
               )}
               {planStatus?.connected && <Button variant="secondary" disabled={planBusy !== 'idle'} onClick={() => { void handlePlanSignIn(true); }}>更换账号</Button>}
@@ -366,15 +495,19 @@ export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {
             <div className="model-field-copy">
               <label htmlFor="model-api-endpoint">API 地址</label>
               {endpointHint && <small id="model-endpoint-help">{endpointHint}</small>}
+              {showEndpointError && <small id="model-endpoint-error" className="model-inline-error">使用不含用户名、密码或 # 片段的 HTTP 或 HTTPS 地址。</small>}
             </div>
             <div className="model-field-inline">
               <Input
                 id="model-api-endpoint"
+                ref={endpointInput}
                 type="url"
                 value={apiConfig.baseUrl}
                 onChange={(event) => updateEndpoint(event.target.value)}
+                onBlur={() => { if (invalidEndpoint) setEndpointValidation('blur'); }}
                 placeholder={meta.defaultBaseUrl || 'https://example.com/v1'}
-                aria-describedby={endpointHint ? 'model-endpoint-help' : undefined}
+                invalid={showEndpointError}
+                aria-describedby={[endpointHint && 'model-endpoint-help', showEndpointError && 'model-endpoint-error'].filter(Boolean).join(' ') || undefined}
                 readOnly={isPlan}
               />
               {!isPlan && meta.defaultBaseUrl && apiConfig.baseUrl !== meta.defaultBaseUrl && (
@@ -457,6 +590,16 @@ export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {
             />
           </label>
         </div>
+        {(defaultEffort || supportsFast) && <div className="settings-rows">
+          {defaultEffort && <SettingsRow title="默认思考强度">
+            <RadioChoices label="默认思考强度" value={defaultEffort} options={getThinkingChoices(activeApiConfig)} onChange={setEffort} />
+          </SettingsRow>}
+          {supportsFast && <SettingsRow title="默认快速模式">
+            <RadioChoices label="默认快速模式" value={modelSpeedChoice(defaultFastMode)}
+              options={[{ value: 'inherit', label: '跟随连接' }, ...MODEL_SPEED_CHOICES]}
+              onChange={(choice) => setDefaultFastMode(choice === 'inherit' ? undefined : choice === 'fast')} />
+          </SettingsRow>}
+        </div>}
       </SettingsSection>
 
       {!isPlan && <Dialog open={generationOpen} title="生成参数" className="model-generation-dialog"
@@ -487,6 +630,19 @@ export function ApiSettings({ saveAction }: { saveAction?: React.ReactNode } = {
         </div>
         <Button variant="secondary" onClick={() => setGenerationOpen(false)}>返回模型设置</Button>
       </Dialog>}
+        </div>
+      </Dialog>
+      <Dialog open={discard !== null} title="放弃未保存的配置？" initialFocusSelector=".model-keep-editing" onClose={() => setDiscard(null)}>
+        <div className="settings-form-actions">
+          <Button className="model-keep-editing" onClick={() => setDiscard(null)}>继续编辑</Button>
+          <Button variant="danger" onClick={() => {
+            const nextProvider = discard?.nextProvider;
+            setDiscard(null);
+            if (nextProvider) enterEditor(nextProvider, true);
+            else exitEditor();
+          }}>放弃修改</Button>
+        </div>
+      </Dialog>
     </div>
   );
 }

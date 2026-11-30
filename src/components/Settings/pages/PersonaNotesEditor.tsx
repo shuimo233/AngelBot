@@ -2,6 +2,7 @@ import { useId, useMemo, useState } from 'react';
 import { appendTavernNotes, PERSONA_NOTES_LIMIT, readTavernBook, type TavernBookPreview } from '$lib/tavern-card';
 import type { TavernCharacterCard } from '$types';
 import { Button, Dialog, Input } from '../../../ui';
+import { PersonaWritingField } from './PersonalityCardFields';
 
 const PAGE_SIZE = 20;
 
@@ -81,9 +82,8 @@ export function PersonaNotesEditor({ card, value, onChange, preview = false }: {
   const [browsingBook, setBrowsingBook] = useState<TavernBookPreview | null>(null);
   const label = preview ? '预览人设补充' : '人设补充';
   return <div className="persona-notes-editor">
-    <label className="persona-notes-label">{label}<textarea rows={5} value={value} maxLength={PERSONA_NOTES_LIMIT}
-      placeholder="补充希望保留的角色经历、喜好或相处细节。"
-      onChange={event => onChange(event.target.value)} /></label>
+    <PersonaWritingField label={label} variant="notes" value={value} maxLength={PERSONA_NOTES_LIMIT}
+      placeholder="记下角色的经历、喜好或相处细节。" onChange={onChange} />
     <p className="personality-note">剩余 {Math.max(0, PERSONA_NOTES_LIMIT - value.length)} 字 · 保存后作为对话背景{book && '，不执行世界书规则或写入个人记忆'}</p>
     {book && <>
       <Button variant="secondary" aria-haspopup="dialog" onClick={() => setBrowsingBook(book)}>

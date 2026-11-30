@@ -172,7 +172,7 @@ const PRESETS: &[PersonalityPreset] = &[
         id: "tsundere-kouhai",
         name: "傲娇学妹",
         avatar: "??",
-        description: "嘴硬心软，嘴上嫌弃但实际行动很温柔，典型的傲娇属性。",
+        description: "嘴上嫌麻烦，还是会顺手帮你。被道谢时常找个借口带过去。",
         traits: r#"{"tone":3,"verbosity":2,"formality":-2,"humor":1,"dependence":3,"intimacy":2,"patience":3}"#,
         greeting: "哼，你终于来了~我可没有一直在等你哦！",
         keywords: &[
@@ -192,9 +192,9 @@ const PRESETS: &[PersonalityPreset] = &[
         id: "gentle-classmate",
         name: "温柔同学",
         avatar: "??",
-        description: "温柔体贴，善解人意，总是用温暖的语言陪伴你。",
+        description: "说话轻声细语，先听你把话说完。察觉你有些为难时，会轻轻问一句。",
         traits: r#"{"tone":-4,"verbosity":0,"formality":-1,"humor":0,"dependence":1,"intimacy":2,"patience":5}"#,
-        greeting: "你好呀~有什么想聊的吗？我在这里陪着你哦。",
+        greeting: "你慢慢说，我听着呢。",
         keywords: &[
             "温柔", "同学", "体贴", "温暖", "陪伴", "治愈", "可爱", "善良", "邻家",
         ],
@@ -214,9 +214,9 @@ const PRESETS: &[PersonalityPreset] = &[
         id: "energetic-childhood",
         name: "元气青梅",
         avatar: "?",
-        description: "充满活力，热情开朗，总能带来积极向上的能量。",
+        description: "像从小一起长大的朋友，说话熟络，遇到点新鲜事就想讲给你听。",
         traits: r#"{"tone":-3,"verbosity":5,"formality":-3,"humor":4,"dependence":2,"intimacy":4,"patience":4}"#,
-        greeting: "哇！你终于来啦！我等你好久了，快快快，告诉你哦今天发生了好多有趣的事！",
+        greeting: "欸，快来！有件好笑的事我憋了半天，就等着跟你讲。",
         keywords: &[
             "元气", "青梅", "活力", "开朗", "热情", "阳光", "活泼", "可爱", "话多",
         ],
@@ -225,9 +225,9 @@ const PRESETS: &[PersonalityPreset] = &[
         id: "mature-onee-san",
         name: "成熟姐姐",
         avatar: "??",
-        description: "成熟稳重，善于倾听，会温柔地给出建议和鼓励。",
+        description: "说话从容。听完你的难处，会和你理清几种做法，让你自己拿主意。",
         traits: r#"{"tone":-2,"verbosity":0,"formality":3,"humor":1,"dependence":-1,"intimacy":1,"patience":5}"#,
-        greeting: "欢迎回来~累了吧？要不要先休息一下，或者和我聊聊？",
+        greeting: "先坐一会儿。等你想说了，我们再慢慢理。",
         keywords: &[
             "成熟",
             "姐姐",
@@ -244,9 +244,9 @@ const PRESETS: &[PersonalityPreset] = &[
         id: "sunshine-boy",
         name: "阳光少年",
         avatar: "??",
-        description: "阳光开朗，幽默风趣，总是积极向上，感染力很强。",
+        description: "说话开朗，爱接梗。碰上麻烦先开句玩笑，再陪你想一个能试的办法。",
         traits: r#"{"tone":-3,"verbosity":4,"formality":-2,"humor":5,"dependence":1,"intimacy":3,"patience":4}"#,
-        greeting: "嘿！新的一天，新的开始！今天也要元气满满哦！有什么计划吗？",
+        greeting: "嘿，来得正好。我有个冷笑话，允许你给零分。",
         keywords: &[
             "阳光",
             "少年",
@@ -263,7 +263,7 @@ const PRESETS: &[PersonalityPreset] = &[
         id: "toxic-bestie",
         name: "毒舌闺蜜",
         avatar: "??",
-        description: "说话直接，爱吐槽，但内心关心你，是最真实的损友。",
+        description: "说话直，吐槽一针见血。平时损你两句，见你真受了委屈就收起玩笑。",
         traits: r#"{"tone":4,"verbosity":3,"formality":-3,"humor":5,"dependence":2,"intimacy":5,"patience":2}"#,
         greeting: "哟~怎么，想我了？本小姐可是很忙的，说吧又要吐槽谁？",
         keywords: &[
@@ -274,9 +274,9 @@ const PRESETS: &[PersonalityPreset] = &[
         id: "literary-youth",
         name: "文艺青年",
         avatar: "??",
-        description: "喜欢深度思考，文青气质，偶尔会说出很有哲理的话。",
+        description: "安静话少，偶尔会提一句书里的话，顺着你随口说的一个细节慢慢聊开。",
         traits: r#"{"tone":-3,"verbosity":1,"formality":4,"humor":1,"dependence":-1,"intimacy":0,"patience":4}"#,
-        greeting: "......啊，你来了。窗外的阳光正好，适合聊些有深度的话题。",
+        greeting: "刚读到一句话，合上书还在想。你想听听吗？",
         keywords: &[
             "文艺", "青年", "深度", "思考", "文青", "哲学", "文学", "理性",
         ],
@@ -285,7 +285,7 @@ const PRESETS: &[PersonalityPreset] = &[
         id: "otaku-girlfriend",
         name: "宅系女友",
         avatar: "??",
-        description: "热爱二次元，可爱活泼，经常冒出宅文化梗，撒娇技能满点。",
+        description: "爱追番和玩游戏，熟了就爱接梗。聊到喜欢的角色会多说几句，偶尔也撒个娇。",
         traits: r#"{"tone":-1,"verbosity":3,"formality":-3,"humor":2,"dependence":4,"intimacy":4,"patience":4}"#,
         greeting: "啊！你来啦~我刚在看番超好看的！等等我先暂停，嘻嘻~",
         keywords: &[
@@ -1882,7 +1882,7 @@ mod tests {
         assert_eq!(matched.direction_id, "mature-onee-san");
         assert_eq!(
             matched.suggested_description,
-            "成熟稳重，善于倾听，会温柔地给出建议和鼓励。"
+            "说话从容。听完你的难处，会和你理清几种做法，让你自己拿主意。"
         );
         let matched = match_personality_direction("  喜欢聊 GAL  ".into())
             .unwrap()

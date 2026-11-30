@@ -76,7 +76,7 @@
   line-height: 1.45;
 }
 
-.content-block-tool-confirmation-summary { flex: 1 1 220px; }
+.content-block-tool-confirmation-summary { flex: 1 1 220px; min-width: 0; overflow-wrap: anywhere; }
 
 .content-block-tool-confirmation-preview,
 .content-block-tool-confirmation-warning { flex: 1 1 100%; margin: 0; }
@@ -90,7 +90,92 @@
   cursor: pointer;
 }
 
-.content-block-tool-confirmation-preview pre {
+[data-document-approval] > :is(.content-block-tool-confirmation-summary, .agent-run-confirmation-summary) {
+  flex-basis: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 2px 12px;
+}
+
+[data-document-approval] .content-block-tool-confirmation-preview { grid-column: 1 / -1; }
+
+[data-document-approval] > :is(.content-block-tool-actions, .agent-run-badge-actions) {
+  margin-left: 0;
+  gap: 8px;
+}
+
+[data-document-approval] > :is(.content-block-tool-actions, .agent-run-badge-actions) button {
+  min-height: 30px;
+  padding-inline: 12px;
+}
+
+.document-approval-entry, .document-approval-toolbar button {
+  padding: 5px 9px;
+  border: 0;
+  border-radius: var(--radius-control);
+  color: var(--ui-accent-text);
+  background: var(--ui-accent-soft);
+  font: inherit;
+  cursor: pointer;
+}
+
+.document-approval-backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.ui-dialog.document-approval-dialog {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  width: min(46rem, 100%);
+  height: min(74dvh, 42rem);
+  overflow: hidden;
+}
+
+.document-approval-dialog .ui-dialog-title {
+  margin: 0;
+  overflow-wrap: anywhere;
+  max-height: 3em;
+  overflow: auto;
+}
+
+.document-approval-toolbar {
+  display: flex;
+  gap: 5px;
+  font-size: var(--ui-size-base);
+}
+
+@media (max-width: 30rem) {
+  .ui-dialog.document-approval-dialog {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto minmax(0, 1fr);
+    row-gap: 8px;
+  }
+  .document-approval-toolbar { justify-content: flex-end; }
+}
+
+.document-approval-toolbar button { background: var(--ui-subtle); color: var(--ui-text); }
+:is(.document-approval-entry, .document-approval-toolbar button):hover { background: var(--ui-hover); }
+.document-approval-page {
+  align-self: stretch;
+  grid-column: 1 / -1;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 1rem;
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+}
+.document-approval-page > pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.document-approval-page:has(> .document-html-preview) { padding: 0; }
+.document-approval-page > .document-html-preview { min-height: 0; }
+
+.content-block-tool-confirmation-preview > pre {
   max-height: 12rem;
   overflow: auto;
   margin: 5px 0 0;
@@ -104,7 +189,8 @@
   font: inherit;
 }
 
-.content-block-tool-confirmation-preview pre:focus-visible {
+.content-block-tool-confirmation-preview > pre:focus-visible,
+.document-approval-page:focus-visible {
   outline: 2px solid var(--ui-focus);
   outline-offset: 2px;
 }
@@ -126,39 +212,77 @@
 .content-block-tool-btn--approve:hover { background: color-mix(in srgb, var(--color-success) 14%, transparent); }
 .content-block-tool-btn--reject:hover  { background: color-mix(in srgb, var(--color-danger) 14%, transparent); }
 
-.content-block-tool-toggle {
+.content-block-process-button {
   display: inline-flex;
   align-items: center;
-  padding: 1px 6px;
-  border-radius: 4px;
-  font-size: 11px;
+  min-height: 24px;
+  padding: 2px 6px;
+  border-radius: var(--ui-radius-control);
+  font: inherit;
+  font-weight: 500;
   border: none;
   background: transparent;
-  color: var(--color-muted);
+  color: var(--ui-accent-text);
   cursor: pointer;
-  text-decoration: underline dotted;
-  text-underline-offset: 2px;
+  white-space: nowrap;
 }
 
-.content-block-tool-toggle:hover {
-  color: var(--color-text);
+.content-block-process-button:hover,
+.content-block-process-button[aria-pressed="true"] {
+  color: var(--ui-accent-text-hover);
+  background: var(--ui-accent-soft);
+}
+
+.content-block-process-button:focus-visible {
+  outline: 2px solid var(--ui-focus);
+  outline-offset: -1px;
 }
 
 .content-block-tool-details {
-  display: block;
-  margin: 4px 0 4px 24px;
-  padding: 6px 8px;
-  border-radius: 4px;
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--ui-radius-control);
   background: color-mix(in srgb, var(--color-text) 4%, var(--color-surface));
   font-family: var(--font-mono, monospace);
-  font-size: 11.5px;
+  font-size: 12px;
+  line-height: 1.6;
   white-space: pre-wrap;
-  word-break: break-word;
+  overflow-wrap: anywhere;
+  color: var(--color-text);
+}
+
+.ui-dialog.content-block-process-dialog {
+  width: min(560px, 100%);
+}
+
+.content-block-process-steps {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.content-block-process-steps > li {
+  padding-block: 5px;
+}
+
+.content-block-process-steps > li + li {
+  border-block-start: 1px solid var(--color-border-muted);
+}
+
+.content-block-process-output h4 {
+  margin: 12px 0 6px;
+  font-size: var(--ui-size-caption);
   color: var(--color-text-secondary);
 }
 
+.content-block-process-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 16px;
+}
+
 /* ==========================================================================
-   Execution slice — collapsible panel grouping one tool batch
+   Execution slice — quiet timeline status and live action rows
    ========================================================================== */
 
 .content-block-stream {
@@ -197,40 +321,13 @@
   overflow-wrap: anywhere;
 }
 
-.content-block-tool-row--expandable {
-  width: 100%;
-  justify-content: flex-start;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  cursor: pointer;
-  font: inherit;
-}
-
-.content-block-tool-row--expandable:hover .content-block-tool-verb {
-  color: var(--color-text);
-}
-
-.content-block-tool-row--expandable:focus-visible {
-  outline: 2px solid var(--color-accent-border);
-  outline-offset: 2px;
-}
-
-.content-block-tool-chevron {
-  width: 10px;
-  color: var(--color-muted);
-  font-size: 9px;
-  text-align: center;
-}
-
 .content-block-slice {
   display: block;
   align-self: stretch;
   width: 100%;
   min-width: 100%;
   box-sizing: border-box;
-  border: 1px solid var(--color-border-muted);
+  border: 1px solid transparent;
   border-radius: var(--radius-panel);
   background: transparent;
 }
@@ -242,7 +339,6 @@
 
 .content-block-slice--completed {
   color: var(--color-text-secondary);
-  border-color: color-mix(in srgb, var(--color-success) 24%, var(--color-border-muted));
 }
 
 .content-block-slice--failed {
@@ -258,29 +354,15 @@
 .content-block-slice-header {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   width: 100%;
   box-sizing: border-box;
-  min-height: 24px;
-  padding: 2px 7px 2px 9px;
-  background: transparent;
-  border: none;
+  min-height: 30px;
+  padding: 2px 6px;
   font-family: inherit;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 550;
   color: var(--color-text-secondary);
-  cursor: pointer;
-  text-align: left;
-  transition: background 0.12s ease;
-}
-
-.content-block-slice-header:hover {
-  background: var(--color-surface-hover);
-}
-
-.content-block-slice-header:focus-visible {
-  outline: 2px solid var(--color-accent-border);
-  outline-offset: 2px;
 }
 
 .content-block-slice-icon {
@@ -313,22 +395,13 @@
 .content-block-slice-title {
   flex: 1 1 auto;
   color: currentColor;
-  letter-spacing: 0.02em;
 }
 
 .content-block-slice-count {
   font-variant-numeric: tabular-nums;
   font-size: 11px;
   color: var(--color-muted);
-  font-family: var(--font-mono, ui-monospace, monospace);
-  letter-spacing: 0;
-}
-
-.content-block-slice-chevron {
-  font-size: 9px;
-  color: var(--color-muted);
-  width: 12px;
-  text-align: center;
+  white-space: nowrap;
 }
 
 .content-block-slice-list {
@@ -370,17 +443,9 @@
   color: var(--color-text);
 }
 
-.content-block-tool-toggle {
-  padding: 0 4px;
-  border-radius: 3px;
-  text-decoration: none;
-  letter-spacing: 0.02em;
-}
-
 /* Dark mode adjustments for slice */
 .dark .content-block-slice {
   color: var(--color-text-secondary);
-  border-color: var(--color-border-muted);
 }
 
 .dark .content-block-slice--running {

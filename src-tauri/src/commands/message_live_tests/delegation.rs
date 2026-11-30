@@ -104,7 +104,7 @@ fn configured_cache_clock_reminder_proposal() {
         Some(current_clock),
     );
     let (provider, metrics) = super::agent_benchmarks::meter_provider(
-        crate::llm::create_foreground_provider_for_app(&model, Some(app.handle())).unwrap(),
+        crate::llm::create_foreground_provider_for_app(&model, Some(app.handle()), None).unwrap(),
         &root,
         1,
     );
@@ -1190,6 +1190,8 @@ async fn main_turn_for_session(
                 personality: None,
                 preferences: None,
                 thinking_effort: Some("low".into()),
+                model_override: None,
+                fast_mode: None,
                 web_search_setup: None,
             },
             None,

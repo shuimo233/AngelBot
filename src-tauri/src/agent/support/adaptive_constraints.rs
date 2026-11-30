@@ -19,27 +19,30 @@ const LEASE_SECONDS: i64 = 90 * 24 * 60 * 60;
 /// than once while describing the exact same preference. It is still one
 /// observation, not independent evidence.
 const EVIDENCE_DEDUP_WINDOW_SECONDS: i64 = 24 * 60 * 60;
+const RECURRING_PREFERENCE_MARKERS: &[&str] = &[
+    "以后",
+    "今后",
+    "往后",
+    "从现在起",
+    "from now on",
+    "in future",
+    "in the future",
+];
 
 // Delayed reviews and imported history must not make an old statement look
 // newer than a correction. Derive order from existing original evidence,
 // including for records written before this rule; never rewrite the archive.
-fn preference_sources(require_original: bool) -> String {
-    let original = if require_original {
-        "AND EXISTS (SELECT 1 FROM adaptive_constraints c WHERE c.constraint_key=e.constraint_key
-                    AND c.scope='global' AND instr(m.content,c.constraint_value)>0)"
-    } else {
-        ""
-    };
-    format!("WITH preference_sources AS (
+const PREFERENCE_SOURCES: &str = "WITH preference_sources AS (
     SELECT e.constraint_key, m.created_at, m.rowid AS source_order,
       ROW_NUMBER() OVER (PARTITION BY e.constraint_key ORDER BY m.created_at DESC,m.rowid DESC) AS rank
     FROM adaptive_constraint_evidence e JOIN messages m
       ON m.id=substr(e.source,length('explicit_user:')+1) AND e.session_id=m.session_id
-    WHERE e.source LIKE 'explicit_user:%' AND m.role='user' AND m.is_provisional=0 {original}
-)")
-}
+    WHERE e.source LIKE 'explicit_user:%' AND m.role='user' AND m.is_provisional=0
+      AND EXISTS (SELECT 1 FROM adaptive_constraints c WHERE c.constraint_key=e.constraint_key
+                  AND c.scope='global' AND instr(m.content,c.constraint_value)>0)
+)";
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LearnedPreference {
     pub id: String,
@@ -47,6 +50,79 @@ pub struct LearnedPreference {
     pub ready: bool,
     pub explicit: bool,
     pub updated_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) source_created_at: Option<i64>,
+    #[serde(skip)]
+    source_order: Option<i64>,
+}
+
+impl LearnedPreference {
+    pub(crate) fn source_position(&self) -> Option<(i64, i64)> {
+        self.source_created_at.zip(self.source_order)
+    }
+}
+
+/// Selected preference evidence. Save times are display provenance only, never
+/// a substitute for the chronology of verified user statements.
+pub(crate) struct PreferenceEvidence<'a> {
+    pub(crate) reference: Option<String>,
+    pub(crate) content: &'a str,
+    pub(crate) source_position: Option<(i64, i64)>,
+    pub(crate) saved_at: Option<i64>,
+    pub(crate) status: &'static str,
+}
+
+pub(crate) fn render_preference_timeline(mut evidence: Vec<PreferenceEvidence<'_>>) -> Vec<String> {
+    // Unverified records have no original time; keep them separate from the
+    // verified chronology, even when their save times are newer.
+    evidence.sort_by_key(|item| (item.source_position, item.saved_at));
+    evidence
+        .into_iter()
+        .map(|item| {
+            let source_time = item.source_position.map(|(time, _)| time);
+            let time = source_time.or(item.saved_at);
+            let timing = match time.and_then(|time| chrono::DateTime::from_timestamp(time, 0)) {
+                Some(time) => format!(
+                    "；{}：{}",
+                    if source_time.is_some() {
+                        "原话时间"
+                    } else {
+                        "保存时间"
+                    },
+                    time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                ),
+                None => String::new(),
+            };
+            let prefix = item.reference.unwrap_or_default();
+            let quote = serde_json::json!(item.content);
+            format!("{prefix}{quote} (交流记录：{}{timing})", item.status)
+        })
+        .collect()
+}
+
+pub(crate) fn render_opening_preference_timeline(records: &[AdaptiveConstraint]) -> String {
+    let evidence = records
+        .iter()
+        .take(3)
+        .map(|record| {
+            let source_position = record.source_created_at.zip(record.source_order);
+            let status = if source_position.is_some() {
+                "用户明确表达"
+            } else if record.explicit {
+                "已保存的显式偏好，未核实原话"
+            } else {
+                "可作为回应参考"
+            };
+            PreferenceEvidence {
+                reference: None,
+                content: &record.value,
+                source_position,
+                saved_at: None,
+                status,
+            }
+        })
+        .collect();
+    render_preference_timeline(evidence).join("\n")
 }
 
 pub(crate) struct PreferenceLookup {
@@ -69,7 +145,7 @@ pub(crate) fn find_learned_preferences(
     query: &str,
     limit: usize,
 ) -> Result<PreferenceLookup, String> {
-    find_preferences(conn, query, limit, true)
+    find_preferences(conn, query, limit, true, true)
 }
 
 /// Default recall includes user-stated preferences; inferred observations are
@@ -79,8 +155,9 @@ pub(crate) fn find_preferences(
     query: &str,
     limit: usize,
     include_observed: bool,
+    allow_partial: bool,
 ) -> Result<PreferenceLookup, String> {
-    lookup_preferences(conn, query, limit, include_observed, true, false)
+    lookup_preferences(conn, query, limit, include_observed, allow_partial, false)
 }
 
 /// Supplement an explicit lookup with original user evidence. Search only
@@ -93,11 +170,10 @@ pub(crate) fn find_source_backed_preferences(
     lookup_preferences(conn, query, limit, false, false, true).map(|lookup| lookup.records)
 }
 
-fn preference_lookup_sql(require_original: bool) -> String {
-    let sources = preference_sources(require_original);
-    format!("{sources}
+fn preference_lookup_sql() -> String {
+    format!("{PREFERENCE_SOURCES}
          SELECT c.id, c.constraint_value, c.source='explicit_user_preference' OR (c.evidence_count >= ?1 AND c.confidence >= ?2),
-           COALESCE(s.created_at,c.updated_at),c.source='explicit_user_preference'
+           COALESCE(s.created_at,c.updated_at),c.source='explicit_user_preference',s.created_at,s.source_order
          FROM adaptive_constraints c LEFT JOIN preference_sources s ON s.constraint_key=c.constraint_key AND s.rank=1
          WHERE c.scope='global' AND c.status='active' AND c.constraint_key LIKE 'interaction_preference:%'
            AND c.constraint_value != '' AND (c.expires_at IS NULL OR c.expires_at > ?3)
@@ -114,17 +190,23 @@ fn decode_preference(r: &rusqlite::Row<'_>) -> rusqlite::Result<LearnedPreferenc
         ready: r.get(2)?,
         updated_at: r.get(3)?,
         explicit: r.get(4)?,
+        source_created_at: r.get(5)?,
+        source_order: r.get(6)?,
     })
 }
 
 /// The input page is already full. Inspect original user statements in
 /// source-time order so old keyword hits cannot crowd out a later correction.
+/// Require a unique newer candidate for a primary-query fallback. Two shared
+/// terms are enough to consider it. When a topic was reworded, accept a
+/// shared leading scope only alongside a direct, lasting revision.
 pub(crate) fn newest_quoted_preference(
     conn: &Connection,
     hints: &[String],
+    after: Option<((i64, i64), &str)>,
 ) -> Result<Option<LearnedPreference>, String> {
     let mut stmt = conn
-        .prepare(&preference_lookup_sql(true))
+        .prepare(&preference_lookup_sql())
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(
@@ -139,17 +221,56 @@ pub(crate) fn newest_quoted_preference(
             decode_preference,
         )
         .map_err(|e| e.to_string())?;
+    let required = if after.is_some() { 2 } else { 1 };
+    let scope = after.and_then(|(_, quote)| {
+        let quote = after_recurring_marker(quote).unwrap_or(quote);
+        hints
+            .iter()
+            .filter(|term| starts_with_preference_scope(quote, term))
+            .max_by_key(|term| term.len())
+    });
+    let mut unique = None;
     for row in rows {
         let preference = row.map_err(|e| e.to_string())?;
+        if after.is_some_and(|(position, _)| preference.source_position() <= Some(position)) {
+            break;
+        }
         let text = preference.content.to_lowercase();
-        if hints
+        let matches = hints
             .iter()
-            .any(|hint| crate::fts::matches_keyword_group(&text, hint))
-        {
-            return Ok(Some(preference));
+            .filter(|hint| crate::fts::matches_keyword_group(&text, hint))
+            .take(required)
+            .count();
+        let scoped_revision = matches == 1
+            && scope.is_some_and(|scope| {
+                after_recurring_marker(&text)
+                    .is_some_and(|rest| starts_with_preference_scope(rest, scope))
+                    && has_preference_revision_cue(&text)
+            });
+        if matches == required || scoped_revision {
+            if after.is_none() {
+                return Ok(Some(preference));
+            }
+            if unique.is_some() {
+                return Ok(None);
+            }
+            unique = Some(preference);
         }
     }
-    Ok(None)
+    Ok(unique)
+}
+
+fn after_recurring_marker(text: &str) -> Option<&str> {
+    RECURRING_PREFERENCE_MARKERS
+        .iter()
+        .find_map(|marker| text.trim_start().strip_prefix(*marker))
+        .map(|rest| rest.trim_start_matches([' ', '，', ',']))
+}
+
+fn starts_with_preference_scope(text: &str, scope: &str) -> bool {
+    text.trim_start()
+        .strip_prefix(scope)
+        .is_some_and(|rest| rest.starts_with(['的', '时', '内', '中', ' ', '，', ',', '：', ':']))
 }
 
 fn lookup_preferences(
@@ -163,7 +284,7 @@ fn lookup_preferences(
     let query = query.trim().to_lowercase();
     let limit = limit.clamp(1, 50);
     let mut stmt = conn
-        .prepare(&preference_lookup_sql(require_original))
+        .prepare(&preference_lookup_sql())
         .map_err(|e| e.to_string())?;
     let now = Utc::now().timestamp();
     let row_limit = if query.is_empty() { limit as i64 } else { -1 };
@@ -297,7 +418,9 @@ pub(crate) fn record_preferences(
     .map_err(|e| e.to_string())?;
 
     for memory in memories {
-        if !memory.category.eq_ignore_ascii_case("preference") {
+        if !memory.category.eq_ignore_ascii_case("preference")
+            || is_temporary_preference(&memory.content)
+        {
             continue;
         }
         let Some(value) = normalize_preference(&memory.content) else {
@@ -420,27 +543,40 @@ pub(crate) fn project_for_task(
     if view.omitted == 0 || slots.is_empty() || query.trim().is_empty() {
         return Ok(view);
     }
-    // Automatic task context never consumes partial inspection candidates.
-    // Skip their character counting and second scan, rather than compute/drop.
-    let found = lookup_preferences(conn, query, 50, false, false, false)?;
+    // Match verified quotes before the cutoff so a stale or changed source
+    // cannot take a slot away from a usable original.
+    let found = find_source_backed_preferences(conn, query, 50)?;
     let mut candidates = Vec::new();
-    for p in found.records.into_iter().filter(|p| p.ready && p.explicit) {
-        // Promotion needs a still-existing verbatim user source, not just an
-        // explicit label. A changed/deleted source cannot make an old default new.
-        let record = conn.query_row("SELECT c.constraint_key,c.constraint_value,c.scope,c.confidence,MAX(m.created_at)
-            FROM adaptive_constraints c JOIN adaptive_constraint_evidence e ON e.constraint_key=c.constraint_key
-            JOIN messages m ON e.source='explicit_user:'||m.id AND e.session_id=m.session_id
-            WHERE c.id=?1 AND m.role='user' AND m.is_provisional=0 AND instr(m.content,c.constraint_value)>0
-            GROUP BY c.id",[p.id],|r|Ok((AdaptiveConstraint {key:r.get(0)?,value:r.get(1)?,scope:r.get(2)?,confidence:r.get(3)?,explicit:true},r.get::<_,i64>(4)?)))
-            .optional().map_err(|e|format!("交流偏好来源读取失败: {e}"))?;
-        if let Some(record) = record {
-            candidates.push(record);
-        }
+    for p in found {
+        let record = conn
+            .query_row(
+                "SELECT constraint_key,scope,confidence FROM adaptive_constraints WHERE id=?1",
+                [p.id],
+                |row| {
+                    Ok(AdaptiveConstraint {
+                        key: row.get(0)?,
+                        value: p.content,
+                        scope: row.get(1)?,
+                        confidence: row.get(2)?,
+                        explicit: true,
+                        source_created_at: p.source_created_at,
+                        source_order: p.source_order,
+                    })
+                },
+            )
+            .map_err(|e| format!("交流偏好来源读取失败: {e}"))?;
+        candidates.push(record);
     }
     let newest = candidates
         .iter()
         .enumerate()
-        .max_by_key(|(i, (_, time))| (*time, std::cmp::Reverse(*i)))
+        .max_by_key(|(i, record)| {
+            (
+                record.source_created_at,
+                record.source_order,
+                std::cmp::Reverse(*i),
+            )
+        })
         .map(|(i, _)| i);
     let mut selected = candidates
         .into_iter()
@@ -448,10 +584,10 @@ pub(crate) fn project_for_task(
         .filter(|(i, _)| *i == 0 || Some(*i) == newest)
         .map(|(_, r)| r)
         .collect::<Vec<_>>();
-    selected.sort_by(|a, b| b.1.cmp(&a.1));
+    selected.sort_by_key(|r| std::cmp::Reverse((r.source_created_at, r.source_order)));
     selected.truncate(slots.len());
     view.task_matches = selected.len();
-    let mut records = selected.into_iter().map(|(r, _)| r).collect::<Vec<_>>();
+    let mut records = selected;
     for r in view.records.iter().filter(|r| replaceable(r)) {
         if !records.iter().any(|existing| existing.key == r.key) {
             records.push(r.clone());
@@ -471,9 +607,11 @@ pub(crate) fn project_for_session(
     session_id: &str,
 ) -> Result<PreferenceProjection, String> {
     let now = Utc::now().timestamp();
-    let sources = preference_sources(false);
-    let mut stmt = conn.prepare(&format!("{sources}
-         SELECT c.constraint_key, c.constraint_value, c.scope, c.confidence,c.source='explicit_user_preference',COUNT(*) OVER ()
+    let mut stmt = conn.prepare(&format!("{PREFERENCE_SOURCES}
+         SELECT c.constraint_key, c.constraint_value, c.scope, c.confidence,c.source='explicit_user_preference',
+           CASE WHEN c.scope='global' AND c.source='explicit_user_preference' THEN s.created_at END,
+           CASE WHEN c.scope='global' AND c.source='explicit_user_preference' THEN s.source_order END,
+           COUNT(*) OVER ()
          FROM adaptive_constraints c LEFT JOIN preference_sources s ON s.constraint_key=c.constraint_key AND s.rank=1
          WHERE c.status = 'active'
            AND (c.source='explicit_user_preference' OR (c.evidence_count >= ?1 AND c.confidence >= ?2))
@@ -494,8 +632,10 @@ pub(crate) fn project_for_session(
                         scope: row.get(2)?,
                         confidence: row.get(3)?,
                         explicit: row.get(4)?,
+                        source_created_at: row.get(5)?,
+                        source_order: row.get(6)?,
                     },
-                    row.get::<_, usize>(5)?,
+                    row.get::<_, usize>(7)?,
                 ))
             },
         )
@@ -585,7 +725,10 @@ pub(crate) fn has_explicit_preference_cue(text: &str) -> bool {
 /// before the ordinary learning cooldown expires.
 pub(crate) fn has_preference_revision_cue(text: &str) -> bool {
     let text = marker_text(text);
-    [
+    let recurring = RECURRING_PREFERENCE_MARKERS
+        .iter()
+        .any(|p| text.contains(p));
+    let named_default = [
         "偏好",
         "习惯",
         "称呼",
@@ -596,23 +739,230 @@ pub(crate) fn has_preference_revision_cue(text: &str) -> bool {
         "call me",
     ]
     .iter()
-    .any(|p| text.contains(p))
+    .any(|p| text.contains(p));
+    (named_default || recurring)
         && [
             "更正",
             "改为",
             "改成",
             "改选",
+            "改用",
             "不再",
+            "别再",
+            "不要再",
+            "别先",
+            "不要先",
             "撤回",
             "取消",
             "correction",
             "instead",
             "no longer",
+            "stop using",
             "withdraw",
             "change",
         ]
         .iter()
         .any(|p| text.contains(p))
+}
+
+fn is_temporary_preference(text: &str) -> bool {
+    let text = text.to_ascii_lowercase().replace("今天我", "今天");
+    let today = text
+        .trim_start()
+        .strip_prefix("我今天")
+        .or_else(|| text.trim_start().strip_prefix("今天"));
+    if today.is_some_and(|rest| rest.starts_with(['写', '说', '讲'])) {
+        return true;
+    }
+    [
+        "本轮",
+        "这次",
+        "本次",
+        "临时",
+        "仅这",
+        "只这一次",
+        "今天就",
+        "今天只",
+        "今天先",
+        "今天想",
+        "只限今天",
+        "for now",
+        "temporar",
+        "just for today",
+        "only today",
+        "this time",
+        "for this turn",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+}
+
+/// A sentence starting with a direct limitation can qualify the immediately
+/// preceding sentence. Keep it with the original preference.
+fn follows_with_scope_limit(text: &str) -> bool {
+    let text = marker_text(text.trim_start());
+    [
+        "仅限",
+        "只限",
+        "只这一次",
+        "仅这一次",
+        "仅适用于",
+        "只适用于",
+        "这只适用于",
+        "这条只适用于",
+        "only when ",
+        "only if ",
+        "only for ",
+        "this applies only ",
+        "this only applies ",
+        "this is only for ",
+    ]
+    .iter()
+    .any(|marker| text.starts_with(marker))
+}
+
+/// Keep the original clause so a reviewer cannot strip a condition or turn
+/// a one-off request into a lasting agreement.
+fn supports_preference_scope(original: &str, quote: &str, candidate: &str) -> bool {
+    if is_temporary_preference(quote) || is_temporary_preference(candidate) {
+        return false;
+    }
+    let temporary = is_temporary_preference(original);
+    let end = ['。', '！', '？', '.', '!', '?', '；', ';', '\n'];
+    let statement = quote.trim_end_matches(end).trim();
+    let lowered = statement.to_ascii_lowercase();
+    let recurring = [
+        "以后",
+        "今后",
+        "往后",
+        "每次",
+        "from now on",
+        "in the future",
+        "always",
+    ];
+    if statement.is_empty() {
+        return false;
+    }
+    let has_standing_cue =
+        recurring.iter().any(|marker| lowered.contains(marker)) || lowered.contains("日起");
+    let comma = ['，', ','];
+    original.match_indices(statement).any(|(start, text)| {
+        let suffix = original[start + text.len()..].trim_start();
+        let next_clause = suffix.trim_start_matches(end).trim_start();
+        let following = next_clause
+            .strip_prefix(comma)
+            .unwrap_or(next_clause)
+            .trim_start();
+        let separate_temporary_clause = is_temporary_preference(following)
+            && ["这次先", "本次先", "今天先", "手头这张"]
+                .iter()
+                .any(|marker| following.starts_with(marker));
+        if follows_with_scope_limit(next_clause)
+            || (!suffix.is_empty() && !suffix.starts_with(end) && !separate_temporary_clause)
+            || (temporary && !has_standing_cue && !separate_temporary_clause)
+        {
+            return false;
+        }
+        let prefix = original[..start]
+            .rsplit(end)
+            .next()
+            .unwrap_or_default()
+            .trim();
+        if prefix.is_empty() {
+            return true;
+        }
+        let Some(before) = prefix.strip_suffix(comma) else {
+            return false;
+        };
+        if matches!(
+            before.trim().to_ascii_lowercase().as_str(),
+            "对了" | "顺便说一下" | "by the way"
+        ) {
+            return true;
+        }
+        // A comma can introduce a new timeframe. Keep the entire new clause,
+        // including its own commas, and never cut away a preceding condition.
+        temporary
+            && recurring.iter().any(|marker| lowered.starts_with(marker))
+            && is_temporary_preference(before.rsplit(comma).next().unwrap_or_default())
+    })
+}
+
+#[cfg(test)]
+mod temporary_lifecycle_tests {
+    use super::{record_preferences, supports_preference_scope, NewMemory};
+
+    #[test]
+    fn one_time_instruction_does_not_become_a_standing_preference() {
+        for source in [
+            "手头这张清单先用白色便签，只这一次。",
+            "以后先说明背景，只这一次。",
+            "以后先说明背景。只这一次。",
+            "以后先说明背景。仅这一次。",
+        ] {
+            let shortened = source.split(['，', '。']).next().unwrap();
+            assert!(
+                !supports_preference_scope(source, source, source),
+                "{source}"
+            );
+            assert!(
+                !supports_preference_scope(source, shortened, shortened),
+                "{source} → {shortened}"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_request_can_keep_only_the_complete_standing_clause() {
+        let standing = "以后工作日的待办事项改用青瓷方格卡";
+        let one_time = "手头这张清单先用白色便签，只这一次";
+        let future = "11月30日起工作日的待办事项改用青瓷方格卡";
+        for (source, quote) in [
+            (format!("{one_time}，{standing}。"), standing),
+            (format!("{standing}，{one_time}。"), standing),
+            (format!("{future}。{one_time}。"), future),
+            (format!("{one_time}。{future}。"), future),
+        ] {
+            assert!(supports_preference_scope(&source, quote, quote), "{source}");
+            assert!(!supports_preference_scope(
+                &source,
+                "待办事项改用青瓷方格卡",
+                "待办事项改用青瓷方格卡"
+            ));
+        }
+    }
+
+    #[test]
+    fn automatic_review_does_not_store_one_time_preference_evidence() {
+        let file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
+        let conn = crate::db::init(file.path()).unwrap();
+        crate::db::migrate(&conn).unwrap();
+        let memories = [
+            NewMemory {
+                content: "手头这张清单先用白色便签，只这一次".into(),
+                category: "preference".into(),
+                importance: 5,
+            },
+            NewMemory {
+                content: "以后整理待办先写完成期限".into(),
+                category: "preference".into(),
+                importance: 5,
+            },
+        ];
+
+        assert_eq!(
+            record_preferences(&conn, None, &memories, "auto_evolution").unwrap(),
+            1
+        );
+        let stored: String = conn
+            .query_row(
+                "SELECT constraint_value FROM adaptive_constraints",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, memories[1].content);
+    }
 }
 
 /// Receives a direct-statement nomination from the semantic review, not a
@@ -641,6 +991,7 @@ pub(crate) fn record_explicit_preference(
         || quote.chars().count() > 160
         || !original.contains(quote)
         || forbids_preference_learning(&original)
+        || !supports_preference_scope(&original, quote, &candidate)
         || [
             "本项目",
             "该项目",
@@ -650,17 +1001,10 @@ pub(crate) fn record_explicit_preference(
             "这个仓库",
             "这个任务",
             "该任务",
-            "本轮",
-            "这次",
-            "本次",
             "当前任务",
-            "临时",
-            "仅这",
             "for this task",
             "this project",
             "this repository",
-            "for now",
-            "temporar",
             "权限",
             "授权",
             "确认",

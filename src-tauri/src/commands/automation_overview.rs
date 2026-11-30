@@ -48,7 +48,8 @@ pub(super) fn automation_dashboard(
                 run.scheduled_at,
                 (SELECT CASE WHEN status='missed' THEN scheduled_at END
                  FROM automation_runs WHERE automation_id=a.id
-                 ORDER BY started_at DESC,rowid DESC LIMIT 1)
+                 ORDER BY started_at DESC,rowid DESC LIMIT 1),
+                CASE WHEN a.executor_kind='maa' THEN run.maa_tasks END
          FROM automations a
          LEFT JOIN automation_runs run ON run.id=(
              SELECT run.id FROM automation_runs run
@@ -69,9 +70,6 @@ pub(super) fn automation_dashboard(
                         if summary.chars().count() > 400 {
                             bounded.push('…');
                         }
-                        let notification_status: Option<String> = row.get(20)?;
-                        bounded
-                            .push_str(notification_receipt_summary(notification_status.as_deref()));
                         Ok::<_, rusqlite::Error>(WorkspaceAutomationRunStatus {
                             id,
                             status: row.get(16)?,
@@ -79,9 +77,10 @@ pub(super) fn automation_dashboard(
                             exit_code: row.get(18)?,
                             started_at: row.get(19)?,
                             scheduled_at: row.get(23)?,
-                            notification_status,
+                            notification_status: row.get(20)?,
                             stop_control: None,
                             owner_reviewed_at: row.get(21)?,
+                            maa_tasks: maa::read_tasks(row, 25)?,
                         })
                     })
                     .transpose()?;
@@ -168,6 +167,8 @@ pub struct WorkspaceAutomationStatus {
     pub last_skipped_at: Option<i64>,
     pub last_missed_at: Option<i64>,
     pub most_recent_miss_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_occurrence_run_id: Option<String>,
     pub maa_config: Option<WorkspaceMaaAutomationConfig>,
 }
 
@@ -197,6 +198,8 @@ pub struct WorkspaceAutomationRunStatus {
     pub stop_control: Option<AutomationStopControl>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_reviewed_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maa_tasks: Option<crate::maa_routine::MaaTaskResults>,
 }
 
 fn bounded_text(value: String) -> String {
@@ -330,6 +333,7 @@ pub(crate) fn workspace_automation_overview(
                         last_skipped_at: None,
                         last_missed_at: None,
                         most_recent_miss_at: row.get(9)?,
+                        last_occurrence_run_id: None,
                         maa_config: None,
                     })
                 },
@@ -341,7 +345,8 @@ pub(crate) fn workspace_automation_overview(
     let truncated = definitions.len() > MAX_ITEMS;
     let mut items = Vec::with_capacity(definitions.len().min(MAX_ITEMS));
     let receipt_sql = format!(
-        "SELECT run.id,run.status,run.exit_code,run.started_at,run.notification_status,run.owner_reviewed_at,run.scheduled_at FROM automation_runs run
+        "SELECT run.id,run.status,run.exit_code,run.started_at,run.notification_status,run.owner_reviewed_at,run.scheduled_at,
+                CASE WHEN owner.executor_kind='maa' THEN run.maa_tasks END FROM automation_runs run
          JOIN automations owner ON owner.id=run.automation_id
          WHERE run.automation_id=?1 AND {EFFECTIVE_RECEIPT_SQL}
          ORDER BY {RECEIPT_PRIORITY_SQL},run.started_at DESC,run.rowid DESC LIMIT 1"
@@ -377,6 +382,7 @@ pub(crate) fn workspace_automation_overview(
                     notification_status,
                     stop_control: None,
                     owner_reviewed_at,
+                    maa_tasks: maa::read_tasks(row, 7)?,
                 })
             })
             .optional()
@@ -393,19 +399,21 @@ pub(crate) fn workspace_automation_overview(
                 AutomationStopControl::Available
             });
         }
-        if let Some((skipped_at, missed_at)) = transaction
+        if let Some((skipped_at, missed_at, occurrence_id)) = transaction
             .query_row(
                 "SELECT CASE WHEN status='skipped' THEN started_at END,
-                        CASE WHEN status='missed' THEN scheduled_at END FROM automation_runs
+                        CASE WHEN status='missed' THEN scheduled_at END,
+                        CASE WHEN status IN ('missed','skipped') THEN id END FROM automation_runs
              WHERE automation_id=?1 AND ?2!='notification' ORDER BY started_at DESC,rowid DESC LIMIT 1",
                 params![item.id, item.executor_kind],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(|error| error.to_string())?
         {
             item.last_skipped_at = skipped_at;
             item.last_missed_at = missed_at;
+            item.last_occurrence_run_id = occurrence_id;
         }
         items.push(item);
     }

@@ -32,6 +32,9 @@ pub struct ForegroundAgentProjection {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct DelegationProjection {
     pub id: String,
+    /// The conversation status tool reads this directly; Workspace IPC retains its original shape.
+    #[serde(skip_serializing)]
+    pub executor: String,
     pub goal: String,
     pub status: String,
     pub summary: Option<String>,
@@ -72,33 +75,52 @@ pub fn get_for_session(
     conn: &Connection,
     session_id: &str,
 ) -> Result<ForegroundAgentProjection, String> {
+    select_for_session(conn, session_id, None, None, MAX_DELEGATIONS)
+}
+
+pub(crate) fn select_for_session(
+    conn: &Connection,
+    session_id: &str,
+    delegation_id: Option<&str>,
+    executor: Option<&str>,
+    limit: i64,
+) -> Result<ForegroundAgentProjection, String> {
     let session_id = bounded_session_id(session_id)?;
     let mut statement = conn
         .prepare(
-            "SELECT id, objective, status, brief_json, updated_at
+            "SELECT id, objective, status, brief_json, updated_at, executor
              FROM delegations
-             WHERE session_id = ?1
-             ORDER BY updated_at DESC
+             WHERE session_id = ?1 AND (?3 IS NULL OR id = ?3) AND (?4 IS NULL OR executor = ?4)
+             ORDER BY updated_at DESC, rowid DESC
              LIMIT ?2",
         )
         .map_err(|error| error.to_string())?;
     let rows = statement
-        .query_map(params![session_id, MAX_DELEGATIONS], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, i64>(4)?,
-            ))
-        })
+        .query_map(
+            params![
+                session_id,
+                limit.clamp(1, MAX_DELEGATIONS),
+                delegation_id,
+                executor
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            },
+        )
         .map_err(|error| error.to_string())?;
 
     let mut delegations = Vec::new();
     let mut pending_decisions = Vec::new();
     let mut cursor = 0_i64;
     for row in rows {
-        let (id, objective, status, brief_json, updated_at) =
+        let (id, objective, status, brief_json, updated_at, executor) =
             row.map_err(|error| error.to_string())?;
         cursor = cursor.max(updated_at);
         let latest = latest_delivery(conn, &id)?;
@@ -112,15 +134,16 @@ pub fn get_for_session(
         } else {
             None
         };
-        let activity = matches!(status.as_str(), "queued" | "running")
-            .then(|| {
+        let activity = match status.as_str() {
+            "queued" => Some("等待分配".to_owned()),
+            "running" if failure.is_none() => Some(
                 heartbeat
                     .as_ref()
                     .map(|value| activity_label(&value.stage))
-                    .or_else(|| (status == "queued").then(|| "等待分配".to_owned()))
-                    .or_else(|| (status == "running").then(|| "正在执行".to_owned()))
-            })
-            .flatten();
+                    .unwrap_or_else(|| "正在执行".to_owned()),
+            ),
+            _ => None,
+        };
         let progress_updated_at = heartbeat
             .as_ref()
             .map(|value| value.created_at)
@@ -140,6 +163,7 @@ pub fn get_for_session(
 
         let projection = DelegationProjection {
             id: id.clone(),
+            executor,
             goal: bounded_text(&objective),
             status: if failure
                 .as_ref()
@@ -534,6 +558,11 @@ fn bounded_text(value: &str) -> String {
 /// transcript and must not become an accidental child-agent log surface.
 fn activity_label(stage: &str) -> String {
     match stage.trim() {
+        "codex_launch" => "正在启动 Codex".to_owned(),
+        "codex_session" => "Codex 已建立会话".to_owned(),
+        "codex_turn" => "Codex 已开始处理".to_owned(),
+        "codex_action" => "Codex 已报告操作".to_owned(),
+        "codex_running" => "Codex 执行中".to_owned(),
         "explore" | "explorer" => "正在分析".to_owned(),
         "delivery" => "正在整理结果".to_owned(),
         "model" => "正在处理".to_owned(),
@@ -583,6 +612,7 @@ mod tests {
              INSERT INTO delegation_deliveries VALUES ('delivery-1', 'd1', '{}', 12, 1, 'a1');
              INSERT INTO delegation_review_jobs VALUES ('review-1', 'delivery-1', 'running', 16);
              ALTER TABLE delegations ADD COLUMN work_package_id TEXT;
+             ALTER TABLE delegations ADD COLUMN executor TEXT NOT NULL DEFAULT 'internal';
              UPDATE delegations SET work_package_id='p1' WHERE id='d1';
              CREATE TABLE delegation_materialization_receipts (work_package_id TEXT,status TEXT,updated_at INTEGER);"#,
         )
@@ -601,6 +631,25 @@ mod tests {
             Some("running")
         );
         assert_eq!(projection.cursor, 16);
+
+        for (stage, label) in [
+            ("codex_launch", "正在启动 Codex"),
+            ("codex_session", "Codex 已建立会话"),
+            ("codex_turn", "Codex 已开始处理"),
+            ("codex_action", "Codex 已报告操作"),
+            ("codex_running", "Codex 执行中"),
+        ] {
+            conn.execute(
+                "UPDATE delegation_attempt_events SET payload_json=?1 WHERE attempt_id='a1' AND sequence=1",
+                [serde_json::json!({"stage": stage, "raw": "PRIVATE_CANARY"}).to_string()],
+            ).unwrap();
+            let visible = get_for_session(&conn, "s1").unwrap();
+            assert_eq!(visible.delegations[0].activity.as_deref(), Some(label));
+            assert_eq!(visible.delegations[0].status, "running");
+            assert!(!serde_json::to_string(&visible)
+                .unwrap()
+                .contains("PRIVATE_CANARY"));
+        }
 
         conn.execute(
             "INSERT INTO delegation_deliveries VALUES('delivery-2','d1','{}',17,2,'a1')",
@@ -687,7 +736,14 @@ mod tests {
             .unwrap()
             .contains("PRIVATE_CANARY"));
         // A retry must not inherit prior execution stages, failures or reviews.
-        conn.execute("UPDATE delegation_attempt_events SET payload_json='{\"stage\":\"explore\"}' WHERE event_type='heartbeat'", []).unwrap();
+        conn.execute("UPDATE delegations SET status='queued' WHERE id='d1'", [])
+            .unwrap();
+        assert_eq!(
+            get_for_session(&conn, "s1").unwrap().delegations[0]
+                .activity
+                .as_deref(),
+            Some("等待分配"),
+        );
         conn.execute_batch(
             "INSERT INTO delegation_attempts VALUES ('a2','d1',2,'running');
             UPDATE delegations SET status='running',updated_at=21 WHERE id='d1';

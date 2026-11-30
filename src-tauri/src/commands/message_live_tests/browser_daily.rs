@@ -285,6 +285,8 @@ async fn verify_restored_upload(
                 personality: None,
                 preferences: None,
                 thinking_effort: None,
+                model_override: None,
+                fast_mode: None,
                 web_search_setup: None,
             },
             None,
@@ -894,7 +896,7 @@ pub(super) async fn verify_restored(app: &AppHandle, directory: &std::path::Path
             session_id: SESSION.into(), client_message_id: None, role: "user".into(),
             content: "这是备份恢复后的新任务，不是重试之前的任务。请读取日常结果区的 receipt.json 和 borrow-record.csv，核对编号及状态一致后，仅新建 restore-check.md。文件固定四行：标题：<实际标题>、日期：<实际日期>、草稿编号：<实际编号>、状态：<实际英文状态>，每项独占一行，不加 Markdown 装饰。写好后读回核验并给我 angelbot-file:restore-check.md 文件链接。不要修改原文件，不要打开网页、下载、执行命令、自动化或委派，不要重做旧任务。".into(),
             text_attachments: vec![], personality: None, preferences: None,
-            thinking_effort: None, web_search_setup: None,
+            thinking_effort: None, model_override: None, fast_mode: None, web_search_setup: None,
         }, None, ForegroundUserTurn::Append, None, None, None,
         )).await.expect("restored new task timed out").expect("restored Main failed")
     };
@@ -1375,6 +1377,8 @@ pub(super) async fn verify(
                 // Daily delivery uses the product's default (medium), not the
                 // older low-effort browser stress journey. Failures at low
                 // effort remain evidence, not silently counted as a pass.
+                model_override: None,
+                fast_mode: None,
                 thinking_effort: if daily_files {
                     None
                 } else {

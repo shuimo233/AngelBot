@@ -9,7 +9,9 @@ use crate::agent::attention::record_recoverable_runtime_failure;
 use crate::agent::delegate_work::{register, ForegroundRunIdentity};
 use crate::agent::delegated_model_binding::DelegatedModelBindingRequest;
 use crate::agent::event::{AgentEvent, AgentEventEmitter};
+use crate::agent::foreground_conversation_state::ForegroundTurnClock;
 use crate::agent::foreground_lifecycle_control::ForegroundLifecycleControl;
+use crate::agent::prompt::TurnClock;
 #[cfg(test)]
 use crate::agent::AgentResponse;
 use crate::agent::AgentRunner;
@@ -315,7 +317,9 @@ impl<'a> ForegroundTurnCoordinator<'a> {
                         .as_ref()
                         .map(|host| host.service().clone()),
                 );
-                if !self.state.delegation_available {
+                if !self.state.delegation_available
+                    || !crate::agent::delegate_work::codex_cli_available()
+                {
                     agent
                         .tool_registry_mut()
                         .unregister(crate::agent::delegate_work::CODEX_TOOL);
@@ -347,19 +351,19 @@ impl<'a> ForegroundTurnCoordinator<'a> {
         } else {
             None
         };
+        let clock = TurnClock::now();
         let turn_clock = if prepared_context.append_turn_clock {
-            let clock = crate::agent::prompt::TurnClock::now();
             self.run_store.record_turn_clock(&foreground_run, clock)?;
-            Some(clock)
+            ForegroundTurnClock::PlanAppend(clock)
         } else {
-            None
+            ForegroundTurnClock::Transient(clock)
         };
         let ai_response = agent
             .run_slice_with_owned_history(
                 &prepared_context.agent_input,
                 std::mem::take(&mut prepared_context.history),
                 attention_context.as_deref(),
-                turn_clock,
+                Some(turn_clock),
             )
             .await;
         drop(steering_registration);

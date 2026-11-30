@@ -1,5 +1,8 @@
 # Desktop E2E
 
+Start with the [user-facing feature map](feature-map.md) to pick a journey by
+the behavior you want to observe and find its evidence.
+
 Run `npm run test:desktop` to build the real Tauri desktop binary and validate non-blocking first use, Main-Agent reminder creation and recall, workspace continuity, automation handoff, workbench, and trusted-application status flow.
 
 The runner uses a temporary application-data directory and enables the `desktop-e2e` Cargo feature. That feature registers the embedded WebDriver only in the test binary; the normal application build has neither the feature nor the test server. While the test is running, credential reads return empty values, so it never uses a developer's system keychain data.
@@ -55,7 +58,7 @@ Test builds always use `src-tauri/target/desktop-e2e`, overriding an inherited
 `CARGO_TARGET_DIR`. The executable is `debug/angelbot.exe` within that directory;
 the Python runner passes its absolute path to WDIO, which has no normal-build
 fallback. The E2E Tauri configuration also builds and embeds the frontend from
-`src-tauri/target/desktop-e2e/frontend`, leaving normal `dist` and desktop binaries
+`src-tauri/target/desktop-e2e/frontend`, leaving normal `dist/web` and desktop binaries
 untouched. These generated test artifacts stay ignored by Git.
 
 The Python launcher selects an available `127.0.0.1` port for the embedded
@@ -420,9 +423,9 @@ isolated data and must retain both turns, then complete one further message usin
 the prior user context. No real automation, other app or user browser is involved.
 
 The Python runner checks durable receipt counts and absence of active tasks or
-automation runs. Reports and screenshots are in
-`src-tauri/target/e2e/model-recovery/`; a failed build/run invalidates the aggregate
-report rather than retaining an older pass. `--keep-data` retains the isolated
+automation runs. Open `src-tauri/target/e2e/model-recovery/acceptance.md` for
+the observed outcomes, screenshots and machine-readable report. A failed
+build/run invalidates the previous result. `--keep-data` retains the isolated
 runtime for diagnosis. `--skip-build` requires a separately rebuilt current
 desktop-E2E binary. Optional `--inspect` holds the final window for up to 120
 seconds; independently inspect only that owned window, then create the reported

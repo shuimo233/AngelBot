@@ -885,6 +885,64 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[test]
+    fn dev_http_searches_older_habits_and_dismisses_only_the_selected_match() {
+        let state = test_app_state();
+        {
+            let conn = state.db.lock().unwrap();
+            db::migrate(&conn).unwrap();
+            let record = |content: String| {
+                agent::adaptive_constraints::record_preferences(
+                    &conn,
+                    None,
+                    &[agent::evolution::NewMemory {
+                        category: "preference".into(),
+                        content,
+                        importance: 8,
+                    }],
+                    "auto_evolution",
+                )
+                .unwrap();
+            };
+            record("露营装备清单用橘色便签".into());
+            record("露营食材清单用蓝色便签".into());
+            conn.execute("UPDATE adaptive_constraints SET updated_at=1", [])
+                .unwrap();
+            for i in 0..52 {
+                record(format!("主题{i}使用简洁的问候"));
+            }
+        }
+        let list = |args| handle_dev_command("get_learned_preferences", &args, &state);
+        let recent = list(serde_json::Value::Null);
+        let recent = recent["data"].as_array().unwrap();
+        assert_eq!(recent.len(), 50);
+        assert!(recent
+            .iter()
+            .all(|row| !row["content"].as_str().unwrap().contains("露营")));
+        let query = serde_json::json!({"query":"露营"});
+        let hits = list(query.clone());
+        let hits = hits["data"].as_array().unwrap();
+        assert_eq!(hits.len(), 2);
+        let target = hits
+            .iter()
+            .find(|row| row["content"] == "露营装备清单用橘色便签")
+            .unwrap();
+        let dismissed = handle_dev_command(
+            "dismiss_learned_preference",
+            &serde_json::json!({"id": target["id"]}),
+            &state,
+        );
+        assert_eq!(dismissed["ok"], true);
+        let reloaded = list(query);
+        let remaining = reloaded["data"].as_array().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0]["content"], "露营食材清单用蓝色便签");
+        let unrelated = list(serde_json::json!({"query":"no-such-habit"}));
+        assert_eq!(unrelated["data"], serde_json::json!([]));
+        assert_eq!(list(serde_json::json!({"query":true}))["ok"], false);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
     fn dev_http_controls_share_the_active_run_and_reject_invalid_contracts() {
         let state = test_app_state();
         let (_permit, cancellation) = state
@@ -987,6 +1045,8 @@ mod tests {
             personality: None,
             preferences: None,
             thinking_effort: None,
+            model_override: None,
+            fast_mode: None,
             client_message_id: None,
             web_search_setup: None,
         };
@@ -1780,6 +1840,13 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
                 .map(|_| serde_json::json!({"ok": true}))
                 .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
         }
+        "composer_queue" => dev_response(|| {
+            commands::composer_queue::composer_queue_impl(
+                state,
+                &dev_field::<String>(args, "sessionId")?,
+                dev_field(args, "action")?,
+            )
+        }),
         "save_composer_draft" => {
             let Some(session_id) = args.get("sessionId").and_then(|value| value.as_str()) else {
                 return serde_json::json!({"ok": false, "error": "缺少草稿会话。"});
@@ -2013,6 +2080,22 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
         "match_personality_direction" => dev_response(|| {
             crate::commands::match_personality_direction(dev_field(args, "description")?)
         }),
+        "draft_personality_card" => dev_response(|| {
+            tauri::async_runtime::block_on(
+                commands::personality_card_model::draft_personality_card_impl(
+                    None,
+                    dev_field(args, "req")?,
+                ),
+            )
+        }),
+        "preview_personality_card" => dev_response(|| {
+            tauri::async_runtime::block_on(
+                commands::personality_card_model::preview_personality_card_impl(
+                    None,
+                    dev_field(args, "req")?,
+                ),
+            )
+        }),
         "export_data" => {
             let scope = args.get("scope").and_then(|v| v.as_str()).map(String::from);
             let opts = commands::settings::ExportOptions { scope };
@@ -2180,6 +2263,7 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
                 .ok_or_else(|| "模型配置无法读取或不完整。".to_owned())?;
             let environment_key = !config.api_key.is_empty();
             let reasoning = crate::llm::thinking_capability(&config);
+            let fast_mode_supported = crate::llm::fast_mode_supported(&config);
             Ok(serde_json::json!({
                 "provider": config.provider,
                 "model": config.model,
@@ -2192,6 +2276,7 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
                 "auth_mode": config.auth_mode,
                 "protocol": config.protocol,
                 "reasoning": reasoning,
+                "fast_mode_supported": fast_mode_supported,
                 "plan_status_error": (config.auth_mode == crate::llm::ModelAuthMode::ChatgptPlan)
                     .then_some("浏览器开发模式无法读取 ChatGPT 授权，请在桌面应用中检查。"),
             }))
@@ -2205,9 +2290,9 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
         "set_memory_controls" => dev_response(|| {
             commands::memory::set_memory_controls_impl(state, dev_field(args, "update")?)
         }),
-        "get_learned_preferences" => {
-            dev_response(|| commands::memory::get_learned_preferences_impl(state))
-        }
+        "get_learned_preferences" => dev_response(|| {
+            commands::memory::get_learned_preferences_impl(state, dev_field(args, "query")?)
+        }),
         "dismiss_learned_preference" => dev_response(|| {
             commands::memory::dismiss_learned_preference_impl(state, dev_field(args, "id")?)
         }),
@@ -2301,6 +2386,23 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
             })
             .map(|()| serde_json::json!({"ok": true, "data": null}))
             .unwrap_or_else(|error| serde_json::json!({"ok": false, "error": error}))
+        }
+        "get_workspace_delegation_detail" => {
+            let arg = |key: &str| args.get(key).and_then(|v| v.as_str()).unwrap_or_default();
+            let preview_path = match args.get("previewPath") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(path)) => Some(path.as_str()),
+                _ => return serde_json::json!({"ok":false,"error":"预览路径格式无效。"}),
+            };
+            commands::workspace_activity::detail::get_workspace_delegation_detail_impl(
+                &state.db,
+                arg("workspaceId"),
+                arg("sessionId"),
+                arg("delegationId"),
+                preview_path,
+            )
+            .map(|detail| serde_json::json!({"ok":true,"data":detail}))
+            .unwrap_or_else(|error| serde_json::json!({"ok":false,"error":error}))
         }
         "get_workspace_activity_projection" => {
             let workspace_id = args
@@ -2516,6 +2618,7 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
                 dev_field(args, "appId")?,
                 dev_field(args, "launchEmulator")?,
                 dev_field(args, "timeoutSeconds")?,
+                dev_field(args, "expectedApp")?,
             )
         }),
         "get_autostart" | "set_autostart" => {
@@ -2568,6 +2671,14 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
         }
         "get_automation_runs" => dev_response(|| {
             commands::automation::get_automation_runs_impl(state, dev_field(args, "automationId")?)
+        }),
+        "get_automation_run" => dev_response(|| {
+            commands::automation::get_automation_run_impl(
+                state,
+                dev_field(args, "workspaceId")?,
+                dev_field(args, "automationId")?,
+                dev_field(args, "runId")?,
+            )
         }),
         "get_channel_connections" => commands::channel::get_channel_connections_impl(state)
             .map(|v| serde_json::json!({"ok": true, "data": v}))
@@ -2770,12 +2881,7 @@ pub fn run() {
         runtime_health.add(RuntimeIssue::storage_migration(storage.legacy_recovery));
     }
 
-    let db_path = app_data_dir.join("data.db");
-    let primary = db::init(&db_path).and_then(|conn| {
-        db::migrate(&conn)?;
-        Ok(conn)
-    });
-    let mut conn = match primary {
+    let mut conn = match storage.open_database() {
         Ok(conn) => conn,
         Err(error) => {
             eprintln!("[Startup] primary database unavailable: {error}");
@@ -2916,6 +3022,7 @@ pub fn run() {
             commands::session::get_sessions,
             commands::session::delete_session,
             commands::composer_draft::save_composer_draft,
+            commands::composer_queue::composer_queue,
             commands::session::update_session_model,
             commands::session::update_session_title,
             commands::session::get_context_usage,
@@ -2993,6 +3100,7 @@ pub fn run() {
             commands::memory::save_profile,
             commands::runtime_health::get_runtime_health,
             commands::activity::get_activity,
+            commands::workspace_activity::detail::get_workspace_delegation_detail,
             commands::workspace_activity::get_workspace_activity_projection,
             commands::workspace_activity::dismiss_workspace_task_reminders,
             commands::task_understanding_view::get_workspace_task_understanding,
@@ -3000,6 +3108,8 @@ pub fn run() {
             commands::settings::save_scheduled_task,
             commands::settings::delete_scheduled_task,
             commands::settings::match_personality_direction,
+            commands::personality_card_model::draft_personality_card,
+            commands::personality_card_model::preview_personality_card,
             commands::settings::get_work_directory,
             commands::settings::set_work_directory,
             commands::workspace::get_workspaces,
@@ -3095,6 +3205,7 @@ pub fn run() {
             commands::automation::restore_automation_schedule,
             commands::automation::run_due_automations,
             commands::automation::get_automation_runs,
+            commands::automation::get_automation_run,
             commands::channel::get_channel_connections,
             commands::channel::create_channel_connection,
             commands::channel::set_channel_enabled,

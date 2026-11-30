@@ -13,10 +13,10 @@ use std::{
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-const WISH: &str = "清单填错一行就全都没了，想让导入顺手一点。帮我交给 Codex 改一下。";
+const WISH: &str = "清单填错一行就全都没了，想让导入顺手一点。把导入逻辑改好，跑一下回归测试。";
 const QUESTION: &str = "你希望先导入正确的行并标出哪行有错，还是保留整张清单等你改完再导入？";
 const ANSWER: &str = "先导入正确的行，同时告诉我哪行填错了。";
-const GOAL: &str = "Update import.cjs to keep valid rows and report 1-based invalid row numbers. Check that [3, 'bad', 5] imports [3, 5] and reports row 2.";
+const GOAL: &str = "Update import.cjs to keep valid rows and report 1-based invalid row numbers. Update the six case notes to reflect the change. Check that [3, 'bad', 5] imports [3, 5] and reports row 2.";
 const BEFORE: &str = "module.exports = rows => { if (!rows.every(Number.isInteger)) throw new Error('Invalid count'); return {accepted: rows, invalid: []}; };\n";
 const AFTER: &str = "module.exports = rows => ({accepted: rows.filter(Number.isInteger), invalid: rows.flatMap((value, i) => Number.isInteger(value) ? [] : [i + 1])});\n";
 const CHECK: &str = "const test = require('node:test');\nconst assert = require('node:assert/strict');\nconst parse = require('./import.cjs');\ntest('retains valid rows and reports the invalid row', () => { assert.deepEqual(parse([3, 'bad', 5]), {accepted: [3, 5], invalid: [2]}); assert.deepEqual(parse([8]), {accepted: [8], invalid: []}); });\n";
@@ -50,19 +50,28 @@ fn build_codex_double(root: &Path) -> std::path::PathBuf {
 using System;
 using System.IO;
 class SyntheticCodex {{
+  static bool Report(string json, string stage) {{
+    Console.WriteLine(json);
+    Console.Out.Flush();
+    return System.Threading.SpinWait.SpinUntil(() => File.Exists(Path.Combine({root_path}, stage)), 12000);
+  }}
   static int Main() {{
     string prompt = Console.In.ReadToEnd();
     string actual = Directory.GetCurrentDirectory() + "\\";
     if (!actual.StartsWith({candidate_root}, StringComparison.OrdinalIgnoreCase)
         || !File.Exists(".git") || !prompt.Contains({goal})
         || File.ReadAllText("import.cjs") != {before}) return 4;
+    if (!System.Threading.SpinWait.SpinUntil(() => File.Exists(Path.Combine({root_path}, "codex_launch")), 12000)
+        || !Report("{{\"type\":\"thread.started\"}}", "codex_session")
+        || !Report("{{\"type\":\"turn.started\"}}", "codex_turn")) return 5;
     File.WriteAllText("import.cjs", {after});
-    Console.WriteLine("{{\"type\":\"item.completed\",\"item\":{{\"type\":\"file_change\",\"status\":\"completed\"}}}}");
+    for (int i = 1; i <= 6; ++i) File.WriteAllText("case-" + i + ".md", "Keep valid rows.\n");
+    if (!Report("{{\"type\":\"item.completed\",\"item\":{{\"type\":\"file_change\",\"status\":\"completed\"}}}}", "codex_action")) return 6;
     Console.WriteLine("{{\"type\":\"turn.completed\"}}");
     return 0;
   }}
 }}
-"#, goal = json!(GOAL), before = json!(BEFORE), after = json!(AFTER))).unwrap();
+"#, root_path = json!(fixture_dir), goal = json!(GOAL), before = json!(BEFORE), after = json!(AFTER))).unwrap();
     let executable = fixture_dir.join("codex.exe");
     checked(
         Command::new(compiler)
@@ -168,12 +177,17 @@ fn rough_coding_wish_codex_review_apply_and_reopen() {
     let source = project.join("import.cjs");
     std::fs::write(&source, BEFORE).unwrap();
     std::fs::write(project.join("import.test.cjs"), CHECK).unwrap();
+    let mut changed: Vec<String> = (1..=6).map(|n| format!("case-{n}.md")).collect();
+    for name in &changed {
+        std::fs::write(project.join(name), "Reject batch.\n").unwrap();
+    }
+    changed.push("import.cjs".into());
     for args in [
         &["init"][..],
         &["config", "user.name", "AngelBot Fixture"],
         &["config", "user.email", "fixture@example.invalid"],
         &["config", "core.autocrlf", "false"],
-        &["add", "--", "import.cjs", "import.test.cjs"],
+        &["add", "--", "import.cjs", "import.test.cjs", "case-*.md"],
         &["commit", "-m", "Fixture baseline"],
     ] {
         checked(Command::new("git").current_dir(&project).args(args));
@@ -251,8 +265,60 @@ fn rough_coding_wish_codex_review_apply_and_reopen() {
         "{issued}"
     );
 
-    let cutoff = Instant::now() + Duration::from_secs(20);
+    let cutoff = Instant::now() + Duration::from_secs(30);
+    let mut observed_stages = Vec::new();
     let delivery_id = loop {
+        // The real CLI double releases each boundary only after the production
+        // pump has persisted the preceding receipt for this same live attempt.
+        let heartbeat = state.db.lock().unwrap().query_row(
+            "SELECT e.attempt_id, json_extract(e.payload_json,'$.stage'), json_extract(e.payload_json,'$.epoch')
+             FROM delegation_attempt_events e JOIN delegation_attempts a ON a.id=e.attempt_id
+             JOIN delegations d ON d.id=a.delegation_id
+             WHERE e.event_type='heartbeat' AND d.executor='codex_cli' AND json_extract(e.payload_json,'$.stage') LIKE 'codex_%'
+             ORDER BY e.sequence DESC LIMIT 1",
+            [], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,u64>(2)?)),
+        ).optional().unwrap();
+        if let Some((attempt, stage, sequence)) = heartbeat {
+            if observed_stages
+                .last()
+                .is_none_or(|(_, prior, _)| prior != &stage)
+            {
+                let stages = [
+                    "codex_launch",
+                    "codex_session",
+                    "codex_turn",
+                    "codex_action",
+                ];
+                assert_eq!(stages.get(observed_stages.len()), Some(&stage.as_str()));
+                if let Some((prior_attempt, _, prior_sequence)) = observed_stages.last() {
+                    assert_eq!(prior_attempt, &attempt);
+                    assert!(sequence > *prior_sequence);
+                }
+                let projected =
+                    crate::commands::workspace_activity::get_workspace_activity_projection_impl(
+                        &state.db.lock().unwrap(),
+                        &workspace.workspace.id,
+                    )
+                    .unwrap();
+                let activity = projected
+                    .delegations
+                    .iter()
+                    .find(|d| d.executor == "codex_cli")
+                    .unwrap();
+                let labels = [
+                    "正在启动 Codex",
+                    "Codex 已建立会话",
+                    "Codex 已开始处理",
+                    "Codex 已报告操作",
+                ];
+                assert_eq!(
+                    activity.activity.as_deref(),
+                    Some(labels[observed_stages.len()])
+                );
+                std::fs::write(fixture_cli.join(&stage), "").unwrap();
+                observed_stages.push((attempt, stage, sequence));
+            }
+        }
         let result = state.db.lock().unwrap().query_row(
             "SELECT j.delivery_id, j.status, j.reviewer_attempt_id IS NOT NULL AND j.reviewer_attempt_id != j.implementation_attempt_id, h.status
              FROM delegation_review_jobs j LEFT JOIN delegation_change_handoffs h ON h.delivery_id=j.delivery_id",
@@ -275,6 +341,61 @@ fn rough_coding_wish_codex_review_apply_and_reopen() {
         );
         std::thread::sleep(Duration::from_millis(100));
     };
+    let delegation_id: String = state
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT delegation_id FROM delegation_deliveries WHERE id=?1",
+            [&delivery_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let detail = |state: &AppState| {
+        ipc(
+            state,
+            "get_workspace_delegation_detail",
+            json!({
+                "workspaceId":workspace.workspace.id,"sessionId":session,"delegationId":delegation_id
+            }),
+        )
+    };
+    let ready = detail(&state);
+    assert_eq!(ready["files"], json!(changed), "{ready}");
+    assert_eq!(
+        ready["previews"],
+        json!([{"path":"case-1.md","before":"Reject batch.\n","after":"Keep valid rows.\n"}]),
+        "{ready}"
+    );
+    let read_selected = |path: &str| {
+        crate::handle_dev_command(
+            "get_workspace_delegation_detail",
+            &json!({
+                "workspaceId":workspace.workspace.id,"sessionId":session,"delegationId":delegation_id,"previewPath":path
+            }),
+            &state,
+        )
+    };
+    let seventh = read_selected("import.cjs");
+    assert_eq!(
+        seventh["data"]["previews"],
+        json!([{"path":"import.cjs","before":BEFORE,"after":AFTER}]),
+        "{seventh}"
+    );
+    assert_eq!(read_selected("import.test.cjs")["ok"], false);
+    assert_eq!(read_selected("../import.cjs")["ok"], false);
+    assert!(ready["approval"].is_null());
+    assert!(
+        crate::commands::workspace_activity::detail::get_workspace_delegation_detail_impl(
+            &state.db,
+            &workspace.workspace.id,
+            "other-session",
+            &delegation_id,
+            Some("import.cjs"),
+        )
+        .is_err()
+    );
+    assert_eq!(observed_stages.len(), 4);
     assert_eq!(std::fs::read_to_string(&source).unwrap(), BEFORE);
     assert_eq!(count(&state, "delegation_materialization_receipts"), 0);
 
@@ -307,8 +428,21 @@ fn rough_coding_wish_codex_review_apply_and_reopen() {
         "{pending}"
     );
     assert_eq!(std::fs::read_to_string(&source).unwrap(), BEFORE);
+    assert_eq!(
+        detail(&state)["approval"],
+        json!({"messageId":apply["id"],"callId":"apply-import"})
+    );
     approve(&state, &apply["id"], "apply-import");
+    let applied = detail(&state);
+    assert!(applied["approval"].is_null());
+    assert_eq!(applied["handoffStatus"], "materialized");
     assert_eq!(std::fs::read_to_string(&source).unwrap(), AFTER);
+    for note in &changed[..6] {
+        assert_eq!(
+            std::fs::read_to_string(project.join(note)).unwrap(),
+            "Keep valid rows.\n"
+        );
+    }
     remove_pump(&mut state);
     drop(state);
 

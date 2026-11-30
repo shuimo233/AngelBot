@@ -4,12 +4,23 @@ import type { ThinkingEffort } from '$stores/thinkingEffort';
 export const THINKING_LABELS: Record<ThinkingEffort, string> = {
   none: '关闭',
   minimal: '最少',
-  low: '快速',
+  low: '低',
   medium: '平衡',
   high: '深入',
   xhigh: '超高',
   max: '最高',
+  ultra: '极高',
 };
+
+export function modelConnectionIdentity(config: ApiConfig): string {
+  return JSON.stringify([config.provider, config.protocol, config.authMode, config.baseUrl, config.credentialRef]);
+}
+
+export const MODEL_SPEED_CHOICES = [{ value: 'standard', label: '标准' }, { value: 'fast', label: '快速' }] as const;
+
+export function modelSpeedChoice(fastMode: boolean | undefined) {
+  return fastMode === undefined ? 'inherit' : fastMode ? 'fast' : 'standard';
+}
 
 const LEGACY_DEEPSEEK_EFFORT: Partial<Record<ThinkingEffort, ThinkingEffort>> = {
   low: 'none', medium: 'high', high: 'max',
@@ -33,15 +44,15 @@ export function getThinkingChoices(config: ApiConfig) {
 
 export function resolveThinkingEffort(
   config: ApiConfig,
-  effort: ThinkingEffort,
+  effort?: ThinkingEffort,
   legacyEffort = false,
 ): ThinkingEffort | undefined {
   const reasoning = config.reasoning;
   if (!reasoning) return undefined;
   // Older settings used DeepSeek's low/medium/high labels for off/high/max.
   // Preserve that choice until the user selects an explicit provider effort.
-  const requested = legacyEffort && config.provider === 'deepseek'
+  const requested = effort && legacyEffort && config.provider === 'deepseek'
     ? LEGACY_DEEPSEEK_EFFORT[effort] ?? effort
     : effort;
-  return reasoning.options.includes(requested) ? requested : reasoning.default_effort ?? undefined;
+  return requested && reasoning.options.includes(requested) ? requested : reasoning.default_effort ?? undefined;
 }

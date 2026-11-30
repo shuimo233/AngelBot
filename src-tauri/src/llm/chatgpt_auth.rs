@@ -7,6 +7,7 @@
 //! profiles-and-sessions. All network/browser/store adapters are private.
 
 use super::auth::ModelCredentialSource;
+use super::{LlmFailure, LlmFailureKind};
 use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
     Aes256Gcm, Nonce,
@@ -79,6 +80,10 @@ struct Registration {
     subject: String,
     email: Option<String>,
     tokens: Option<Tokens>,
+    // Older readers see no active tokens while this candidate is awaiting
+    // identity verification, so they cannot reuse the consumed refresh token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_refresh: Option<Tokens>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -108,16 +113,21 @@ impl Record {
 
     fn status(&self) -> ChatGptPlanStatus {
         let registration = self.registration.as_ref();
-        let tokens = registration
-            .and_then(|registration| registration.tokens.as_ref())
-            .filter(|_| !self.disconnecting);
+        let available = registration.filter(|_| !self.disconnecting);
+        let tokens = available.and_then(|registration| registration.tokens.as_ref());
+        let pending_refresh =
+            available.is_some_and(|registration| registration.pending_refresh.is_some());
+        let connected = tokens.is_some() || pending_refresh;
         ChatGptPlanStatus {
-            connected: tokens.is_some(),
-            plan_enabled: tokens.is_some_and(|tokens| {
-                tokens.access_token.is_some()
-                    && tokens.scopes.iter().any(|scope| scope == DIRECT_SCOPE)
-            }),
-            needs_sign_in: registration.is_some() && tokens.is_none(),
+            connected,
+            // The previous grant permitted the refresh. Keep its settings
+            // entry available so a new model source can resume verification.
+            plan_enabled: pending_refresh
+                || tokens.is_some_and(|tokens| {
+                    tokens.access_token.is_some()
+                        && tokens.scopes.iter().any(|scope| scope == DIRECT_SCOPE)
+                }),
+            needs_sign_in: registration.is_some() && !connected,
             account_label: registration.map(|registration| {
                 let label = registration.email.as_deref().unwrap_or("ChatGPT 账号");
                 let label: String = label
@@ -148,6 +158,18 @@ impl Record {
         if let Some(registration) = &self.registration {
             validate_reference(&registration.credential_ref)?;
             if !valid_client_id(&registration.client_id) || registration.subject.is_empty() {
+                return Err(STORE_ERROR.into());
+            }
+            if registration
+                .pending_refresh
+                .as_ref()
+                .is_some_and(|pending| {
+                    registration.tokens.is_some()
+                        || pending.access_token.is_none()
+                        || pending.refresh_token.is_none()
+                        || pending.id_token.is_empty()
+                })
+            {
                 return Err(STORE_ERROR.into());
             }
         }
@@ -552,17 +574,38 @@ enum AuthError {
 enum TransportFailure {
     Timeout,
     Connect,
+    UnsentConnect,
     Request,
     Response,
 }
 
 impl AuthError {
+    fn bearer_failure(&self, operation: &'static str) -> LlmFailure {
+        let kind = match self {
+            Self::Transport(TransportFailure::Timeout) => LlmFailureKind::TimedOut,
+            Self::Transport(_) | Self::Network => LlmFailureKind::TransportUnavailable,
+            Self::Http(status) => {
+                super::transport::api_failure_kind(&serde_json::Value::Null, Some(*status))
+            }
+            Self::OAuth(code) if code == "access_denied" => LlmFailureKind::PermissionDenied,
+            _ => LlmFailureKind::Unclassified,
+        };
+        LlmFailure {
+            kind,
+            diagnostic: self.message_at(operation),
+        }
+    }
+
     fn transport(error: reqwest::Error) -> Self {
         // Classify only; raw errors can contain sensitive request URLs.
         let kind = if error.is_timeout() {
             TransportFailure::Timeout
         } else if error.is_connect() {
-            TransportFailure::Connect
+            if super::transport::reconnectable_failure(&error) {
+                TransportFailure::UnsentConnect
+            } else {
+                TransportFailure::Connect
+            }
         } else {
             TransportFailure::Request
         };
@@ -587,7 +630,9 @@ impl AuthError {
             Self::Transport(kind) => {
                 let detail = match kind {
                     TransportFailure::Timeout => "请求超时",
-                    TransportFailure::Connect => "连接建立失败（代理、网络或 TLS）",
+                    TransportFailure::Connect | TransportFailure::UnsentConnect => {
+                        "连接建立失败（代理、网络或 TLS）"
+                    }
                     TransportFailure::Request => "请求发送中断",
                     TransportFailure::Response => "响应读取中断",
                 };
@@ -1162,6 +1207,7 @@ impl Session {
             if record.disconnecting {
                 if let Some(registration) = &mut record.registration {
                     registration.tokens = None;
+                    registration.pending_refresh = None;
                 }
                 record.disconnecting = false;
                 record.authorization_epoch = record
@@ -1269,6 +1315,7 @@ impl Session {
                 scopes: granted,
                 nonce: attempt.nonce.secret().clone(),
             }),
+            pending_refresh: None,
         };
         let record = Record {
             registration: Some(registration),
@@ -1287,40 +1334,46 @@ impl Session {
         &self,
         parameters: Vec<(String, String)>,
     ) -> Result<TokenResponse, AuthError> {
-        // A transport interruption has unknown delivery status. Do not replay
-        // rotating refresh tokens; only an explicit availability failure retries.
-        for retry in 0..3 {
-            match self.transport.token(parameters.clone()).await {
-                Err(AuthError::Network) if retry < 2 => {
-                    tokio::time::sleep(Duration::from_millis(150 * (1 << retry))).await;
-                }
-                response => return response,
-            }
+        // A dropped response could already have rotated the refresh token.
+        // Only a confirmed connection failure before delivery permits retry.
+        let response = self.transport.token(parameters.clone()).await;
+        if matches!(
+            &response,
+            Err(AuthError::Transport(TransportFailure::UnsentConnect))
+        ) {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            return self.transport.token(parameters).await;
         }
-        Err(AuthError::Network)
+        response
     }
 
     #[cfg(test)]
     async fn bearer(&self, credential_ref: &str) -> Result<String, String> {
-        self.bearer_at_epoch(credential_ref, None).await
+        self.bearer_at_epoch(credential_ref, None)
+            .await
+            .map_err(|error| error.diagnostic)
     }
 
     fn validate_source(
         &self,
         credential_ref: &str,
         authorization_epoch: u64,
+        allow_pending_recovery: bool,
     ) -> Result<(), String> {
         validate_reference(credential_ref)?;
         let record = self.store.load()?.ok_or(SIGN_IN_REQUIRED)?;
         if record.disconnecting || record.authorization_epoch != authorization_epoch {
             return Err(SIGN_IN_REQUIRED.into());
         }
-        let tokens = record
+        let registration = record
             .registration
             .as_ref()
             .filter(|registration| registration.credential_ref == credential_ref)
-            .and_then(|registration| registration.tokens.as_ref())
             .ok_or(SIGN_IN_REQUIRED)?;
+        if allow_pending_recovery && registration.pending_refresh.is_some() {
+            return Ok(());
+        }
+        let tokens = registration.tokens.as_ref().ok_or(SIGN_IN_REQUIRED)?;
         if tokens.access_token.is_none() || !tokens.scopes.iter().any(|scope| scope == DIRECT_SCOPE)
         {
             return Err("ChatGPT 套餐授权已失效，请重新授权。".into());
@@ -1332,8 +1385,8 @@ impl Session {
         &self,
         credential_ref: &str,
         authorization_epoch: Option<u64>,
-    ) -> Result<String, String> {
-        validate_reference(credential_ref)?;
+    ) -> Result<String, LlmFailure> {
+        validate_reference(credential_ref).map_err(|_| sign_in_required())?;
         // A model request may be cancelled while a rotating refresh is in
         // flight. Only credential resolution is shielded: keep its existing
         // locks until the replacement is persisted, never detach inference.
@@ -1352,34 +1405,55 @@ impl Session {
         &self,
         credential_ref: &str,
         authorization_epoch: Option<u64>,
-    ) -> Result<String, String> {
+    ) -> Result<String, LlmFailure> {
         let _gate = self.gate.lock().await;
         let _process = cross_process_lock(self.lock_path.clone()).await?;
-        let mut record = self.store.load()?.ok_or(SIGN_IN_REQUIRED)?;
+        let mut record = self.store.load()?.ok_or_else(sign_in_required)?;
         if record.disconnecting
             || authorization_epoch.is_some_and(|epoch| epoch != record.authorization_epoch)
         {
-            return Err(SIGN_IN_REQUIRED.into());
+            return Err(sign_in_required());
+        }
+        let resumed = record
+            .registration
+            .as_ref()
+            .filter(|registration| registration.credential_ref == credential_ref)
+            .ok_or_else(sign_in_required)?
+            .pending_refresh
+            .is_some();
+        if resumed {
+            self.verify_pending_refresh(&mut record).await?;
         }
         let registration = record
             .registration
             .as_mut()
             .filter(|registration| registration.credential_ref == credential_ref)
-            .ok_or(SIGN_IN_REQUIRED)?;
+            .ok_or_else(sign_in_required)?;
         let tokens = registration
             .tokens
             .as_ref()
-            .ok_or(SIGN_IN_REQUIRED)?
+            .ok_or_else(sign_in_required)?
             .clone();
         if !tokens.scopes.iter().any(|scope| scope == DIRECT_SCOPE) {
-            return Err("此 ChatGPT 连接尚未授权套餐用量，请在设置中授权。".into());
+            return Err(LlmFailure {
+                kind: LlmFailureKind::PermissionDenied,
+                diagnostic: "此 ChatGPT 连接尚未授权套餐用量，请在设置中授权。".into(),
+            });
         }
-        if tokens.expires_at > now().saturating_add(60) {
-            return tokens
-                .access_token
-                .ok_or_else(|| "ChatGPT 套餐访问凭据缺失，请重新授权。".into());
+        let current_time = now();
+        // The early refresh window reserves time for a rotation. A grant
+        // without a refresh token can still use its unexpired bearer.
+        if tokens.expires_at > current_time.saturating_add(60)
+            || (tokens.expires_at > current_time
+                && (resumed || tokens.refresh_token.is_none())
+                && tokens.access_token.is_some())
+        {
+            return tokens.access_token.ok_or_else(sign_in_required);
         }
-        let refresh_token = tokens.refresh_token.as_deref().ok_or(SIGN_IN_REQUIRED)?;
+        let refresh_token = tokens
+            .refresh_token
+            .as_deref()
+            .ok_or_else(sign_in_required)?;
         let response = match self
             .refresh_with_backoff(fields(&[
                 ("grant_type", "refresh_token"),
@@ -1394,9 +1468,9 @@ impl Session {
                 if error.terminal_refresh() {
                     registration.tokens = None;
                     self.store.save(&record)?;
-                    return Err(SIGN_IN_REQUIRED.into());
+                    return Err(sign_in_required());
                 }
-                return Err(error.message_at("刷新套餐授权"));
+                return Err(error.bearer_failure("刷新套餐授权"));
             }
         };
         let new_access = nonempty(response.access_token).ok_or("OpenAI 刷新响应缺少访问凭据。")?;
@@ -1418,46 +1492,79 @@ impl Session {
             .as_deref()
             .map(scopes)
             .unwrap_or_else(|| tokens.scopes.clone());
-        let id_token = if let Some(jwt) = nonempty(response.id_token) {
-            let discovery = self
-                .transport
-                .discovery()
-                .await
-                .map_err(|error| error.message_at("读取认证元数据"))?;
-            discovery.validate()?;
-            let jwks = self
-                .transport
-                .jwks(&discovery.jwks_uri)
-                .await
-                .map_err(|error| error.message_at("读取签名密钥"))?;
-            let identity = verify_identity(&jwt, &jwks, &registration.client_id, None)?;
-            if identity.sub != registration.subject
-                || identity
-                    .nonce
-                    .as_deref()
-                    .is_some_and(|nonce| nonce != tokens.nonce)
-            {
-                return Err("刷新后的 ChatGPT 身份不匹配，已停止请求。".into());
-            }
-            jwt
-        } else {
-            tokens.id_token
-        };
-        registration.tokens = Some(Tokens {
+        let id_token = nonempty(response.id_token);
+        let needs_verification = id_token.is_some();
+        let expires_at = now().saturating_add(expires_in);
+        let replacement = Tokens {
             access_token: Some(new_access.clone()),
             refresh_token: Some(new_refresh),
-            id_token,
-            expires_at: now().saturating_add(expires_in),
+            id_token: id_token.unwrap_or(tokens.id_token),
+            expires_at,
             scopes: new_scopes.clone(),
             nonce: tokens.nonce,
-        });
-        // Persist replacement before returning it; failed durable writes cannot
-        // silently use a rotating token that a later process cannot recover.
+        };
+        if needs_verification {
+            // The server has already consumed the old refresh token. Persist
+            // only the candidate before making any more network requests.
+            registration.tokens = None;
+            registration.pending_refresh = Some(replacement);
+        } else {
+            registration.tokens = Some(replacement);
+        }
         self.store.save(&record)?;
+        if needs_verification {
+            self.verify_pending_refresh(&mut record).await?;
+        }
         if !new_scopes.iter().any(|scope| scope == DIRECT_SCOPE) {
-            return Err("ChatGPT 套餐授权已被移除，请重新授权。".into());
+            return Err(LlmFailure {
+                kind: LlmFailureKind::PermissionDenied,
+                diagnostic: "ChatGPT 套餐授权已被移除，请重新授权。".into(),
+            });
+        }
+        if expires_at <= now() {
+            return Err(LlmFailure {
+                kind: LlmFailureKind::TimedOut,
+                diagnostic: "ChatGPT 的访问凭据在验证期间到期，请重试本次请求。".into(),
+            });
         }
         Ok(new_access)
+    }
+
+    async fn verify_pending_refresh(&self, record: &mut Record) -> Result<(), LlmFailure> {
+        let registration = record.registration.as_mut().ok_or_else(sign_in_required)?;
+        let pending = registration
+            .pending_refresh
+            .as_ref()
+            .ok_or_else(sign_in_required)?;
+        let discovery = self
+            .transport
+            .discovery()
+            .await
+            .map_err(|error| error.bearer_failure("读取认证元数据"))?;
+        discovery.validate()?;
+        let jwks = self
+            .transport
+            .jwks(&discovery.jwks_uri)
+            .await
+            .map_err(|error| error.bearer_failure("读取签名密钥"))?;
+        let valid_identity =
+            verify_identity(&pending.id_token, &jwks, &registration.client_id, None).is_ok_and(
+                |identity| {
+                    identity.sub == registration.subject
+                        && identity
+                            .nonce
+                            .as_deref()
+                            .is_none_or(|nonce| nonce == pending.nonce)
+                },
+            );
+        if !valid_identity {
+            registration.pending_refresh = None;
+            self.store.save(record)?;
+            return Err(sign_in_required());
+        }
+        registration.tokens = registration.pending_refresh.take();
+        self.store.save(record)?;
+        Ok(())
     }
 
     async fn disconnect(&self) -> Result<ChatGptPlanStatus, String> {
@@ -1477,6 +1584,8 @@ impl Session {
         self.store.save(&record)?;
         let mut remote_confirmed = true;
         if let Some(registration) = &record.registration {
+            // Do not make even a revocation request with an unverified grant.
+            remote_confirmed = registration.pending_refresh.is_none();
             if let Some(refresh_token) = registration
                 .tokens
                 .as_ref()
@@ -1512,6 +1621,7 @@ impl Session {
         }
         if let Some(registration) = &mut record.registration {
             registration.tokens = None;
+            registration.pending_refresh = None;
         }
         record.disconnecting = false;
         // Retain the issued client/verified identity mapping and stable host ID.
@@ -1656,6 +1766,13 @@ pub async fn disconnect(app: &tauri::AppHandle) -> Result<ChatGptPlanStatus, Str
     Session::production(app)?.disconnect().await
 }
 
+fn sign_in_required() -> LlmFailure {
+    LlmFailure {
+        kind: LlmFailureKind::Authentication,
+        diagnostic: SIGN_IN_REQUIRED.into(),
+    }
+}
+
 struct PlanCredentialSource {
     session: Session,
     credential_ref: String,
@@ -1663,7 +1780,7 @@ struct PlanCredentialSource {
 }
 #[async_trait]
 impl ModelCredentialSource for PlanCredentialSource {
-    async fn bearer_token(&self) -> Result<String, String> {
+    async fn bearer_token(&self) -> Result<String, LlmFailure> {
         self.session
             .bearer_at_epoch(&self.credential_ref, Some(self.authorization_epoch))
             .await
@@ -1673,7 +1790,7 @@ impl ModelCredentialSource for PlanCredentialSource {
     }
     fn validate_session(&self) -> Result<(), String> {
         self.session
-            .validate_source(&self.credential_ref, self.authorization_epoch)
+            .validate_source(&self.credential_ref, self.authorization_epoch, false)
     }
 }
 
@@ -1698,7 +1815,7 @@ pub(super) fn credential_source_with_epoch(
     {
         return Err(SIGN_IN_REQUIRED.into());
     }
-    session.validate_source(opaque_ref, record.authorization_epoch)?;
+    session.validate_source(opaque_ref, record.authorization_epoch, true)?;
     Ok((
         Arc::new(PlanCredentialSource {
             session,

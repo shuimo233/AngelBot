@@ -119,7 +119,10 @@ impl Drop for LiveOwner {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Origin<'a> {
     Manual,
-    ManualRequest(&'a str),
+    ManualRequest {
+        run_id: &'a str,
+        expected_unknown_run_id: Option<&'a str>,
+    },
     Scheduled(i64),
 }
 
@@ -364,7 +367,7 @@ pub(super) fn admit(
 ) -> Result<Admission, String> {
     let scheduled_at = match origin {
         Origin::Scheduled(at) => Some(at),
-        Origin::Manual | Origin::ManualRequest(_) => None,
+        Origin::Manual | Origin::ManualRequest { .. } => None,
     };
     let (automation, run_id, live_owner) = {
         let mut conn = state.db.lock().map_err(|error| error.to_string())?;
@@ -372,7 +375,7 @@ pub(super) fn admit(
         let transaction = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        if let Origin::ManualRequest(run_id) = origin {
+        if let Origin::ManualRequest { run_id, .. } = origin {
             if manual_run_exists(&transaction, id, run_id)? {
                 return Ok(Admission::Consumed);
             }
@@ -396,6 +399,23 @@ pub(super) fn admit(
         };
         if !is_owned_executor(&automation.executor_kind) {
             return Err("受控进程执行方式已改变".to_string());
+        }
+        if let Origin::ManualRequest {
+            expected_unknown_run_id: Some(expected),
+            ..
+        } = origin
+        {
+            let still_unknown = transaction.query_row(
+                &format!("SELECT run.id=?2 AND run.status='attention_required' AND run.owner_reviewed_at IS NULL
+                         FROM automation_runs run JOIN automations owner ON owner.id=run.automation_id
+                         WHERE run.automation_id=?1 AND {EFFECTIVE_RECEIPT_SQL}
+                         ORDER BY {RECEIPT_PRIORITY_SQL},run.started_at DESC,run.rowid DESC LIMIT 1"),
+                params![id, expected],
+                |row| row.get::<_, bool>(0),
+            ).optional().map_err(|error| error.to_string())?;
+            if still_unknown != Some(true) {
+                return Err(UNKNOWN_RUN_CHANGED.into());
+            }
         }
         if recover_expired(&transaction, now, Some(id), &database)? > 0 {
             transaction.commit().map_err(|error| error.to_string())?;
@@ -479,7 +499,7 @@ pub(super) fn admit(
             };
         }
         let run_id = match origin {
-            Origin::ManualRequest(run_id) => run_id.to_owned(),
+            Origin::ManualRequest { run_id, .. } => run_id.to_owned(),
             Origin::Manual | Origin::Scheduled(_) => Uuid::new_v4().to_string(),
         };
         let live_owner = LiveOwner::reserve(database, id, &run_id)?;
@@ -537,6 +557,7 @@ pub(super) fn execute_ticket(
             exit_code: None,
             output: String::new(),
             supervisor_input_id: None,
+            maa_tasks: None,
         }
     } else {
         execute(state, &ticket.automation, &ticket.run_id, &cancelled)
@@ -583,9 +604,15 @@ fn finalize(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| error.to_string())?;
     let completed_at = Utc::now().timestamp();
+    let maa_tasks = result
+        .maa_tasks
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| error.to_string())?;
     let changed = transaction
         .execute(
-            "UPDATE automation_runs SET status=?2,summary=?3,exit_code=?4,output=?5,finished_at=?6
+            "UPDATE automation_runs SET status=?2,summary=?3,exit_code=?4,output=?5,finished_at=?6,maa_tasks=?8
              WHERE id=?1 AND automation_id=?7 AND status='running'",
             params![
                 run_id,
@@ -594,7 +621,8 @@ fn finalize(
                 result.exit_code,
                 result.output,
                 completed_at,
-                id
+                id,
+                maa_tasks
             ],
         )
         .map_err(|error| error.to_string())?;

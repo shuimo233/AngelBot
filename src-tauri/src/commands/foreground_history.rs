@@ -702,7 +702,7 @@ pub(crate) fn hydrate_history_from_window_with_clocks(
                 "tool" => "tool",
                 _ => "user",
             };
-            history.extend(clock.map(|clock| clock.to_message()));
+            history.extend(clock);
             history.push(LlmMessage {
                 role: protocol_role.into(),
                 content,
@@ -775,9 +775,9 @@ pub(crate) fn hydrate_history_from_window_with_clocks(
         .collect())
 }
 
-fn stored_turn_clock(metadata: Option<&str>) -> Option<crate::agent::prompt::TurnClock> {
+fn stored_turn_clock(metadata: Option<&str>) -> Option<LlmMessage> {
     let metadata: serde_json::Value = serde_json::from_str(metadata?).ok()?;
-    crate::agent::prompt::TurnClock::parse(metadata.get("hostTurnClock")?.as_str()?)
+    crate::agent::prompt::TurnClock::message_from_metadata(metadata.get("hostTurnClock")?.as_str()?)
 }
 
 fn is_provider_terminal_failure(tool_name: &str, output: &str) -> bool {

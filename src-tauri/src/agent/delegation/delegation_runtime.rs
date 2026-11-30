@@ -160,7 +160,8 @@ impl AdmissionPolicy for FixedAdmissionPolicy {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Heartbeat {
     pub attempt_id: String,
-    /// Monotonic worker epoch. A restarted worker must obtain a new dispatch.
+    /// Dispatch epoch on the bound worker channel; persisted heartbeats carry
+    /// the monotonic receipt sequence assigned at the runtime boundary.
     pub epoch: u64,
     pub stage: String,
     pub progress_percent: u8,
@@ -438,6 +439,21 @@ where
     }
 
     pub fn heartbeat(&mut self, heartbeat: Heartbeat) -> RuntimeResult<()> {
+        self.record_heartbeat(heartbeat, None)
+    }
+
+    /// The launcher already matched this FIFO event to its worker. Recheck its
+    /// lease in the same transaction that assigns the persisted receipt number.
+    pub(super) fn bound_worker_heartbeat(&mut self, heartbeat: Heartbeat) -> RuntimeResult<()> {
+        let lease_epoch = heartbeat.epoch;
+        self.record_heartbeat(heartbeat, Some(lease_epoch))
+    }
+
+    fn record_heartbeat(
+        &mut self,
+        mut heartbeat: Heartbeat,
+        lease_epoch: Option<u64>,
+    ) -> RuntimeResult<()> {
         if heartbeat.stage.trim().is_empty() || heartbeat.progress_percent > 100 {
             return Err(DelegationRuntimeError::Contract("invalid heartbeat".into()));
         }
@@ -449,15 +465,22 @@ where
             "SELECT payload_json FROM delegation_attempt_events WHERE attempt_id = ?1 AND event_type = 'heartbeat' ORDER BY sequence DESC LIMIT 1",
             [&heartbeat.attempt_id], |r| r.get::<_, String>(0)
         ).optional().map_err(storage)?.and_then(|json| serde_json::from_str::<Heartbeat>(&json).ok().map(|h| h.epoch));
-        if current.is_some_and(|epoch| heartbeat.epoch <= epoch) {
-            return Err(DelegationRuntimeError::StaleHeartbeat);
-        }
         let active: Option<i64> = tx.query_row(
-            "SELECT 1 FROM delegation_attempts a JOIN delegation_capability_leases l ON l.attempt_id = a.id
+            "SELECT a.attempt_number FROM delegation_attempts a JOIN delegation_capability_leases l ON l.attempt_id = a.id
              WHERE a.id = ?1 AND a.status = 'running' AND l.status = 'active' AND l.expires_at > ?2", params![heartbeat.attempt_id, now], |r| r.get(0)
         ).optional().map_err(storage)?;
-        if active.is_none() {
+        let Some(attempt_number) = active else {
             return Err(DelegationRuntimeError::NotRunning(heartbeat.attempt_id));
+        };
+        if let Some(bound_epoch) = lease_epoch {
+            if worker_epoch_for_attempt_number(attempt_number)? != bound_epoch {
+                return Err(DelegationRuntimeError::StaleHeartbeat);
+            }
+            if let Some(last) = current {
+                heartbeat.epoch = last.checked_add(1).ok_or(DelegationRuntimeError::StaleHeartbeat)?;
+            }
+        } else if current.is_some_and(|epoch| heartbeat.epoch <= epoch) {
+            return Err(DelegationRuntimeError::StaleHeartbeat);
         }
         tx.execute("UPDATE delegation_capability_leases SET expires_at = ?1 WHERE attempt_id = ?2 AND status = 'active'", params![now + ttl, heartbeat.attempt_id]).map_err(storage)?;
         append_event_tx(
@@ -1128,6 +1151,38 @@ mod tests {
             Err(DelegationRuntimeError::StaleHeartbeat)
         ));
         rt.clock.0.set(41);
+        assert_eq!(rt.expire_leases().unwrap(), vec!["a1"]);
+    }
+    #[test]
+    fn bound_worker_heartbeats_renew_one_live_attempt_only() {
+        let mut rt = runtime();
+        seed(&mut rt, "d1", "a1", 1);
+        let dispatch = rt.dispatch_one().unwrap().unwrap();
+        let mut beat = Heartbeat {
+            attempt_id: dispatch.attempt_id,
+            epoch: dispatch.epoch,
+            stage: "codex_launch".into(),
+            progress_percent: 0,
+            budget_remaining: "bounded".into(),
+            evidence_refs: vec![],
+        };
+        rt.bound_worker_heartbeat(beat.clone()).unwrap();
+        rt.clock.0.set(25);
+        beat.stage = "codex_turn".into();
+        rt.bound_worker_heartbeat(beat.clone()).unwrap();
+        rt.clock.0.set(45);
+        assert!(rt.expire_leases().unwrap().is_empty());
+        beat.epoch += 1;
+        assert!(matches!(
+            rt.bound_worker_heartbeat(beat.clone()),
+            Err(DelegationRuntimeError::StaleHeartbeat)
+        ));
+        beat.epoch -= 1;
+        rt.clock.0.set(56);
+        assert!(matches!(
+            rt.bound_worker_heartbeat(beat),
+            Err(DelegationRuntimeError::NotRunning(_))
+        ));
         assert_eq!(rt.expire_leases().unwrap(), vec!["a1"]);
     }
     #[test]

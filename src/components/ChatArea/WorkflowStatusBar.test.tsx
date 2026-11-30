@@ -28,6 +28,15 @@ describe('WorkflowStatusBar', () => {
     expect(container.firstChild).toBeNull();
   });
 
+  it('shows the saved interaction habits when there is no role background', async () => {
+    const activeProfile = { ...useSettingsStore.getState().activeProfile, bio: '', interactionHabits: '先听我说。' };
+    useSettingsStore.setState({ activeProfile, profile: { ...activeProfile, interactionHabits: '未保存的习惯' } });
+    render(<WorkflowStatusBar expanded />);
+    expect(screen.getByText('先听我说。')).toBeVisible();
+    expect(screen.queryByText('未保存的习惯')).not.toBeInTheDocument();
+    await waitFor(() => expect(getMemoryStats).toHaveBeenCalled());
+  });
+
   it('shows the modified-files summary when the latest assistant message has task facts', async () => {
     // After C, durable task facts surface modified files on Message.taskFacts.
     // The status bar must mirror them so a glance at the workflow area

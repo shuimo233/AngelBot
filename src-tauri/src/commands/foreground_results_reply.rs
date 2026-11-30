@@ -250,6 +250,8 @@ async fn answer_with_model(
             let model = resolve(ForegroundModelRequest {
                 session_id: &session_id,
                 requested_thinking_effort: input.interaction.thinking_effort.as_deref(),
+                model_override: input.interaction.model_override.as_deref(),
+                fast_mode: input.interaction.fast_mode,
                 now: Utc::now().timestamp(),
             })?;
             let message = |role: &str, content: String| ModelMessage {

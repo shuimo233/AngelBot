@@ -368,9 +368,32 @@ pub(crate) struct Lease {
     pub root: PathBuf,
     pub migrated: bool,
     pub legacy_recovery: bool,
+    new_profile: bool,
     _guards: Vec<File>,
 }
 impl Lease {
+    pub fn open_database(&self) -> Result<rusqlite::Connection, String> {
+        let path = self.root.join("data.db");
+        let initialize_permission =
+            self.new_profile && !path.try_exists().map_err(|e| e.to_string())?;
+        let mut conn = crate::db::init(&path)?;
+        crate::db::migrate(&conn)?;
+        if initialize_permission {
+            let now = chrono::Utc::now().timestamp();
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            tx.execute("INSERT INTO agent_permission_grants(scope,permission,updated_at) VALUES('global','workspace_auto',?1)", [now])
+                .map_err(|e| e.to_string())?;
+            crate::settings_cache::write_setting(
+                &tx,
+                crate::commands::foreground_tool_surface::AGENT_EXECUTION_PERMISSION_KEY,
+                "workspace_auto",
+                now,
+            )?;
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+        Ok(conn)
+    }
+
     pub fn isolated(root: PathBuf) -> io::Result<Self> {
         if !root.is_absolute() {
             return Err(failure("隔离验收需要明确的绝对资料目录。"));
@@ -380,6 +403,7 @@ impl Lease {
             root,
             migrated: false,
             legacy_recovery: false,
+            new_profile: false,
             _guards: vec![guard],
         })
     }
@@ -631,6 +655,7 @@ fn lease(paths: &Paths, mut guards: Vec<File>, migrated: bool, legacy_recovery: 
         },
         migrated,
         legacy_recovery,
+        new_profile: false,
         _guards: guards,
     }
 }
@@ -731,6 +756,13 @@ fn open_observed(
     if retry && rollback {
         return Err(failure("不能同时选择迁移与回滚。"));
     }
+    // Lock acquisition creates the roots. Only a clean ordinary launch may
+    // choose the initial permission; reopening, recovery and migration never do.
+    let empty_root = match fs::read_dir(&paths.current) {
+        Ok(mut entries) => entries.next().transpose()?.is_none(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+        Err(error) => return Err(error),
+    };
     let guards = lock_profiles(paths)?;
     let journal_root = paths.journal();
     if journal_root.exists() {
@@ -773,7 +805,9 @@ fn open_observed(
         return Err(failure("没有可回滚的资料迁移。"));
     }
     if !paths.has_legacy() {
-        return Ok(lease(paths, guards, false, false));
+        let mut storage = lease(paths, guards, false, false);
+        storage.new_profile = empty_root && !retry && !rollback;
+        return Ok(storage);
     }
     for name in NAMES {
         if paths.current.join(name).exists() {

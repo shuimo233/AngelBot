@@ -3,7 +3,7 @@
   "version": "0.2.0",
   "identifier": "com.angelbot.desktop",
   "build": {
-    "frontendDist": "../dist",
+    "frontendDist": "../dist/web",
     "devUrl": "http://127.0.0.1:5173",
     "beforeDevCommand": "npm run dev",
     "beforeBuildCommand": "npm run build"

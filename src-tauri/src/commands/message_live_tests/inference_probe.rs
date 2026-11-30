@@ -98,6 +98,8 @@ pub(super) fn run() -> serde_json::Value {
             crate::commands::foreground_model_factory::ForegroundModelRequest {
                 session_id: "personal-main",
                 requested_thinking_effort: None,
+                model_override: None,
+                fast_mode: None,
                 now: Utc::now().timestamp(),
             },
         ) {

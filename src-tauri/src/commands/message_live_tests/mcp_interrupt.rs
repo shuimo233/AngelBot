@@ -388,6 +388,8 @@ fn request(content: String) -> SendMessageRequest {
         personality: None,
         preferences: None,
         thinking_effort: Some("low".into()),
+        model_override: None,
+        fast_mode: None,
         web_search_setup: None,
     }
 }

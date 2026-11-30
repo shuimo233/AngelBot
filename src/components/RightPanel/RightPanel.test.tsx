@@ -197,6 +197,28 @@ describe('RightPanel file workbench', () => {
     window.removeEventListener('angelbot:reference-file', referenced);
   });
 
+  it('reads a local HTML report in an inert frame and switches back to its exact source', async () => {
+    const user = userEvent.setup();
+    const content = '<!doctype html><html><head><title>报告</title><style>th{color:green}</style></head><body><h1>周报</h1><table><tr><th>进度</th><td>完成</td></tr></table></body></html>';
+    vi.mocked(listWorkDir).mockResolvedValue([{ path: 'report.HTML', name: 'report.HTML', isDirectory: false, size: content.length }]);
+    vi.mocked(readSessionFile).mockResolvedValue({ success: true, content });
+    render(<RightPanel workspaceView="files" />);
+    await user.click(await screen.findByRole('button', { name: '打开 report.HTML' }));
+    const frame = await screen.findByTitle('HTML 阅读预览');
+    const projected = new DOMParser().parseFromString(frame.getAttribute('srcdoc')!, 'text/html');
+    expect(frame).toHaveAttribute('sandbox', '');
+    expect(projected.querySelector('table')?.textContent).toBe('进度完成');
+    expect(projected.querySelector('h1')?.textContent).toBe('周报');
+    expect(projected.querySelector('body style')?.textContent).toBe('th{color:green}');
+    await user.click(screen.getByRole('button', { name: '查看源码' }));
+    expect(screen.queryByTitle('HTML 阅读预览')).not.toBeInTheDocument();
+    const copy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue();
+    await user.click(screen.getByRole('button', { name: '复制原文' }));
+    expect(copy).toHaveBeenCalledWith(content);
+    await user.click(screen.getByRole('button', { name: '阅读预览' }));
+    expect(screen.getByTitle('HTML 阅读预览')).toBeVisible();
+  });
+
   it('highlights code with line numbers and copies the exact preview source', async () => {
     const user = userEvent.setup();
     const content = 'const name = "保持源码";\r\n\r\nconsole.log(name);\r\n';

@@ -35,13 +35,13 @@ pub fn expand_persona_labels(text: &str, persona_name: &str, user_name: &str) ->
 pub struct PersonalityTraits {
     /// 语气: -5 = 温柔, +5 = 冷淡
     pub tone: i32,
-    /// 话痨度: -5 = 沉默, +5 = 话痨
+    /// 回复详略: -5 = 简洁, +5 = 详尽
     pub verbosity: i32,
     /// 正式度: -5 = 正式, +5 = 随意
     pub formality: i32,
     /// 幽默感: -5 = 无趣, +5 = 幽默
     pub humor: i32,
-    /// 依赖感: -5 = 独立, +5 = 粘人
+    /// 互动主动性: -5 = 以回应为主, +5 = 主动接话
     pub dependence: i32,
     /// 边界感: -5 = 保持距离, +5 = 亲密
     pub intimacy: i32,
@@ -128,6 +128,10 @@ pub struct AdaptiveConstraint {
     pub scope: String,
     pub confidence: f64,
     pub explicit: bool,
+    /// Timestamp of verified user wording, separate from its effective date.
+    pub source_created_at: Option<i64>,
+    /// Original message insertion order breaks ties between same-second quotes.
+    pub(crate) source_order: Option<i64>,
 }
 
 /// Bounded, text-only guidance from a locally installed SKILL.md.
@@ -150,6 +154,8 @@ pub struct AgentConfig {
     pub persona_greeting: String,
     /// Free-form description of the persona
     pub persona_description: String,
+    pub interaction_habits: String,
+    pub dialogue_examples: String,
     /// User-confirmed persona context; never user facts or tool authority.
     pub persona_supplement: String,
     /// 7-dimension personality traits
@@ -225,6 +231,8 @@ impl Default for AgentConfig {
             persona_name: String::new(),
             persona_greeting: String::new(),
             persona_description: String::new(),
+            interaction_habits: String::new(),
+            dialogue_examples: String::new(),
             persona_supplement: String::new(),
             traits: PersonalityTraits::default(),
             profile: None,
@@ -251,10 +259,10 @@ impl Default for AgentConfig {
 /// intensity prefixes also read naturally in the prompt.
 const TRAIT_LABELS: [(&str, &str, &str); 7] = [
     ("tone", "温柔", "冷淡"),
-    ("verbosity", "沉默", "话痨"),
+    ("verbosity", "简洁", "详尽"),
     ("formality", "正式", "随意"),
     ("humor", "无趣", "幽默"),
-    ("dependence", "独立", "粘人"),
+    ("dependence", "克制", "主动"),
     ("intimacy", "保持距离", "亲密"),
     ("patience", "直接", "耐心"),
 ];
@@ -357,7 +365,8 @@ mod tests {
         };
         let desc = traits.to_description();
         assert!(desc.contains("冷淡"));
-        assert!(desc.contains("话痨"));
+        assert!(desc.contains("详尽"));
+        assert!(desc.contains("主动"));
         assert!(desc.contains("正式"));
     }
 
@@ -374,6 +383,6 @@ mod tests {
         };
         let desc = traits.to_description();
         assert!(desc.contains("非常冷淡"));
-        assert!(desc.contains("非常沉默"));
+        assert!(desc.contains("非常简洁"));
     }
 }

@@ -65,8 +65,6 @@
 .desktop-permission-form { padding-block: var(--ui-space-3); }
 .desktop-permission-form > * + * { border-block-start: 0; margin-block-start: var(--ui-space-3); }
 .desktop-permission-field { display: grid; gap: var(--ui-space-1); }
-.desktop-permission-identity { display: grid; gap: var(--ui-space-2); min-width: 0; }
-.desktop-permission-identity { grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr)); }
 .desktop-permission-field :is(.ui-field-label, input) { min-width: 0; }
 
 .desktop-permission-options {

@@ -303,8 +303,9 @@ fn save_desktop_trusted_app_to_db(
 ) -> Result<TrustedDesktopApp, String> {
     let mut app = normalize_app(app)?;
     let now = chrono::Utc::now().timestamp();
-    let conn = db.lock().map_err(|e| e.to_string())?;
-    let existing: Option<(i64, String, i64)> = conn
+    let mut conn = db.lock().map_err(|e| e.to_string())?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let existing: Option<(i64, String, i64)> = tx
         .query_row(
             "SELECT created_at, executable_path, updated_at FROM desktop_trusted_apps WHERE id = ?1",
             params![app.id],
@@ -312,19 +313,20 @@ fn save_desktop_trusted_app_to_db(
         )
         .optional()
         .map_err(|e| e.to_string())?;
-    if existing
+    let path_changed = existing
         .as_ref()
-        .is_some_and(|(_, path, _)| path != &app.executable_path)
-        && app
-            .capabilities
-            .iter()
-            .any(|value| value == CAPABILITY_FILL || value == CAPABILITY_INTERACT)
+        .is_some_and(|(_, path, _)| path != &app.executable_path);
+    if path_changed
+        && app.capabilities.iter().any(|value| {
+            [CAPABILITY_DRAFT, CAPABILITY_FILL, CAPABILITY_INTERACT].contains(&value.as_str())
+        })
     {
         return Err(
-            "Revoke the fill or interact capability before changing the trusted executable path"
+            "Revoke the draft, fill or interact capability before changing the trusted executable path"
                 .to_string(),
         );
     }
+    let replaces_launch_target = path_changed || existing.is_none();
     app.updated_at = existing
         .as_ref()
         .map(|(_, _, previous)| next_app_revision(*previous, now))
@@ -332,7 +334,7 @@ fn save_desktop_trusted_app_to_db(
         .unwrap_or(now);
     app.created_at = existing.map(|(created_at, _, _)| created_at).unwrap_or(now);
     let capabilities = serde_json::to_string(&app.capabilities).map_err(|e| e.to_string())?;
-    conn.execute(
+    tx.execute(
         "INSERT INTO desktop_trusted_apps (id, display_name, executable_path, capabilities, draft_selector, enabled, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(id) DO UPDATE SET display_name = excluded.display_name, executable_path = excluded.executable_path,
@@ -344,6 +346,10 @@ fn save_desktop_trusted_app_to_db(
             "This executable is already trusted under another application ID".to_string()
         } else { e.to_string() }
     })?;
+    if replaces_launch_target {
+        crate::commands::message::cancel_pending_desktop_launches_in_tx(&tx, &app.id)?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(app)
 }
 
@@ -432,11 +438,12 @@ pub fn delete_desktop_trusted_app(
 
 pub fn delete_desktop_trusted_app_impl(state: &crate::AppState, id: &str) -> Result<(), String> {
     validate_identifier(id)?;
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    let mut conn = state.db.lock().map_err(|e| e.to_string())?;
     // Same DB -> preview order as preflight's final check + insertion: a
     // preview checked before deletion cannot be inserted after revocation.
     state.desktop_action_previews.revoke_for_app(id)?;
-    let changed = conn
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let changed = tx
         .execute(
             "DELETE FROM desktop_trusted_apps WHERE id = ?1",
             params![id],
@@ -445,6 +452,8 @@ pub fn delete_desktop_trusted_app_impl(state: &crate::AppState, id: &str) -> Res
     if changed == 0 {
         return Err("Trusted application not found".to_string());
     }
+    crate::commands::message::cancel_pending_desktop_launches_in_tx(&tx, id)?;
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -568,8 +577,8 @@ mod tests {
     }
 
     #[test]
-    fn changing_executable_cannot_carry_dynamic_control_authority() {
-        for capability in [CAPABILITY_FILL, CAPABILITY_INTERACT] {
+    fn changing_executable_cannot_carry_write_or_control_authority() {
+        for capability in [CAPABILITY_DRAFT, CAPABILITY_FILL, CAPABILITY_INTERACT] {
             let first = tempfile::Builder::new().suffix(".exe").tempfile().unwrap();
             let second = tempfile::Builder::new().suffix(".exe").tempfile().unwrap();
             let db = test_db();
@@ -580,7 +589,7 @@ mod tests {
                     display_name: "Editor".into(),
                     executable_path: first.path().to_string_lossy().into(),
                     capabilities: vec![capability.into()],
-                    draft_selector: None,
+                    draft_selector: (capability == CAPABILITY_DRAFT).then(|| "Old editor".into()),
                     enabled: true,
                     created_at: 0,
                     updated_at: 0,
@@ -590,7 +599,7 @@ mod tests {
             app.executable_path = second.path().to_string_lossy().into();
             assert!(save_desktop_trusted_app_to_db(&db, app.clone())
                 .unwrap_err()
-                .contains("Revoke the fill or interact capability"));
+                .contains("Revoke the draft, fill or interact capability"));
             assert_eq!(
                 get_trusted_desktop_app_from_db(&db, "editor")
                     .unwrap()
@@ -604,6 +613,7 @@ mod tests {
                 .capabilities
                 .iter()
                 .any(|value| value == capability));
+            assert!(replaced.draft_selector.is_none());
         }
     }
 

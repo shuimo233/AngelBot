@@ -33,6 +33,7 @@ const TOOL_LABELS: Record<string, string> = {
   web_search: '联网搜索',
   delegate_network_exploration: '联网委派',
   delegate_codex_change: '委派给 Codex',
+  get_delegation_status: '查询委派进展',
   remember_fact: '写入记忆',
   recall_memories: '查询记忆',
   update_memory: '更新记忆',

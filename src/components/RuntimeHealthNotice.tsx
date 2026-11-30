@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { getRuntimeHealth, type RuntimeHealth } from '$lib/commands/runtime-health';
 import { ConfirmDialog } from './common/ConfirmDialog';
@@ -6,9 +6,11 @@ import { ConfirmDialog } from './common/ConfirmDialog';
 export function RuntimeHealthPanel({
   health,
   onRestart,
+  compact = false,
 }: {
   health: RuntimeHealth;
   onRestart: () => void | Promise<void>;
+  compact?: boolean;
 }) {
   const [confirmRestart, setConfirmRestart] = useState(false);
   const [restarting, setRestarting] = useState(false);
@@ -43,13 +45,21 @@ export function RuntimeHealthPanel({
 
   return (
     <details
-      className={`runtime-health-notice ${health.status === 'degraded' ? 'is-warning' : 'is-notice'}`}
+      className={`runtime-health-notice ${health.status === 'degraded' ? 'is-warning' : 'is-notice'}${compact ? ' runtime-health-notice--compact' : ''}`}
       open={hasCriticalIssue || !!schedulerIssue || undefined}
+      onKeyDown={compact ? (event) => {
+        if (event.key !== 'Escape' || !event.currentTarget.open || confirmRestart) return;
+        event.preventDefault();
+        event.currentTarget.open = false;
+        event.currentTarget.querySelector('summary')?.focus();
+      } : undefined}
     >
-      <summary className="runtime-health-summary">
+      <summary className="runtime-health-summary" aria-label={compact ? `运行状态，${primaryIssue.title}` : undefined}>
         <span className="runtime-health-indicator" aria-hidden="true" />
-        <strong>{health.status === 'degraded' ? '部分能力受限' : '运行提示'}</strong>
-        <span>{primaryIssue.title}{health.issues.length > 1 ? `，另有 ${health.issues.length - 1} 项` : ''}</span>
+        {compact ? <strong>运行状态</strong> : <>
+          <strong>{health.status === 'degraded' ? '部分能力受限' : '运行提示'}</strong>
+          <span>{primaryIssue.title}{health.issues.length > 1 ? `，另有 ${health.issues.length - 1} 项` : ''}</span>
+        </>}
       </summary>
       <div className="runtime-health-details">
         <ul>
@@ -75,7 +85,7 @@ export function RuntimeHealthPanel({
   );
 }
 
-export function RuntimeHealthNotice() {
+export function RuntimeHealthNotice({ renderHeader }: { renderHeader?: (status?: ReactNode) => ReactNode } = {}) {
   const [health, setHealth] = useState<RuntimeHealth | null>(null);
   const [loadError, setLoadError] = useState(false);
   const [revision, setRevision] = useState(0);
@@ -92,8 +102,17 @@ export function RuntimeHealthNotice() {
     return () => { active = false; };
   }, [revision]);
 
+  const compact = !loadError && Boolean(renderHeader && health?.issues.length && health.issues.every(
+    (issue) => issue.severity !== 'critical' && (issue.code === 'delegation_disabled'
+      || issue.code === 'delegation_unavailable' || issue.code === 'semantic_memory_unavailable'),
+  ));
+  const notice = health && health.issues.length > 0
+    ? <RuntimeHealthPanel health={health} onRestart={() => relaunch()} compact={compact} /> : null;
+  const header = renderHeader?.(compact ? notice : undefined);
+
   if (loadError) {
     return (
+      <>{header}
       <aside className="runtime-health-notice is-warning" role="alert">
         <div className="runtime-health-summary">
           <span className="runtime-health-indicator" aria-hidden="true" />
@@ -104,9 +123,9 @@ export function RuntimeHealthNotice() {
           重新检查
         </button>
       </aside>
+      </>
     );
   }
 
-  if (!health || health.issues.length === 0) return null;
-  return <RuntimeHealthPanel health={health} onRestart={() => relaunch()} />;
+  return <>{header}{!compact && notice}</>;
 }

@@ -136,11 +136,14 @@ pub(super) async fn send_after_known_effect(
             now,
         })
         .unwrap();
-    let agent_config = ForegroundContextAssembler::load_config(state, &request).unwrap();
+    let agent_config =
+        ForegroundContextAssembler::load_config(state, &request, &request.content).unwrap();
     let mut resolved_model = ForegroundModelFactory::new(Some(app), state)
         .resolve(ForegroundModelRequest {
             session_id: &session_id,
             requested_thinking_effort: Some("low"),
+            model_override: None,
+            fast_mode: None,
             now,
         })
         .unwrap();

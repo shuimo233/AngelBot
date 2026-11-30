@@ -68,6 +68,7 @@ pub struct OpenAiResponsesProvider {
     credentials: Arc<dyn ModelCredentialSource>,
     max_tokens: u32,
     temperature: f64,
+    service_tier: Option<&'static str>,
     native_context_threshold: usize,
     foreground_websocket: Option<SessionSlot>,
     websocket_use_http: AtomicBool,
@@ -82,6 +83,11 @@ pub struct OpenAiResponsesProvider {
 }
 
 impl OpenAiResponsesProvider {
+    pub(super) fn with_service_tier(mut self, tier: Option<&'static str>) -> Self {
+        self.service_tier = tier;
+        self
+    }
+
     pub(super) fn with_foreground_websocket(mut self, slot: SessionSlot) -> Self {
         if self.auth_mode == ModelAuthMode::ChatgptPlan && self.endpoint.as_str() == PLAN_ENDPOINT {
             self.foreground_websocket = Some(slot);
@@ -135,15 +141,7 @@ impl OpenAiResponsesProvider {
             return Err("Responses 凭据引用与当前账号不匹配。".into());
         }
         let endpoint = responses_endpoint(&config.base_url, config.auth_mode)?;
-        let client = reqwest::Client::builder()
-            // Never forward bearer credentials to a redirect target.
-            .redirect(reqwest::redirect::Policy::none())
-            // Disable protocol-NACK retries; only the shared pre-connect gate
-            // may retry, never a whole model turn or a delivered request.
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(30))
-            .timeout(Duration::from_secs(600))
-            .build()
+        let client = transport::model_http_client(Duration::from_secs(600))
             .map_err(|_| "无法初始化 Responses 连接。".to_string())?;
         Ok(Self {
             client,
@@ -154,6 +152,7 @@ impl OpenAiResponsesProvider {
             credentials,
             max_tokens: config.max_tokens,
             temperature: config.temperature,
+            service_tier: None,
             native_context_threshold: (super::context_window_tokens(config)
                 .saturating_sub(config.max_tokens as usize)
                 .saturating_mul(70)
@@ -204,6 +203,9 @@ impl OpenAiResponsesProvider {
         });
         if !instructions.is_empty() {
             body["instructions"] = Value::String(instructions.join("\n\n"));
+        }
+        if let Some(tier) = self.service_tier {
+            body["service_tier"] = json!(tier);
         }
         #[cfg(test)]
         {
@@ -306,14 +308,11 @@ impl OpenAiResponsesProvider {
         let authorization = if self.auth_mode != ModelAuthMode::None {
             // Resolve on EVERY request. Refresh failures stop before inference;
             // this adapter neither retries inference nor changes billing mode.
-            let token = self.credentials.bearer_token().await.map_err(|_| {
-                LlmFailure::from(if self.auth_mode == ModelAuthMode::ChatgptPlan {
-                    "ChatGPT 登录凭据读取或刷新失败，请检查连接状态或重新登录；本次请求未发送。"
-                } else {
-                    "Responses API 凭据读取失败；本次请求未发送。"
-                })
-                .at_protocol_stage(LlmProtocolStage::LoadCredentials, None)
-            })?;
+            let token = self
+                .credentials
+                .bearer_token()
+                .await
+                .map_err(super::auth::credential_notice)?;
             if token.trim().is_empty() {
                 return Err(
                     LlmFailure::from("Responses 缺少有效登录凭据；本次请求未发送。")

@@ -18,6 +18,71 @@ use crate::agent::{
 
 const CHANGE_CONFIRMATION_TTL_SECS: i64 = 3600;
 
+struct DelegationStatusReader {
+    session_id: String,
+    db: std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>,
+}
+
+impl ToolHandler for DelegationStatusReader {
+    fn name(&self) -> &str {
+        "get_delegation_status"
+    }
+
+    fn execute(&self, args: &Value, _: &std::path::Path) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Query {
+            delegation_id: Option<String>,
+            executor: Option<String>,
+        }
+        let query = match serde_json::from_value::<Query>(args.clone()) {
+            Ok(q)
+                if q.delegation_id.as_deref().is_none_or(valid_id)
+                    && matches!(q.executor.as_deref(), None | Some("codex_cli" | "internal")) =>
+            {
+                q
+            }
+            _ => return ToolResult::error(self.name(), "Invalid delegation status query."),
+        };
+        let projection = match self.db.lock() {
+            Ok(conn) => crate::agent::supervision::delegation_activity_adapter::select_for_session(
+                &conn,
+                &self.session_id,
+                query.delegation_id.as_deref(),
+                query.executor.as_deref(),
+                5,
+            ),
+            Err(_) => return ToolResult::error(self.name(), "Delegation history is unavailable."),
+        };
+        let Ok(projection) = projection else {
+            return ToolResult::error(self.name(), "Delegation history is unavailable.");
+        };
+        let tasks: Vec<_> = projection.delegations.into_iter()
+            .map(|d| json!({"id":d.id,"executor":d.executor,"goal":d.goal,"status":d.status,
+                "stage":d.activity,"review":d.reviewer_status,"summary":d.summary,"updated_at":d.updated_at}))
+            .collect();
+        ToolResult::success(
+            self.name(),
+            json!({"tasks":tasks,"scope":"recent_in_current_session"}).to_string(),
+        )
+    }
+}
+
+pub(crate) fn register_status_reader(
+    registry: &mut ToolRegistry,
+    session_id: String,
+    db: std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>,
+) {
+    let handler = DelegationStatusReader { session_id, db };
+    registry.register(
+        Tool::new(handler.name(),
+            "Look up progress or results of delegated work in this conversation, including finished work. Optional exact delegation_id or executor. Returns the five most recently updated matches. A completed candidate may still need approval before it is applied.",
+            json!({"type":"object","additionalProperties":false,"properties":{"delegation_id":{"type":"string","minLength":1,"maxLength":128},"executor":{"type":"string","enum":["codex_cli","internal"]}}}))
+            .with_label("查询委派进展"),
+        std::sync::Arc::new(handler),
+    );
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DeliveryDecisionRequest {

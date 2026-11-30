@@ -1,5 +1,7 @@
 # Memory Bridge
 
+The [standalone repository](https://github.com/shuimo233/angelbot-memory-bridge) is the source for plugin development, current installation instructions and issues. This directory is the 0.4.0 snapshot used by AngelBot's local development marketplace and offline verification.
+
 Memory Bridge is a standalone local MCP server for source evidence, decisions,
 and task state. It keeps original events in SQLite and builds recall from
 versioned records that cite those events. Codex, Claude, and other stdio MCP

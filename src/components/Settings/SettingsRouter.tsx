@@ -21,6 +21,11 @@ interface SettingsRouterProps {
   activePage: SettingsPage;
   onNavigate: (page: SettingsPage) => void;
   apiSaveAction?: ReactNode;
+  apiSaveError?: string;
+  apiSaving?: boolean;
+  openCurrentConnection?: boolean;
+  onCurrentConnectionHandled?: () => void;
+  onApiEditorClosed?: () => void;
 }
 
 export const settingsRegistry: SettingsRegistry = {
@@ -82,7 +87,8 @@ function SettingsPageFrame({ title, navigation, children }: {
   </>;
 }
 
-export function SettingsRouter({ activePage, onNavigate, apiSaveAction }: SettingsRouterProps) {
+export function SettingsRouter({ activePage, onNavigate, apiSaveAction, apiSaveError, apiSaving, openCurrentConnection,
+  onCurrentConnectionHandled, onApiEditorClosed }: SettingsRouterProps) {
   const page = settingsRegistry.pages[activePage];
   const PageComponent = page?.component;
 
@@ -96,7 +102,9 @@ export function SettingsRouter({ activePage, onNavigate, apiSaveAction }: Settin
           )} />
         ) : (
           <SettingsPageFrame title={page?.title}>
-            {activePage === 'api' && PageComponent === ApiSettings ? <ApiSettings saveAction={apiSaveAction} />
+            {activePage === 'api' && PageComponent === ApiSettings ? <ApiSettings saveAction={apiSaveAction} saveError={apiSaveError}
+              saving={apiSaving} openCurrentConnection={openCurrentConnection} onCurrentConnectionHandled={onCurrentConnectionHandled}
+              onEditorClosed={onApiEditorClosed} />
               : PageComponent ? <PageComponent /> : <p className="settings-page-not-found">找不到此设置页面</p>}
           </SettingsPageFrame>
         )}

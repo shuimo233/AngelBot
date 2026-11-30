@@ -428,6 +428,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn file_edit_uses_the_current_permission_and_working_directory() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        let approved_path = root.join("weekly.md");
+        let outside_path = fixture.path().join("private.md");
+        std::fs::write(&outside_path, "original").unwrap();
+
+        for (permission, path, expected) in [
+            ("workspace_auto", "weekly.md", "updated"),
+            ("full_access", "weekly.md", "updated"),
+            ("ask", "weekly.md", "original"),
+            ("workspace_auto", "../private.md", "original"),
+        ] {
+            std::fs::write(&approved_path, "original").unwrap();
+            let calls = vec![crate::llm::ToolCall {
+                id: "update-report".into(),
+                name: "edit_file".into(),
+                arguments: serde_json::json!({
+                    "path": path, "old_string": "original", "new_string": "updated",
+                }),
+            }];
+            let mut registry = crate::agent::ToolRegistry::new();
+            crate::agent::handlers::register_workspace_file_handlers(&mut registry);
+            let runner = AgentRunner::with_registry(
+                Box::new(FileBatchProvider {
+                    calls,
+                    requests: Arc::new(Mutex::new(Vec::new())),
+                }),
+                AgentConfig {
+                    work_dir: Some(root.clone()),
+                    ..Default::default()
+                },
+                registry,
+            )
+            .with_execution_permission(permission.into());
+            let outcome = runner.run_slice("修订这份周报", &[]).await;
+            match outcome {
+                AgentSliceOutcome::AwaitingConfirmation(AgentResponse::TextWithToolCalls {
+                    steps,
+                    ..
+                }) => {
+                    assert_eq!(permission, "ask");
+                    assert_eq!(steps[0].confirmation_status.as_deref(), Some("pending"));
+                }
+                AgentSliceOutcome::Completed(AgentResponse::TextWithToolCalls {
+                    steps, ..
+                }) => {
+                    assert_ne!(permission, "ask");
+                    assert_eq!(path, "weekly.md");
+                    assert!(steps[0].success);
+                }
+                AgentSliceOutcome::NeedsAttention(AgentResponse::TextWithToolCalls {
+                    steps,
+                    ..
+                }) => {
+                    assert_eq!(path, "../private.md");
+                    assert!(!steps[0].success);
+                    assert!(steps[0].output.contains("escapes the work directory"));
+                }
+                other => panic!("unexpected edit outcome for {permission}/{path}: {other:?}"),
+            }
+            assert_eq!(std::fs::read_to_string(&approved_path).unwrap(), expected);
+            assert_eq!(std::fs::read_to_string(&outside_path).unwrap(), "original");
+        }
+    }
+
+    #[tokio::test]
     async fn later_write_in_same_batch_requires_approval_after_expiry_or_downgrade() {
         use crate::agent::lifecycle::{
             AfterToolCallContext, AfterToolCallResult, ToolLifecycleHook,

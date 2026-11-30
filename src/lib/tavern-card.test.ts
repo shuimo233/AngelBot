@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { appendTavernNotes, applyTavernCard, cardDescription, exportTavernCard, parseTavernCard, parseTavernCardFile, parseTavernCardPng, readTavernBook } from './tavern-card';
+import type { Persona } from '$types';
+import { appendTavernNotes, applyTavernCard, cardDescription, exportTavernCard, getPersonalityCardFields, parseTavernCard, parseTavernCardFile, parseTavernCardPng, personalityCardForModel, readTavernBook, updatePersonalityCardFields } from './tavern-card';
 
 const v2 = {
   spec: 'chara_card_v2', spec_version: '2.0', data: {
@@ -52,6 +53,44 @@ function cardPng(metadata: { keyword: string; payload: string }[]): ArrayBuffer 
 }
 
 describe('TavernCard compatibility', () => {
+  const localProfile: Persona = {
+    name: '林', avatar: '', bio: '先听我说完。', greeting: '', languageStyle: 'casual',
+    personality: 'balanced', tone: 'friendly', responseFormats: ['text'], keywords: [], speechBubble: 'default',
+  };
+  const reopen = (profile: Persona) => ({ ...localProfile, ...applyTavernCard(parseTavernCard(exportTavernCard(profile))) });
+
+  it('keeps legacy habits in their original export field and migrates them when editing a card', () => {
+    const original = { roleBackground: '', interactionHabits: localProfile.bio, dialogueExamples: '' };
+    expect(getPersonalityCardFields(localProfile)).toEqual(original);
+    expect(exportTavernCard(localProfile)).toMatchObject({ data: { description: localProfile.bio } });
+    expect(getPersonalityCardFields(reopen(localProfile))).toEqual(original);
+    const patch = { roleBackground: '图书管理员', dialogueExamples: '我说累了，你说休息一会。' };
+    const edited = { ...localProfile, ...updatePersonalityCardFields(localProfile, patch) };
+    expect(exportTavernCard(edited)).toMatchObject({ data: {
+      description: patch.roleBackground, personality: localProfile.bio, mes_example: patch.dialogueExamples,
+    } });
+    const reimported = reopen(edited);
+    expect(getPersonalityCardFields(reimported)).toEqual({ ...original, ...patch });
+    const revised = { ...reimported, ...updatePersonalityCardFields(reimported, { interactionHabits: '允许沉默。' }) };
+    expect(personalityCardForModel(revised).roleBackground).not.toContain(localProfile.bio);
+    expect(exportTavernCard(revised)).toMatchObject({ data: { personality: '允许沉默。' } });
+  });
+
+  it('projects imported personality and revised habits without retaining the Tavern scenario', () => {
+    const source = { ...localProfile, ...applyTavernCard(parseTavernCard(v2)) };
+    const edited = { ...source, ...updatePersonalityCardFields(source, { interactionHabits: '轻松一点。', dialogueExamples: '' }) };
+    const reopened = reopen(edited);
+    const projected = personalityCardForModel(reopened);
+    expect(projected).toMatchObject({ interactionHabits: '轻松一点。', dialogueExamples: '', traits: { tone: -2 } });
+    expect(projected.roleBackground).toContain(v2.data.personality);
+    expect(JSON.stringify(projected)).not.toContain(v2.data.scenario);
+    expect(JSON.stringify(projected)).not.toMatch(/Stay in character|Preserved lore|Keep answers concise|<START>/);
+    expect(source.characterCard?.mesExample).toBe(v2.data.mes_example);
+    expect(exportTavernCard(reopened)).toMatchObject({ data: { ...v2.data, scenario: '', mes_example: '', extensions: {
+      source: 'test', angelbot_interaction_habits: '轻松一点。',
+    } } });
+  });
+
   it('previews native book text without executing its conditions or automatically applying it', () => {
     const book = { name: '资料', entries: [
       { keys: ['/regex/i'], content: '虚构图书馆资料', use_regex: true, extensions: { probability: 50 } },
@@ -78,10 +117,12 @@ describe('TavernCard compatibility', () => {
     expect(appendTavernNotes('x'.repeat(4096), [])).toHaveLength(4096);
   });
 
-  it('maps a V2 card without dropping its roleplay fields', () => {
+  it('imports the V2 character and discards its scenario from both stored representations', () => {
     const card = parseTavernCard(v2);
     expect(applyTavernCard(card)).toMatchObject({ name: 'Mira', bio: 'A patient archivist.', greeting: 'Welcome back.' });
-    expect(cardDescription(card)).toContain('A quiet library.');
+    expect(card.card).not.toHaveProperty('scenario');
+    expect(card.card.rawData).not.toHaveProperty('scenario');
+    expect(v2.data.scenario).toBe('A quiet library.');
     expect(cardDescription(card)).toContain('A patient archivist.');
     expect(cardDescription(card)).toContain('Thoughtful and warm.');
   });
@@ -139,7 +180,8 @@ describe('TavernCard compatibility', () => {
     const parsed = parseTavernCardPng(cardPng(metadata));
     expect(parsed).toMatchObject({ name: '弥生 V3', description: '{{char}} 是温柔的助手。🌙', card: { specVersion: '3.0' } });
     expect(parsed.avatar).toBeUndefined();
-    expect(parsed.card.rawData).toEqual(v3.data);
+    expect({ ...parsed.card.rawData, scenario: '' }).toEqual({ ...v3.data, scenario: '' });
+    expect(parsed.card.rawData).not.toHaveProperty('scenario');
   });
 
   it('uses the same V3 JSON parser for chara metadata, preserves extras on reopen/export and excludes non-text runtime fields', () => {
@@ -147,8 +189,8 @@ describe('TavernCard compatibility', () => {
     expect(parsed.card.specVersion).toBe('3.0');
     const profile = JSON.parse(JSON.stringify(applyTavernCard(parsed)));
     const exported = exportTavernCard(profile);
-    expect(exported).toMatchObject({ spec: 'chara_card_v3', spec_version: '3.0', data: v3.data });
-    expect(parseTavernCard(exported).card.rawData).toEqual(v3.data);
+    expect(exported).toMatchObject({ spec: 'chara_card_v3', spec_version: '3.0', data: { ...v3.data, scenario: '' } });
+    expect(parseTavernCard(exported).card.rawData).toEqual(parsed.card.rawData);
     expect(cardDescription(parsed)).not.toContain(v3.data.system_prompt);
     expect(cardDescription(parsed)).not.toContain(v3.data.post_history_instructions);
     expect(readTavernBook(parsed.card)).toMatchObject({ totalEntries: 2, omittedEntries: 0 });

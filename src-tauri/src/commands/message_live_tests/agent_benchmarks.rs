@@ -466,7 +466,7 @@ fn configured_cache_append_chain() {
         };
     let websocket = std::env::var("ANGELBOT_CACHE_APPEND_CHAIN_WS").as_deref() == Ok("1");
     let provider = if websocket {
-        crate::llm::create_foreground_provider_for_app(&config, Some(app.handle()))
+        crate::llm::create_foreground_provider_for_app(&config, Some(app.handle()), None)
             .expect("configured Plan WebSocket probe")
     } else {
         crate::llm::create_provider_for_app(&config, Some(app.handle())).unwrap()

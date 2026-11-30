@@ -13,19 +13,21 @@
  */
 "use client";
 
-import { useRef, useState, useCallback, useEffect, forwardRef, useImperativeHandle, type ReactNode } from 'react';
+import { useRef, useState, useCallback, useEffect, useId, forwardRef, useImperativeHandle, type ReactNode } from 'react';
 import { useThinkingEffortStore, type ThinkingEffort } from '$stores/thinkingEffort';
+import { resolveConversationModelOptions, useConversationModelOptionsStore, type ConversationModelChoice } from '$stores/conversationModelOptions';
 import { useSettingsStore } from '$stores/settings';
 import { useAppearanceStore } from '$stores/appearance';
 import { usePreferencesStore } from '$stores/preferences';
 import { getModelConfigReadiness, openModelSettings } from '$lib/model-config';
-import { getThinkingChoices, resolveThinkingEffort } from '$lib/modelCapabilities';
-import type { AgentExecutionPermission } from '$lib/commands/settings';
+import { getThinkingChoices, modelConnectionIdentity, modelSpeedChoice, MODEL_SPEED_CHOICES, THINKING_LABELS } from '$lib/modelCapabilities';
+import { chatgptPlanModels, type AgentExecutionPermission } from '$lib/commands/settings';
 import { EXECUTION_PERMISSION_OPTIONS } from '$lib/execution-permission-copy';
 import { useExecutionPermissionStore } from '$stores/executionPermission';
 import type { TextAttachment } from '$types';
 import { loadTextAttachments, TEXT_ATTACHMENT_ACCEPT, validateTextAttachments } from '$lib/text-attachments';
 import { TextAttachmentDetails } from '../TextAttachmentDetails';
+import { Select } from '../../ui';
 import './ComposerInput.css';
 
 // ── Icons ───────────────────────────────────────────────────────────────────────
@@ -74,17 +76,40 @@ export interface ComposerInputHandle {
 /** Message admission only; acceptance does not imply task completion. */
 export type ComposerSendResult = 'accepted' | 'not_sent' | 'unknown';
 
+export interface ComposerRouteProject {
+  id: string;
+  name: string;
+  activeSessionId: string;
+}
+
+export interface ComposerRouteDecision {
+  message: string;
+  projects: ComposerRouteProject[];
+  isCurrent: () => boolean;
+}
+
+type PendingRouteDecision = {
+  decision: ComposerRouteDecision;
+  generation: number;
+  inputRevision: number;
+  attachmentRevision: number;
+};
+
 export interface ComposerInputProps {
   /** Text input value */
   value: string;
   onChange: (value: string) => void;
-  onSend: (message: string, files?: TextAttachment[]) => ComposerSendResult | Promise<ComposerSendResult>;
+  onSend: (message: string, files?: TextAttachment[], project?: ComposerRouteProject | null) =>
+    ComposerSendResult | ComposerRouteDecision | Promise<ComposerSendResult | ComposerRouteDecision>;
   runControls?: ReactNode;
+  idleContent?: ReactNode;
+  onCancelRouting?: () => void;
   stopPending?: boolean;
   onSteer?: (message: string) => void | Promise<void>;
   onFollowUp?: (message: string) => void | Promise<void>;
   /** Attachments never cross a session or workspace switch except explicit routing. */
   scopeKey?: string;
+  sessionId?: string;
   /** Agent is currently running */
   isStreaming: boolean;
   soundEnabled: boolean;
@@ -112,6 +137,7 @@ function EnvironmentChoiceGroup<T extends string>({
   onSelect,
   disabled,
   describeOptions = false,
+  scope,
 }: {
   label: string;
   value: T | null;
@@ -119,10 +145,11 @@ function EnvironmentChoiceGroup<T extends string>({
   onSelect: (value: T) => void;
   disabled?: boolean;
   describeOptions?: boolean;
+  scope?: string;
 }) {
   return (
     <div className="environment-panel-group" role="group" aria-label={label}>
-      <div className="environment-panel-label">{label}</div>
+      <div className="environment-panel-label">{scope ? `${label} · ${scope}` : label}</div>
       <div className={`environment-panel-choices${describeOptions ? ' environment-panel-choices--described' : ''}`}>
         {options.map((option) => (
           <button
@@ -153,6 +180,8 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
     onChange,
     onSend,
     runControls,
+    idleContent,
+    onCancelRouting,
     stopPending = false,
     onSteer,
     onFollowUp,
@@ -162,19 +191,32 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
     disabled,
     sendDisabled = false,
     scopeKey = '',
+    sessionId,
   }, ref) {
 
-    const { effort, legacyEffort, setEffort } = useThinkingEffortStore();
+    const { effort, legacyEffort } = useThinkingEffortStore();
     const apiConfig = useSettingsStore((state) => state.activeApiConfig);
-    const appliedEffort = resolveThinkingEffort(apiConfig, effort, legacyEffort);
+    const modelReady = useSettingsStore((state) =>
+      getModelConfigReadiness(state.activeApiConfig, state.apiConfigLoaded, state.apiConfigLoadError).kind === 'ready');
+    const defaultFastMode = useConversationModelOptionsStore((state) => state.defaultFastMode);
+    const sessionOptions = useConversationModelOptionsStore((state) => sessionId ? state.conversations[sessionId] : undefined);
+    const setConversationOptions = useConversationModelOptionsStore((state) => state.setConversationOptions);
+    const connectionIdentity = modelConnectionIdentity(apiConfig);
+    const modelOptions = resolveConversationModelOptions(apiConfig, sessionOptions, { effort, legacyEffort, fastMode: defaultFastMode });
+    const defaultModelOptions = resolveConversationModelOptions(modelOptions.effectiveConfig, undefined, { effort, legacyEffort, fastMode: defaultFastMode });
+    const canChooseModel = Boolean(sessionId && apiConfig.authMode === 'chatgpt_plan' && apiConfig.planEnabled && apiConfig.credentialRef);
+    const [catalog, setCatalog] = useState<{ connection: string; models: ConversationModelChoice[]; failed: boolean } | null>(null);
+    const currentCatalog = catalog?.connection === connectionIdentity ? catalog : null;
     const chatFontSize = useAppearanceStore((state) => state.chatFontSize);
     const chatFontFamily = useAppearanceStore((state) => state.chatFontFamily);
     const attachmentReaderEnabled = usePreferencesStore((state) => state.preferences.habits.useLongTermMemory ?? true);
 
     const textareaRef = useRef<HTMLTextAreaElement>(null);
+    const routeMessageId = useId();
     const fileInputRef = useRef<HTMLInputElement>(null);
     const scopeRef = useRef({ key: scopeKey, generation: 0 });
     const filesRef = useRef<TextAttachment[]>([]);
+    const attachmentRevisionRef = useRef(0);
     const readsRef = useRef(0);
     const sendingRef = useRef(false);
     const runSubmission = useRef<object | null>(null);
@@ -183,11 +225,18 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
     const mountedRef = useRef(true);
     const valueRef = useRef(value);
     const valueRevisionRef = useRef(0);
+    const pendingRouteRef = useRef<PendingRouteDecision | null>(null);
+    const [pendingRoute, setPendingRoute] = useState<PendingRouteDecision | null>(null);
+    const updatePendingRoute = useCallback((next: PendingRouteDecision | null) => {
+      pendingRouteRef.current = next;
+      setPendingRoute(next);
+    }, []);
     if (valueRef.current !== value) valueRevisionRef.current++;
     valueRef.current = value;
     if (scopeRef.current.key !== scopeKey) {
       scopeRef.current = { key: scopeKey, generation: scopeRef.current.generation + 1 };
       filesRef.current = [];
+      pendingRouteRef.current = null;
       readsRef.current = 0;
       sendingRef.current = false;
       runSubmission.current = null;
@@ -198,6 +247,12 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
     const attachedFiles = fileDraft.generation === generation ? fileDraft.files : [];
     const hasReferenceAttachments = attachedFiles.some((file) => file.referenceOnly);
     const hasInlineAttachments = attachedFiles.some((file) => !file.referenceOnly);
+    const attachmentSendNote = [
+      hasInlineAttachments && '普通附件的文字随消息发给模型。',
+      hasReferenceAttachments && (attachmentReaderEnabled
+        ? '按需附件仅在模型读取时发送正文。'
+        : '长期记忆已关闭。按需附件只提供引用，模型无法读取正文。'),
+    ].filter(Boolean).join(' ');
     const status = fileStatus.generation === generation ? fileStatus : { reading: false, sending: false, error: '' };
     const executionPermission = useExecutionPermissionStore((state) => state.permission);
     const permissionLoading = useExecutionPermissionStore((state) => state.loading);
@@ -212,6 +267,17 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
     const [environmentOpen, setEnvironmentOpen] = useState(false);
     const environmentRef = useRef<HTMLDivElement>(null);
     const environmentTriggerRef = useRef<HTMLButtonElement>(null);
+
+    useEffect(() => {
+      if (!environmentOpen || !canChooseModel || currentCatalog) return;
+      let active = true;
+      void chatgptPlanModels().then((models) => {
+        if (active) setCatalog({ connection: connectionIdentity, failed: false, models: models.map(model => ({
+          id: model.id, name: model.name, reasoning: model.reasoning, fastModeSupported: model.fast_mode_supported,
+        })) });
+      }).catch(() => { if (active) setCatalog({ connection: connectionIdentity, failed: true, models: [] }); });
+      return () => { active = false; };
+    }, [canChooseModel, connectionIdentity, currentCatalog, environmentOpen]);
 
     useEffect(() => {
       setEnvironmentOpen(false);
@@ -264,6 +330,7 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
         if (!current()) return;
         const combined = [...filesRef.current, ...loaded];
         validateTextAttachments(combined);
+        attachmentRevisionRef.current++;
         filesRef.current = combined;
         setFileDraft({ generation: readGeneration, files: combined });
       } catch (error) {
@@ -292,12 +359,14 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
     }, []);
 
     const removeFile = (file: TextAttachment) => {
+      attachmentRevisionRef.current++;
       filesRef.current = filesRef.current.filter((candidate) => candidate !== file);
       setFileDraft({ generation, files: filesRef.current });
     };
 
     const setAttachmentReferenceOnly = (file: TextAttachment, referenceOnly: boolean) => {
       if (referenceOnly && !attachmentReaderEnabled) return;
+      attachmentRevisionRef.current++;
       filesRef.current = filesRef.current.map((candidate) => {
         if (candidate !== file) return candidate;
         const next = { ...candidate };
@@ -344,6 +413,21 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
 
     // ── Send ────────────────────────────────────────────────────────────────
 
+    const isCurrentRoute = useCallback((pending: PendingRouteDecision | null): pending is PendingRouteDecision =>
+      pending !== null && pending === pendingRouteRef.current
+      && pending.generation === scopeRef.current.generation && pending.inputRevision === valueRevisionRef.current
+      && pending.attachmentRevision === attachmentRevisionRef.current && pending.decision.isCurrent(), []);
+    const currentRoute = isCurrentRoute(pendingRoute) ? pendingRoute : null;
+    const focusDraft = () => {
+      const scope = scopeRef.current.generation;
+      requestAnimationFrame(() => {
+        if (scopeRef.current.generation === scope) textareaRef.current?.focus({ preventScroll: true });
+      });
+    };
+    const returnToDraft = () => {
+      updatePendingRoute(null);
+      focusDraft();
+    };
     const runPending = runFeedback.generation === generation && runFeedback.pending;
     const canSend = Boolean(value.trim() || attachedFiles.length > 0) && !isStreaming && !disabled && !sendDisabled && !status.reading && !status.sending && !runPending;
     const hasRunMessageActions = Boolean(onSteer || onFollowUp);
@@ -352,7 +436,8 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
     const runPlaceholder = runMode === 'queue' ? '排到下一轮…' : '补充本轮指令…';
     const canSubmitRunText = Boolean(value.trim()) && attachedFiles.length === 0 && !status.reading && !disabled && !sendDisabled && !runPending;
 
-    const handleSend = useCallback(async () => {
+    const handleSend = useCallback(async (selection?: { pending: PendingRouteDecision; project: ComposerRouteProject | null }) => {
+      if (selection ? !isCurrentRoute(selection.pending) : isCurrentRoute(pendingRouteRef.current)) return;
       const msg = value.trim();
       const submittedFiles = filesRef.current;
       if ((!msg && submittedFiles.length === 0) || isStreaming || disabled || sendDisabled || readsRef.current || sendingRef.current || runSubmission.current) return;
@@ -368,19 +453,27 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
       const unconfirmedSendNotice = `消息未确认送达，${retainedDraftNotice}请先核对会话记录。`;
       const sendGeneration = scopeRef.current.generation;
       const submittedRevision = valueRevisionRef.current;
+      const attachmentRevision = attachmentRevisionRef.current;
       sendingRef.current = true;
+      updatePendingRoute(null);
       // Retain the submitted snapshots in this closure for failed admission,
       // but do not treat them as the next draft or block text-only steering.
       filesRef.current = filesRef.current.filter((file) => !submittedFiles.includes(file));
       setFileDraft({ generation: sendGeneration, files: filesRef.current });
       setFileStatus({ generation: sendGeneration, reading: false, sending: true, error: '' });
       try {
-        const result = await onSend(msg, submittedFiles.length ? submittedFiles : undefined);
+        const files = submittedFiles.length ? submittedFiles : undefined;
+        const result = selection ? await onSend(msg, files, selection.project) : await onSend(msg, files);
         if (!mountedRef.current || scopeRef.current.generation !== sendGeneration) return;
         if (result !== 'accepted') {
           const restored = restoreFiles(submittedFiles);
+          const routesAvailable = typeof result === 'object' && restored
+            && submittedRevision === valueRevisionRef.current && attachmentRevision === attachmentRevisionRef.current
+            && result.isCurrent();
+          if (routesAvailable) updatePendingRoute({ decision: result, generation: sendGeneration,
+            inputRevision: submittedRevision, attachmentRevision });
           if (restored) setFileStatus({ generation: sendGeneration, reading: readsRef.current > 0, sending: false,
-            error: result === 'not_sent' ? `消息尚未发送，${retainedDraftNotice}` : unconfirmedSendNotice });
+            error: routesAvailable ? '' : result === 'unknown' ? unconfirmedSendNotice : `消息尚未发送，${retainedDraftNotice}` });
         } else {
           if (valueRevisionRef.current === submittedRevision && valueRef.current.trim() === msg) onChange('');
         }
@@ -402,7 +495,7 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
           textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 220)}px`;
         }
       });
-    }, [value, isStreaming, disabled, sendDisabled, onSend, onChange, restoreFiles]);
+    }, [value, isStreaming, disabled, sendDisabled, onSend, onChange, restoreFiles, isCurrentRoute, updatePendingRoute]);
 
     const submitRunText = async (mode: 'queue' | 'steer') => {
       const submit = mode === 'queue' ? onFollowUp : onSteer;
@@ -491,12 +584,13 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
             <div className="composer-files-strip" aria-label="待发送文本附件">
               {attachedFiles.map((file, index) => (
                 <div key={index} className="composer-file-chip">
-                  <TextAttachmentDetails file={file} />
+                  <TextAttachmentDetails file={file} draft />
                   <label className="composer-file-mode" title={attachmentReaderEnabled
                     ? '模型需要时再读取附件正文'
                     : '读取附件正文需要开启长期记忆'}>
                     <input type="checkbox" checked={file.referenceOnly === true}
                       aria-label={`按需读取 ${file.name}`}
+                      aria-description={attachmentReaderEnabled ? '勾选后，正文仅在模型读取时发送。' : '读取正文需要开启长期记忆。'}
                       disabled={disabled || status.sending || (!attachmentReaderEnabled && !file.referenceOnly)}
                       onChange={(event) => setAttachmentReferenceOnly(file, event.currentTarget.checked)} />
                     按需读取
@@ -506,18 +600,10 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
               ))}
             </div>
           )}
-          {(attachedFiles.length > 0 || status.reading) && <div className="composer-attachment-note">
-            {status.reading ? '正在读取文件文字… ' : ''}点击文件名可核对文字。
-            {hasInlineAttachments && '普通附件发送后内容将交给当前配置的模型。'}
-            {hasReferenceAttachments && (attachmentReaderEnabled
-              ? '按需附件的正文会在模型读取时发送。'
-              : '长期记忆已关闭。按需附件只提供引用，模型无法读取正文。')}
-            附件是只读快照，不授予原文件访问或修改权限。
-            {attachedFiles.some((file) => file.name.toLowerCase().endsWith('.docx')) && ' DOCX 只读取正文和表格文字，不含图片、页眉页脚或版式；复杂域与修订暂不支持。'}
-            {attachedFiles.some((file) => file.name.toLowerCase().endsWith('.xlsx')) && ' XLSX 读取保存的原始单元格值，不按日期、百分比或货币格式换算，不含图表或样式；公式及隐藏内容暂不支持。'}
-            {attachedFiles.some((file) => file.name.toLowerCase().endsWith('.pdf')) && ' PDF 按页提取文字，扫描件需先 OCR。'}
+          {status.reading && <div className="composer-attachment-note" role="status">正在读取文件文字…</div>}
+          {attachedFiles.length > 0 && <div className="composer-attachment-note">
+            {isStreaming && '附件已暂存，本轮结束后可发送。'}{attachmentSendNote}
           </div>}
-          {isStreaming && (attachedFiles.length > 0 || status.reading) && <div className="composer-attachment-note">附件已暂存，可在本轮结束后发送。</div>}
           {status.error && <div role="alert" className="composer-attachment-error">{status.error}</div>}
           {runFeedback.generation === generation && runFeedback.error && <div role="alert" className="composer-attachment-error">{runFeedback.error}</div>}
           <textarea
@@ -544,6 +630,21 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
             disabled={disabled}
           />
 
+          {!isStreaming && (currentRoute || onCancelRouting) && (
+            <section className="workspace-route-choice" role="group" aria-labelledby={routeMessageId}>
+              <span id={routeMessageId} role="status">{currentRoute
+                ? `${currentRoute.decision.message} 尚未发送。` : '正在确认项目归属，尚未发送。'}</span>
+              <div className="workspace-route-choice__actions">
+                {currentRoute ? <>
+                  <button type="button" disabled={!canSend} onClick={() => { void handleSend({ pending: currentRoute, project: null }); }}>在日常中发送</button>
+                  {currentRoute.decision.projects.map(project => <button type="button" key={project.id} disabled={!canSend}
+                    onClick={() => { void handleSend({ pending: currentRoute, project }); }}>发到 {project.name}</button>)}
+                  <button type="button" onClick={returnToDraft}>返回编辑</button>
+                </> : <button type="button" onClick={() => { onCancelRouting?.(); focusDraft(); }}>取消判断</button>}
+              </div>
+            </section>
+          )}
+
           <div className="composer-toolbar-row">
             <div className="env-options-row">
               <button
@@ -552,7 +653,7 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
                 onClick={() => fileInputRef.current?.click()}
                 disabled={disabled}
                 aria-label="添加文本附件"
-                title="添加文本、DOCX 或 XLSX（文档原文件最多 4 MiB；文字每个 16 KiB、合计 32 KiB，最多 4 个）"
+                title="添加文本、DOCX、XLSX 或 PDF（文档原文件最多 4 MiB；文字每个 16 KiB、合计 32 KiB，最多 4 个）"
               >
                 <AttachIcon />
               </button>
@@ -583,7 +684,33 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
 
                   {environmentOpen && (
                     <div id="composer-environment-panel" className="environment-panel">
-                      <button
+                      {canChooseModel ? (
+                        <div className="environment-panel-group">
+                          <div className="environment-panel-heading-row">
+                            <label htmlFor="composer-session-model" className="environment-panel-label">会话模型</label>
+                            <button type="button" className="environment-panel-text-button" onClick={() => {
+                              setEnvironmentOpen(false);
+                              openModelSettings();
+                            }}>模型设置</button>
+                          </div>
+                          <Select id="composer-session-model" value={modelOptions.model?.id ?? ''}
+                            disabled={disabled || !currentCatalog?.models.length}
+                            onChange={(event) => sessionId && setConversationOptions(sessionId, connectionIdentity, {
+                              model: currentCatalog?.models.find((model) => model.id === event.target.value),
+                            })}>
+                            <option value="">沿用默认 · {apiConfig.model}</option>
+                            {modelOptions.model && !currentCatalog?.models.some((model) => model.id === modelOptions.model?.id)
+                              && <option value={modelOptions.model.id}>{modelOptions.model.name}</option>}
+                            {currentCatalog?.models.filter((model) => model.id !== apiConfig.model).map((model) => (
+                              <option value={model.id} key={model.id}>{model.name}</option>
+                            ))}
+                          </Select>
+                          {!currentCatalog && <small className="environment-panel-status" role="status">正在读取账号模型…</small>}
+                          {currentCatalog?.failed && <small className="environment-panel-status" role="alert">
+                            无法读取账号模型。 <button type="button" onClick={() => setCatalog(null)}>重试</button>
+                          </small>}
+                        </div>
+                      ) : <button
                         type="button"
                         className="environment-panel-model"
                         onClick={() => {
@@ -596,19 +723,30 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
                           <strong>{apiConfig.model || '尚未配置'}</strong>
                         </span>
                         <span className="environment-panel-link">更改</span>
-                      </button>
-                      {appliedEffort ? (
-                        <EnvironmentChoiceGroup<ThinkingEffort>
+                      </button>}
+                      {sessionId && modelOptions.thinkingEffort ? (
+                        <EnvironmentChoiceGroup<ThinkingEffort | 'inherit'>
                           label="思考强度"
-                          value={appliedEffort}
-                          options={getThinkingChoices(apiConfig)}
-                          onSelect={setEffort}
+                          value={modelOptions.effortOverride ?? 'inherit'}
+                          options={[{ value: 'inherit', label: defaultModelOptions.thinkingEffort
+                            ? `默认 · ${THINKING_LABELS[defaultModelOptions.thinkingEffort]}` : '沿用默认' }, ...getThinkingChoices(modelOptions.effectiveConfig)]}
+                          onSelect={(next) => setConversationOptions(sessionId, connectionIdentity, { thinkingEffort: next === 'inherit' ? undefined : next })}
                           disabled={disabled}
                         />
-                      ) : !apiConfig.reasoning?.notice && <div className="environment-panel-status">当前模型没有可调的思考强度。</div>}
-                      {apiConfig.reasoning?.notice && <div className="environment-panel-status">{apiConfig.reasoning.notice}</div>}
+                      ) : !modelOptions.effectiveConfig.reasoning?.notice && <div className="environment-panel-status">当前模型没有可调的思考强度。</div>}
+                      {modelOptions.effectiveConfig.reasoning?.notice && <div className="environment-panel-status">{modelOptions.effectiveConfig.reasoning.notice}</div>}
+                      {sessionId && modelOptions.effectiveConfig.fastModeSupported === true && (
+                        <EnvironmentChoiceGroup
+                          label="快速模式"
+                          value={modelSpeedChoice(modelOptions.fastOverride)}
+                          options={[{ value: 'inherit', label: defaultFastMode === undefined ? '沿用默认' : defaultFastMode ? '默认 · 快速' : '默认 · 标准' }, ...MODEL_SPEED_CHOICES]}
+                          onSelect={(next) => setConversationOptions(sessionId, connectionIdentity, { fastMode: next === 'inherit' ? undefined : next === 'fast' })}
+                          disabled={disabled}
+                        />
+                      )}
                       <EnvironmentChoiceGroup<AgentExecutionPermission>
                         label="执行权限"
+                        scope="全局"
                         value={executionPermission}
                         options={EXECUTION_PERMISSION_OPTIONS}
                         onSelect={(next) => void changeExecutionPermission(next)}
@@ -658,8 +796,8 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
                 <button
                   type="button"
                   className="composer-submit"
-                  disabled={!canSend}
-                  onClick={handleSend}
+                  disabled={!canSend || Boolean(currentRoute)}
+                  onClick={() => { void handleSend(); }}
                   title="发送"
                 >
                   <SendIcon />
@@ -668,6 +806,8 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
             </div>
           </div>
         </div>
+        {idleContent && modelReady && !disabled && !isStreaming && !sendDisabled && !currentRoute
+          && !status.reading && !status.sending && !status.error && !value.trim() && attachedFiles.length === 0 && idleContent}
       </div>
     );
   }

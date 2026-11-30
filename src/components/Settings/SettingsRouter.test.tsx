@@ -14,14 +14,14 @@ describe('SettingsRouter project network permissions integration', () => {
     expect(heading.parentElement).toBe(tabs.parentElement);
 
     const body = container.querySelector<HTMLElement>('.settings-page-body')!;
-    expect(body).toContainElement(screen.getByRole('tabpanel', { name: '日常相处' }));
+    expect(body).toContainElement(screen.getByRole('tabpanel', { name: '基础人格' }));
     expect(body).not.toContainElement(tabs);
     body.scrollTop = 240;
-    const daily = within(tabs).getByRole('tab', { name: '日常相处' });
+    const daily = within(tabs).getByRole('tab', { name: '基础人格' });
     daily.focus();
     fireEvent.keyDown(daily, { key: 'ArrowRight' });
-    expect(within(tabs).getByRole('tab', { name: '表达细节' })).toHaveFocus();
-    expect(body).toContainElement(screen.getByRole('tabpanel', { name: '表达细节' }));
+    expect(within(tabs).getByRole('tab', { name: '人物卡' })).toHaveFocus();
+    expect(body).toContainElement(screen.getByRole('tabpanel', { name: '人物卡' }));
     expect(body.scrollTop).toBe(0);
   });
 

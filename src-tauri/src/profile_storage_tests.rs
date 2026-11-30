@@ -8,6 +8,40 @@ fn fixture_paths(root: &Path) -> Paths {
     }
 }
 
+#[test]
+fn ordinary_new_profile_starts_with_workspace_auto_once() {
+    use crate::commands::foreground_tool_surface::agent_execution_permission_from_conn;
+
+    let temp = tempfile::tempdir().unwrap();
+    let paths = fixture_paths(temp.path());
+    {
+        let profile = open(&paths, false, false).unwrap();
+        let db = profile.open_database().unwrap();
+        assert_eq!(
+            agent_execution_permission_from_conn(&db).unwrap(),
+            "workspace_auto"
+        );
+        db.execute("UPDATE agent_permission_grants SET permission='ask'", [])
+            .unwrap();
+    }
+    {
+        let profile = open(&paths, false, false).unwrap();
+        let db = profile.open_database().unwrap();
+        assert_eq!(agent_execution_permission_from_conn(&db).unwrap(), "ask");
+        db.execute("DELETE FROM agent_permission_grants", [])
+            .unwrap();
+    }
+    let profile = open(&paths, false, false).unwrap();
+    let db = profile.open_database().unwrap();
+    assert_eq!(agent_execution_permission_from_conn(&db).unwrap(), "ask");
+    let grants: i64 = db
+        .query_row("SELECT count(*) FROM agent_permission_grants", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(grants, 0);
+}
+
 fn fixture() -> (tempfile::TempDir, Paths) {
     let temp = tempfile::tempdir().unwrap();
     let paths = fixture_paths(temp.path());

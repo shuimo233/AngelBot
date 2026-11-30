@@ -10,9 +10,34 @@ struct Options {
     launch_emulator: bool,
 }
 
-fn trusted_maa_app(conn: &Connection, id: &str) -> Result<TrustedDesktopApp, String> {
-    let mut app = desktop::get_trusted_desktop_app_from_conn(conn, id)?
-        .ok_or_else(|| "MAA 不在可信应用列表中".to_string())?;
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExpectedMaaApp {
+    executable_path: String,
+    revision: i64,
+}
+
+fn trusted_maa_app(
+    conn: &Connection,
+    id: &str,
+    expected: Option<&ExpectedMaaApp>,
+) -> Result<TrustedDesktopApp, String> {
+    const CHANGED: &str = "可信 MAA 已变更，请刷新并重新选择。";
+    let mut app = desktop::get_trusted_desktop_app_from_conn(conn, id)?.ok_or_else(|| {
+        if expected.is_some() {
+            CHANGED
+        } else {
+            "MAA 不在可信应用列表中"
+        }
+        .to_string()
+    })?;
+    // Compare the exact persisted row displayed by the page, before resolving
+    // its executable. The caller holds the creation transaction here.
+    if expected.is_some_and(|selected| {
+        selected.executable_path != app.executable_path || selected.revision != app.updated_at
+    }) {
+        return Err(CHANGED.into());
+    }
     if !app.enabled
         || !app
             .capabilities
@@ -43,15 +68,18 @@ pub fn create_maa_automation_impl(
     app_id: String,
     launch_emulator: bool,
     timeout_seconds: Option<u64>,
+    expected_app: ExpectedMaaApp,
 ) -> Result<Automation, String> {
-    create_maa_automation_definition(
-        state.db.clone(),
+    create_with_validation(
+        &state.db,
         title,
         trigger_value,
         workspace_id,
         app_id,
         launch_emulator,
         timeout_seconds,
+        Some(&expected_app),
+        &crate::maa_routine::validate_install,
     )
 }
 
@@ -73,6 +101,7 @@ pub(crate) fn create_maa_automation_definition(
         app_id,
         launch_emulator,
         timeout_seconds,
+        None,
         &crate::maa_routine::validate_install,
     )
 }
@@ -86,6 +115,7 @@ fn create_with_validation(
     app_id: String,
     launch_emulator: bool,
     timeout_seconds: Option<u64>,
+    expected_app: Option<&ExpectedMaaApp>,
     validate: &dyn Fn(&str) -> Result<(), String>,
 ) -> Result<Automation, String> {
     if title.trim().is_empty() {
@@ -108,7 +138,7 @@ fn create_with_validation(
     if !exists {
         return Err("归属工作区不存在".to_string());
     }
-    let app = trusted_maa_app(&transaction, &app_id)?;
+    let app = trusted_maa_app(&transaction, &app_id, expected_app)?;
     // Read-only structural validation. Creating a preset never edits MAA files.
     validate(&app.executable_path)?;
     let item = Automation {
@@ -136,7 +166,7 @@ fn binding(conn: &Connection, id: &str) -> Result<(Options, TrustedDesktopApp), 
         "SELECT trusted_app_id,app_revision,launch_emulator FROM maa_automation_options WHERE automation_id=?1",
         [id], |row| Ok(Options { trusted_app_id: row.get(0)?, app_revision: row.get(1)?, launch_emulator: row.get(2)? }),
     ).map_err(|error| format!("MAA 预设绑定不可用：{error}"))?;
-    let app = trusted_maa_app(conn, &options.trusted_app_id)?;
+    let app = trusted_maa_app(conn, &options.trusted_app_id, None)?;
     if app.updated_at != options.app_revision {
         return Err("MAA 可信应用授权已变化；请重新创建预设确认授权".to_string());
     }
@@ -219,6 +249,7 @@ fn execute_with(
         exit_code: result.exit_code,
         output: result.output,
         supervisor_input_id: None,
+        maa_tasks: result.tasks,
     }
 }
 
@@ -229,7 +260,25 @@ fn attention(summary: String) -> ScriptRunResult {
         exit_code: None,
         output: String::new(),
         supervisor_input_id: None,
+        maa_tasks: None,
     }
+}
+
+pub(super) fn read_tasks(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<Option<crate::maa_routine::MaaTaskResults>> {
+    row.get::<_, Option<String>>(column)?
+        .map(|raw| {
+            serde_json::from_str(&raw).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    column,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })
+        })
+        .transpose()
 }
 
 #[cfg(test)]

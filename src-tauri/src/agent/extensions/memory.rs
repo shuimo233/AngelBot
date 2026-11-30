@@ -9,7 +9,8 @@
 #[cfg(test)]
 use crate::agent::adaptive_constraints::learned_preferences;
 use crate::agent::adaptive_constraints::{
-    dismiss_learned_preference, find_preferences, find_source_backed_preferences, LearnedPreference,
+    dismiss_learned_preference, find_preferences, find_source_backed_preferences,
+    render_preference_timeline, LearnedPreference, PreferenceEvidence,
 };
 use crate::agent::tool::{Tool, ToolCategory, ToolHandler, ToolResult};
 use crate::agent::ToolRegistry;
@@ -85,52 +86,79 @@ pub struct RecallMemoriesHandler {
     pub db: Option<Arc<Mutex<Connection>>>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct RecallRow {
-    text: String,
-    preference: Option<(bool, i64)>,
+#[derive(PartialEq, Eq)]
+enum RecallRow {
+    Fact(String),
+    Habit(LearnedPreference),
+    SavedPreference {
+        id: String,
+        content: String,
+        saved_at: i64,
+    },
 }
 
-impl From<LearnedPreference> for RecallRow {
-    fn from(habit: LearnedPreference) -> Self {
-        let status = if habit.explicit {
-            "用户明确表达"
-        } else if habit.ready {
-            "可作为回应参考"
-        } else {
-            "还在了解，不能视作已确认事实"
-        };
-        let recorded_at = chrono::DateTime::from_timestamp(habit.updated_at, 0)
-            .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-            .unwrap_or_else(|| "未知".into());
-        Self {
-            text: format!(
-                "[habit:{}] {} (交流记录：{}；记录时间（来源优先）：{})",
-                habit.id, habit.content, status, recorded_at
-            ),
-            preference: Some((habit.explicit, habit.updated_at)),
+impl RecallRow {
+    fn evidence(&self) -> Option<PreferenceEvidence<'_>> {
+        match self {
+            Self::Fact(_) => None,
+            Self::Habit(habit) => {
+                let source_position = habit.source_position();
+                let status = if source_position.is_some() {
+                    "用户明确表达"
+                } else if habit.explicit {
+                    "已保存的显式偏好，未核实原话"
+                } else if habit.ready {
+                    "可作为回应参考"
+                } else {
+                    "还在了解，不能视作已确认事实"
+                };
+                Some(PreferenceEvidence {
+                    reference: Some(format!("[habit:{}] ", habit.id)),
+                    content: &habit.content,
+                    source_position,
+                    saved_at: source_position.is_none().then_some(habit.updated_at),
+                    status,
+                })
+            }
+            Self::SavedPreference {
+                id,
+                content,
+                saved_at,
+            } => Some(PreferenceEvidence {
+                reference: Some(format!("[memory:{id}] ")),
+                content,
+                source_position: None,
+                saved_at: Some(*saved_at),
+                status: "已保存的偏好，未核实原话",
+            }),
         }
+    }
+
+    fn original(&self) -> Option<((i64, i64), &str)> {
+        match self {
+            Self::Habit(habit) if habit.explicit => {
+                Some((habit.source_position()?, &habit.content))
+            }
+            _ => None,
+        }
+    }
+
+    fn is_preference(&self) -> bool {
+        !matches!(self, Self::Fact(_))
     }
 }
 
 fn format_recall_rows(rows: &[RecallRow]) -> String {
     // Relevance selects records; chronology presents preferences, without
     // rewriting originals or changing saved-fact relevance/order.
-    let mut preferences = rows
-        .iter()
-        .filter(|r| r.preference.is_some())
-        .collect::<Vec<_>>();
-    preferences.sort_by_key(|r| std::cmp::Reverse(r.preference));
-    let mut preferences = preferences.into_iter();
+    let preferences = rows.iter().filter_map(RecallRow::evidence).collect();
+    let preferences = render_preference_timeline(preferences);
+    let mut preferences = preferences.iter().map(String::as_str);
     rows.iter()
-        .map(|r| {
-            if r.preference.is_some() {
-                preferences.next().unwrap()
-            } else {
-                r
-            }
+        .filter_map(|row| match row {
+            RecallRow::Fact(text) => Some(text.as_str()),
+            _ => preferences.next(),
         })
-        .map(|r| r.text.as_str())
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -151,12 +179,42 @@ fn crowded_preference_candidate(
         .map(|h| h.trim().to_lowercase())
         .filter(|hint| hint != &primary && hint.chars().any(char::is_alphanumeric))
         .collect();
-    if hints.is_empty() {
+    if !hints.is_empty() {
+        let candidate =
+            crate::agent::adaptive_constraints::newest_quoted_preference(db, &hints, None)?
+                .map(RecallRow::Habit);
+        if let Some(row) = candidate.filter(|row| !direct.contains(row)) {
+            return Ok(Some(row));
+        }
+    }
+    // A caller may already have supplied the scope alongside the topic.
+    // Use only complete keywords supported by the best explicit quote.
+    let Some((_, best_quote)) = direct.iter().find_map(RecallRow::original) else {
+        return Ok(None);
+    };
+    let best_quote = best_quote.to_lowercase();
+    let mut keywords: Vec<_> = primary
+        .split_whitespace()
+        .take(5)
+        .filter(|term| {
+            (2..=24).contains(&term.chars().count())
+                && term.chars().all(char::is_alphanumeric)
+                && crate::fts::matches_keyword_group(&best_quote, term)
+        })
+        .map(str::to_owned)
+        .collect();
+    keywords.sort_unstable();
+    keywords.dedup();
+    if keywords.len() < 2 {
         return Ok(None);
     }
-    let newest = crate::agent::adaptive_constraints::newest_quoted_preference(db, &hints)?
-        .map(RecallRow::from);
-    Ok(newest.filter(|row| !direct.contains(row)))
+    let newest_direct = direct
+        .iter()
+        .filter_map(|row| row.original().map(|(position, _)| position))
+        .max()
+        .map(|position| (position, best_quote.as_str()));
+    crate::agent::adaptive_constraints::newest_quoted_preference(db, &keywords, newest_direct)
+        .map(|candidate| candidate.map(RecallRow::Habit))
 }
 
 impl ToolHandler for RecallMemoriesHandler {
@@ -224,9 +282,8 @@ impl ToolHandler for RecallMemoriesHandler {
         // A factual hit should not prevent checking a supplied topic hint
         // against original explicit preferences. Keep ordinary fact expansion
         // on its existing path.
-        let facts_only_hit = !rows.is_empty() && rows.iter().all(|r| r.preference.is_none());
-        if rows.len() == limit && limit > 1 && include_preferences && !args.alternatives.is_empty()
-        {
+        let facts_only_hit = !rows.is_empty() && rows.iter().all(|row| !row.is_preference());
+        if rows.len() == limit && limit > 1 && include_preferences {
             match crowded_preference_candidate(&db, &args.query, &args.alternatives, &rows) {
                 Ok(Some(candidate)) => {
                     direct_count -= 1;
@@ -251,7 +308,7 @@ impl ToolHandler for RecallMemoriesHandler {
                 }
                 let matches = if facts_only_hit {
                     find_source_backed_preferences(&db, alternative, limit)
-                        .map(|found| found.into_iter().map(RecallRow::from).collect())
+                        .map(|found| found.into_iter().map(RecallRow::Habit).collect())
                 } else {
                     recall_rows(&db, alternative, limit, include_preferences, include_habits)
                         .map(|(found, _)| found)
@@ -276,8 +333,8 @@ impl ToolHandler for RecallMemoriesHandler {
             (limit - rows.len()).min(partial_habits.len())
         };
         rows.extend(partial_habits.into_iter().take(partial_count));
-        let preference_view = if rows.iter().any(|r| r.preference.is_some()) {
-            "交流记录视图：按关键词选取，偏好按明确性及记录时间新到旧呈现；不保证是完整当前偏好。确认现行约定应核对同主题更正和适用条件，仅在条件重叠且细节冲突时沿用较新原话。历史回顾保留旧原句。\n"
+        let preference_view = if rows.iter().any(RecallRow::is_preference) {
+            "偏好原话按发言时间从早到晚排列。按用途和条件核对较新的更正，检索词的字面命中不决定哪条适用。用户问当前约定时，按宿主时钟的本地日期判断：指定开始日期晚于今天的更正，此刻尚未生效。若只找到旧值或条件不明，可用 alternatives 按主题别称或原句中的适用场景补查。\n"
         } else {
             ""
         };
@@ -286,17 +343,29 @@ impl ToolHandler for RecallMemoriesHandler {
                 "本次仅查非偏好的已存记忆，未查显式偏好及推测习惯。"
             } else if !learning_enabled {
                 "本次已查显式偏好；推测习惯已暂停。"
-            } else if include_habits {
-                "可结合用户当前意图，用 alternatives 提供简短同义关键词；意图不明时不要猜测。"
-            } else {
+            } else if !include_habits {
                 "本次已查显式偏好，未查推测习惯；用户要求检查推测习惯时可设 include_learned_habits=true。"
+            } else {
+                ""
+            };
+            let retry = if include_preferences {
+                "若主题明确，可用 alternatives 补查主题别称或适用场景；仍无证据时说明未确认。"
+            } else {
+                ""
             };
             ToolResult::success(
                 "recall_memories",
-                format!("本次没有找到相关记忆；这不代表从未保存。{scope}"),
+                format!("本次没有找到相关记忆；这不代表从未保存。本工具查询已保存的长期记忆。recall_conversation 可用时，可以用它回查当前会话原话。{scope}{retry}"),
             )
         } else if expanded && direct_count > 0 {
-            ToolResult::success("recall_memories", format!("{preference_view}原查询直接命中{direct_count}条，另有{}条补查候选（不保证语义相同，不授权改写或删除）。\n{}",rows.len()-direct_count,format_recall_rows(&rows)))
+            ToolResult::success(
+                "recall_memories",
+                format!(
+                    "{preference_view}原查询匹配{direct_count}条，补查匹配{}条。\n{}",
+                    rows.len() - direct_count,
+                    format_recall_rows(&rows)
+                ),
+            )
         } else if expanded {
             ToolResult::success("recall_memories", format!("{preference_view}原查询无直接匹配；以下为同义关键词补查候选，并非已确认语义匹配。请结合当前意图核对原句；不符时说明尚未确认，不据此改写或删除。\n{}",format_recall_rows(&rows)))
         } else if partial_count > 0 {
@@ -322,12 +391,13 @@ fn recall_rows(
     let mut rows = Vec::new();
     let mut partial_habits = Vec::new();
     if include_preferences {
-        let habits = find_preferences(db, query, limit, include_habits)
+        // Character-only candidates are reserved for explicit habit inspection.
+        let habits = find_preferences(db, query, limit, include_habits, include_habits)
             .map_err(|e| format!("查询偏好失败: {e}"))?;
         let formatted = habits
             .records
             .into_iter()
-            .map(RecallRow::from)
+            .map(RecallRow::Habit)
             .collect::<Vec<_>>();
         if habits.partial {
             partial_habits = formatted;
@@ -375,20 +445,17 @@ fn recall_explicit_memories(
         records
             .into_iter()
             .map(|memory| {
-                let preference = memory.category.eq_ignore_ascii_case("preference");
-                let mut text = format!(
-                    "[memory:{}] {} (类别:{}，重要性:{})",
-                    memory.id, memory.content, memory.category, memory.importance
-                );
-                if preference {
-                    let at = chrono::DateTime::from_timestamp(memory.updated_at, 0)
-                        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-                        .unwrap_or_else(|| "未知".into());
-                    text.push_str(&format!("；保存时间：{at}"));
-                }
-                RecallRow {
-                    text,
-                    preference: preference.then_some((true, memory.updated_at)),
+                if memory.category.eq_ignore_ascii_case("preference") {
+                    RecallRow::SavedPreference {
+                        id: memory.id,
+                        content: memory.content,
+                        saved_at: memory.updated_at,
+                    }
+                } else {
+                    RecallRow::Fact(format!(
+                        "[memory:{}] {} (类别:{}，重要性:{})",
+                        memory.id, memory.content, memory.category, memory.importance
+                    ))
                 }
             })
             .collect()
@@ -498,8 +565,8 @@ pub fn register(registry: &mut ToolRegistry, db: Arc<Mutex<Connection>>) {
     registry.register(
         Tool::new(
             "recall_memories",
-            "搜索已保存的记忆与用户明确表达的偏好，返回来源记录 ID；推测习惯单独选择，不代表已确认事实。",
-            serde_json::json!({"type":"object","additionalProperties":false,"properties":{"query":{"type":"string","description":"搜索关键词，可用空格分隔，优先返回匹配较完整的记录；空字符串列出近期记录"},"exclude_preferences":{"type":"boolean","default":false,"description":"仅当用户明确要求不查询偏好时设true，排除显式偏好及推测习惯，覆盖习惯开关。通常省略或false；不要将普通问题分类为仅事实。"},"alternatives":{"type":"array","maxItems":5,"items":{"type":"string","minLength":2,"maxLength":24},"description":"结合当前意图提供同义短关键词。只命中事实时仍可补查显式偏好原话；偏好命中后可补查更正和限定。合计不超limit，补查不保证语义相同或授权改写。"},"limit":{"type":"integer","minimum":1,"maximum":20,"description":"合计最多返回 1-20 条，默认 5 条"},"include_learned_habits":{"type":"boolean","default":false,"description":"仅控制是否额外读取推测习惯。默认false仍查询用户明确表达的偏好，不要因false重复查显式偏好；用户要求检查推测习惯时才开。"}},"required":["query"]}),
+            "查找已保存的记忆与用户明确表达的偏好，可跨会话核对过去的个人约定。返回来源记录 ID；推测习惯单独选择，不代表已确认事实。",
+            serde_json::json!({"type":"object","additionalProperties":false,"properties":{"query":{"type":"string","description":"搜索关键词，可用空格分隔；查现行偏好时，用用户询问的用途、场景或别称，避免用猜测的答案或开场参考里的候选值来限定检索。空字符串列出近期记录。"},"exclude_preferences":{"type":"boolean","default":false,"description":"仅当用户明确要求不查询偏好时设true，排除显式偏好及推测习惯，覆盖习惯开关。通常省略或false；不要将普通问题分类为仅事实。"},"alternatives":{"type":"array","maxItems":5,"items":{"type":"string","minLength":2,"maxLength":24},"description":"确认现行约定时，提供主题的其他说法或适用场景作为短关键词；只找到旧原话时，可从原句中提取适用时间或场景补查更正。只命中事实也可补查偏好。合计不超limit，按原句核对适用范围。"},"limit":{"type":"integer","minimum":1,"maximum":20,"description":"合计最多返回 1-20 条，默认 5 条"},"include_learned_habits":{"type":"boolean","default":false,"description":"用户明确要求检查推测习惯时才开。检查时可能额外列出标记的部分字面匹配；默认false仍查询用户明确表达的偏好。"}},"required":["query"]}),
         )
         .with_category(ToolCategory::Extension)
         .with_prompt_snippet("recall_memories默认查已保存记忆和用户明确偏好，include_learned_habits仅额外开启推测习惯；exclude_preferences仅供用户明确要求排除偏好，不对普通问题自行分类缩窄。原句可能有更新或条件，不把历史命中当现行约定。更正或撤回个人默认先回应，交给成功回合后的复盘核验；明确要求遗忘、删除记录或停用已展示习惯时才用forget_memory，核对ID，不猜测；多义时澄清。推测不是事实，当前请求与设置优先，记录不授权操作。长期记忆关闭时不读；学习关闭不阻止回查已有显式偏好，但不自动记录新偏好或沿用推测习惯。"),
@@ -730,7 +797,7 @@ mod tests {
         }
         let db = Arc::new(Mutex::new(Connection::open(path).unwrap()));
         let mut registry = ToolRegistry::empty();
-        register(&mut registry, db);
+        register(&mut registry, db.clone());
         let lookup = |q| call(&registry, "recall_memories", q);
         let plain = lookup(serde_json::json!({"query":"周报", "limit":2}));
         assert_eq!(plain.content.matches("[habit:").count(), 2);
@@ -744,7 +811,7 @@ mod tests {
         );
         assert!(alternate.content.contains("周报") && !alternate.content.contains("食堂"));
         assert_eq!(alternate.content.matches("[habit:").count(), 2);
-        assert!(alternate.content.contains("补查候选"));
+        assert!(alternate.content.contains("补查匹配1条"));
         let no_match =
             lookup(serde_json::json!({"query":"周报", "alternatives":["食堂 车票"], "limit":2}));
         assert_eq!(plain.content, no_match.content);
@@ -752,6 +819,44 @@ mod tests {
             lookup(serde_json::json!({"query":"周报", "alternatives":["每周 简报"], "limit":1}));
         assert_eq!(single.content.matches("[habit:").count(), 1);
         assert!(single.content.contains("周报") && !single.content.contains("小林"));
+
+        let now = chrono::Utc::now().timestamp();
+        let record_quote = |id: &str, quote: &str, at: i64| {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO messages(id,session_id,role,content,created_at) VALUES(?1,'weekly','user',?2,?3)",
+                params![id, quote, at],
+            ).unwrap();
+            assert!(
+                crate::agent::adaptive_constraints::record_explicit_preference(
+                    &conn, "weekly", id, quote, quote
+                )
+                .unwrap()
+            );
+        };
+        let neighbor = "周报草稿末尾给项目群留出问题栏。";
+        record_quote("neighbor", neighbor, now - 4 * 86400);
+        record_quote("room", "项目群的聚餐改到三楼。", now - 10);
+        let scoped = || lookup(serde_json::json!({"query":"周报 草稿 项目群", "limit":2}));
+        let unrelated = scoped();
+        assert!(unrelated.success && unrelated.content.contains("周报草稿请发到项目群。"));
+        assert!(unrelated.content.contains(neighbor));
+        assert!(!unrelated.content.contains("补查匹配"));
+        record_quote("title", "项目群的头像换成公司标志。", now);
+        assert_eq!(unrelated.content, scoped().content);
+        record_quote("meal", "今后项目群的聚餐改用包间。", now);
+        assert_eq!(unrelated.content, scoped().content);
+        let revised = "以后周报草稿先给小林过目。";
+        // The correction shares the newest direct match's timestamp but was
+        // written later. Both the cutoff and rendering must use source order.
+        record_quote("revised", revised, now - 4 * 86400);
+        let with_revision = scoped();
+        assert!(with_revision.success && with_revision.content.contains(revised));
+        assert!(with_revision.content.contains("补查匹配1条"));
+        assert!(
+            with_revision.content.find(neighbor).unwrap()
+                < with_revision.content.find(revised).unwrap()
+        );
     }
 
     #[test]
@@ -790,8 +895,8 @@ mod tests {
             serde_json::json!({"query":"乌龙茶","include_learned_habits":true}),
         );
         assert!(
-            direct.content.contains("不保证是完整当前偏好")
-                && direct.content.contains("偏好按明确性及记录时间新到旧"),
+            direct.content.contains("偏好原话按发言时间从早到晚排列")
+                && direct.content.contains("若只找到旧值或条件不明"),
             "a keyword hit must expose its view limits, not imply the current default: {}",
             direct.content
         );
@@ -810,8 +915,8 @@ mod tests {
         );
         assert!(result.content.contains("白茶") && result.content.contains("乌龙茶"));
         assert_eq!(result.content.matches("[habit:").count(), 3);
-        assert!(result.content.find("温水").unwrap() < result.content.find("白茶").unwrap());
-        assert!(result.content.find("白茶").unwrap() < result.content.find("乌龙茶").unwrap());
+        assert!(result.content.find("乌龙茶").unwrap() < result.content.find("白茶").unwrap());
+        assert!(result.content.find("白茶").unwrap() < result.content.find("温水").unwrap());
         let capped = call(
             &registry,
             "recall_memories",
@@ -958,9 +1063,7 @@ mod tests {
         );
         assert!(direct.content.contains("纸质笔记本") && direct.content.contains("语气"));
         assert!(
-            direct
-                .content
-                .contains("原查询直接命中1条，另有1条补查候选"),
+            direct.content.contains("原查询匹配1条，补查匹配1条"),
             "requested preference hints must keep direct records and label additions"
         );
         for content in ["primaryonlytoken", "secondaryonlytoken"] {
@@ -985,6 +1088,9 @@ mod tests {
         let excluded = invoke(serde_json::json!({"query":"register", "alternatives":["语气"]}));
         assert!(!excluded.content.contains("[habit:"));
         assert!(excluded.content.contains("本次已查显式偏好，未查推测习惯"));
+        assert!(excluded
+            .content
+            .contains("recall_conversation 可用时，可以用它回查当前会话原话"));
         let partial = invoke(
             serde_json::json!({"query":"register", "alternatives":["本子"], "include_learned_habits":true}),
         );
@@ -1072,7 +1178,7 @@ mod tests {
                 "query":"register", "alternatives":["语气"], "limit":2,
             }),
         );
-        assert!(mixed.success && mixed.content.contains("原查询直接命中1条，另有1条补查候选"));
+        assert!(mixed.success && mixed.content.contains("原查询匹配1条，补查匹配1条"));
         assert!(mixed.content.contains("local checklist") && mixed.content.contains(quote));
         assert!(
             !mixed.content.contains("正式一些")
@@ -1096,15 +1202,24 @@ mod tests {
     #[test]
     fn recalled_preferences_keep_original_time_not_delayed_review_order() {
         let (db, registry) = fixture();
+        let original = "以后饮品优先选绿茶。\n要淡一点。";
         {
             let conn = db.lock().unwrap();
             conn.execute("INSERT INTO sessions(id,title,created_at,updated_at) VALUES('source-order','source',1,1)",[]).unwrap();
-            // Review the newer statement first, then a delayed older source.
             for (id, at, text) in [
-                ("new", 200, "以后饮品优先选乌龙茶。"),
-                ("old", 100, "以后饮品优先选绿茶。"),
+                ("old", 100, original),
+                ("z-new", 200, "以后饮品优先选乌龙茶。"),
+                ("a-later", 200, "今后饮品改用红茶。"),
             ] {
                 conn.execute("INSERT INTO messages(id,session_id,role,content,created_at) VALUES(?1,'source-order','user',?2,?3)",params![id,text,at]).unwrap();
+            }
+            // Review in reverse so save order and same-second ID order can't
+            // stand in for the original message sequence.
+            for (id, text) in [
+                ("a-later", "今后饮品改用红茶。"),
+                ("z-new", "以后饮品优先选乌龙茶。"),
+                ("old", original),
+            ] {
                 assert!(
                     crate::agent::adaptive_constraints::record_explicit_preference(
                         &conn,
@@ -1128,17 +1243,95 @@ mod tests {
             .lines()
             .filter(|line| line.starts_with("[habit:"))
             .collect();
-        assert_eq!(rows.len(), 2);
-        assert!(rows[0].contains("乌龙茶") && rows[0].contains("1970-01-01T00:03:20Z"));
-        assert!(rows[1].contains("绿茶") && rows[1].contains("1970-01-01T00:01:40Z"));
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0].contains("绿茶") && rows[0].contains("1970-01-01T00:01:40Z"));
+        assert!(rows[1].contains("乌龙茶") && rows[1].contains("1970-01-01T00:03:20Z"));
+        assert!(rows[2].contains("红茶") && rows[2].contains("1970-01-01T00:03:20Z"));
         assert!(rows
             .iter()
-            .all(|line| line.contains("记录时间（来源优先）")));
+            .all(|line| line.contains("用户明确表达；原话时间")));
+        let conn = db.lock().unwrap();
+        let projection =
+            crate::agent::adaptive_constraints::project_for_session(&conn, "source-order").unwrap();
+        let opening = crate::agent::adaptive_constraints::render_opening_preference_timeline(
+            &projection.records,
+        );
+        let recall_body = rows
+            .iter()
+            .map(|row| row.split_once("] ").unwrap().1)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(opening, recall_body);
+        assert_eq!(opening.lines().count(), 3);
+        assert!(rows[0].contains(&serde_json::json!(original).to_string()));
         assert_eq!(
-            learned_preferences(&db.lock().unwrap()).unwrap().len(),
-            2,
+            learned_preferences(&conn).unwrap().len(),
+            3,
             "read must not silently resolve conflict or erase either source"
         );
+    }
+
+    #[test]
+    fn recall_keeps_future_and_scoped_quotes_as_evidence_and_marks_missing_originals() {
+        let (db, registry) = fixture();
+        let earlier = "工作日晨练后喝薏米茶。";
+        let future = "从下个月起工作日晨练后改喝桂花茶。";
+        let weekend = "周末晨练后喝陈皮茶。";
+        let one_off = "仅这次晨练后喝蜂蜜水。";
+        {
+            let conn = db.lock().unwrap();
+            conn.execute("INSERT INTO sessions(id,title,created_at,updated_at) VALUES('morning','morning',1,1)", []).unwrap();
+            for (id, at, quote) in [
+                ("earlier", 100, earlier),
+                ("future", 200, future),
+                ("weekend", 300, weekend),
+                ("one-off", 400, one_off),
+            ] {
+                conn.execute("INSERT INTO messages(id,session_id,role,content,created_at) VALUES(?1,'morning','user',?2,?3)", params![id, quote, at]).unwrap();
+                assert_eq!(
+                    crate::agent::adaptive_constraints::record_explicit_preference(
+                        &conn, "morning", id, quote, quote
+                    )
+                    .unwrap(),
+                    id != "one-off"
+                );
+            }
+            conn.execute(
+                "UPDATE messages SET content='修改过的原消息' WHERE id='weekend'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE adaptive_constraints SET updated_at=500 WHERE constraint_value=?1",
+                [weekend],
+            )
+            .unwrap();
+        }
+
+        let result = call(
+            &registry,
+            "recall_memories",
+            serde_json::json!({"query":"薏米茶","alternatives":["晨练后"]}),
+        );
+        assert!(result.success);
+        let row = |quote| {
+            result
+                .content
+                .lines()
+                .find(|line| line.contains(quote))
+                .unwrap()
+        };
+        assert!(row(earlier).contains("原话时间：1970-01-01T00:01:40Z"));
+        assert!(row(future).contains("原话时间：1970-01-01T00:03:20Z"));
+        assert!(row(weekend).contains("未核实原话；保存时间：1970-01-01T00:08:20Z"));
+        let saved = learned_preferences(&db.lock().unwrap()).unwrap();
+        let owner_record = |quote| {
+            serde_json::to_value(saved.iter().find(|p| p.content == quote).unwrap()).unwrap()
+        };
+        assert_eq!(owner_record(earlier)["sourceCreatedAt"], 100);
+        assert!(owner_record(weekend).get("sourceCreatedAt").is_none());
+        assert!(!result.content.contains(one_off));
+        assert!(result.content.contains("偏好原话按发言时间从早到晚排列"));
     }
 
     #[tokio::test]
@@ -1327,7 +1520,7 @@ mod tests {
                 serde_json::json!({"query":multiword,"include_learned_habits":true,"limit":20}),
             );
             assert!(explicit.success && explicit.content.contains(&target_id));
-            assert!(explicit.content.contains("用户明确表达"));
+            assert!(explicit.content.contains("已保存的显式偏好，未核实原话"));
             let regular = call(
                 &registry,
                 "recall_memories",
@@ -1335,7 +1528,7 @@ mod tests {
             );
             assert!(regular.success);
             assert!(
-                regular.content.contains(&target_id) && regular.content.contains("用户明确表达"),
+                regular.content.contains(&target_id) && regular.content.contains("未核实原话"),
                 "a false inference flag must not hide user-stated preferences"
             );
         }
@@ -1512,7 +1705,7 @@ mod tests {
             limited.content.contains(&format!("[memory:{memory_id}]")),
             "one-slot mixed recall prioritizes the explicitly saved record"
         );
-        assert!(limited.content.contains("偏好按明确性及记录时间新到旧"));
+        assert!(limited.content.contains("未核实原话；保存时间"));
         let target = serde_json::json!({"memory_id":format!("habit:{habit_id}")});
         let rejected = call(
             &registry,

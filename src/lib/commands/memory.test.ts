@@ -50,8 +50,10 @@ describe('Memory Commands', () => {
       vi.mocked(invoke).mockResolvedValueOnce(habits).mockResolvedValueOnce(undefined);
       expect(await getLearnedPreferences()).toEqual(habits);
       await dismissLearnedPreference('habit-1');
-      expect(invoke).toHaveBeenNthCalledWith(1, 'get_learned_preferences');
+      expect(invoke).toHaveBeenNthCalledWith(1, 'get_learned_preferences', { query: '' });
       expect(invoke).toHaveBeenNthCalledWith(2, 'dismiss_learned_preference', { id: 'habit-1' });
+      await getLearnedPreferences(' 露营 ');
+      expect(invoke).toHaveBeenNthCalledWith(3, 'get_learned_preferences', { query: '露营' });
     });
 
     it('should get memories', async () => {

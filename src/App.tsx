@@ -5,7 +5,7 @@ import { isTauriRuntime } from '$lib/invoke';
 import { listenForChatReplyActivation, reportVisibleChatSession, useUnreadChatReplies, type ChatReplyTarget } from '$lib/chat-reply-notification';
 import { Sidebar } from './components/Sidebar';
 import { SidebarToggleIcon } from './components/SidebarToggleIcon';
-import { ChatArea } from './components/ChatArea';
+import { ChatArea, type DelegationChatActions } from './components/ChatArea';
 import { RightPanel, type WorkspaceView } from './components/RightPanel';
 import { AutomationPage } from './components/Automation/AutomationPage';
 import { LibraryPage } from './components/Library/LibraryPage';
@@ -14,6 +14,7 @@ import { RuntimeHealthNotice } from './components/RuntimeHealthNotice';
 import { SettingsModal } from './components/Settings';
 import { CommandPalette } from './components/CommandPalette';
 import type { SettingsPage } from './components/Settings/types';
+import type { CurrentModelSettingsTarget } from './lib/model-config';
 import { useNavigationStore } from './stores/navigation';
 import { useSessionsStore } from './stores/sessions';
 import { useSettingsStore } from './stores/settings';
@@ -24,7 +25,7 @@ import './styles/settings.css';
 import './styles/layouts.css';
 
 interface OpenSettingsEvent extends Event {
-  detail?: SettingsPage;
+  detail?: SettingsPage | CurrentModelSettingsTarget;
 }
 
 interface LocateFileEvent extends Event {
@@ -54,9 +55,14 @@ export default function App() {
   const layout = useThemeStore((s) => s.layout);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsPage, setSettingsPage] = useState<SettingsPage>('personality');
+  const [initialModelConnection, setInitialModelConnection] = useState<'current'>();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [workbenchOpen, setWorkbenchOpen] = useState(false);
-  const [workbenchRequest, setWorkbenchRequest] = useState<{ view: WorkspaceView; revision: number } | null>(null);
+  const [workbenchRequest, setWorkbenchRequest] = useState<{
+    view: WorkspaceView; revision: number;
+    target?: { id: string; sessionId: string; workspaceId: string };
+  } | null>(null);
+  const delegationChat = useRef<DelegationChatActions>(null);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [replyTarget, setReplyTarget] = useState<ChatReplyTarget | null>(null);
   const { targets: unreadReplies, markRead: markChatReplyRead } = useUnreadChatReplies();
@@ -95,9 +101,13 @@ export default function App() {
     setReplyTarget(current => current === target ? null : current);
   }, []);
   const focusWorkbenchToggle = useCallback(() => {
-    window.requestAnimationFrame(() =>
-      document.querySelector<HTMLButtonElement>('button[aria-controls="conversation-workbench"]')?.focus());
-  }, []);
+    const id = workbenchRequest?.target?.id;
+    window.requestAnimationFrame(() => {
+      const origin = id && Array.from(document.querySelectorAll<HTMLButtonElement>('button[data-delegation-id]'))
+        .find(button => button.dataset.delegationId === id);
+      (origin || document.querySelector<HTMLButtonElement>('button[aria-controls="conversation-workbench"]'))?.focus();
+    });
+  }, [workbenchRequest?.target?.id]);
   const toggleWorkbench = useCallback(() => {
     if (workbenchOpen) {
       closeWorkbench();
@@ -109,11 +119,23 @@ export default function App() {
     setWorkbenchRequest((current) => ({ view, revision: (current?.revision ?? 0) + 1 }));
     setWorkbenchOpen(true);
   }, []);
+  const openDelegation = (id: string) => {
+    if (!activeWorkspace || activeSessionId !== activeWorkspace.activeSessionId || !activeSessionId) return;
+    const target = { id, workspaceId: activeWorkspace.id, sessionId: activeSessionId };
+    setFileLocator(null);
+    setWorkbenchRequest(current => ({ view: 'activity', revision: (current?.revision ?? 0) + 1, target }));
+    setWorkbenchOpen(true);
+  };
+  const selectedDelegation = workbenchRequest?.target;
+  const delegationId = selectedDelegation && selectedDelegation.workspaceId === activeWorkspaceId
+    && selectedDelegation.sessionId === activeSessionId && activeWorkspace?.activeSessionId === activeSessionId
+    ? selectedDelegation.id : undefined;
 
   // Discard the finished locator state when its owner changes; the synchronous
   // scope check above already prevents consumption before this effect runs.
   useEffect(() => {
     setFileLocator(null);
+    setWorkbenchRequest(current => current?.target ? { view: current.view, revision: current.revision } : current);
   }, [activeWorkspaceId, activeWorkspace?.activeSessionId, activeWorkspace?.rootPath, activeWorkspace?.directoryConfirmed]);
 
   useEffect(() => {
@@ -242,6 +264,7 @@ export default function App() {
       if ((e.metaKey || e.ctrlKey) && e.key === ',') {
         e.preventDefault();
         setSettingsPage('personality');
+        setInitialModelConnection(undefined);
         setSettingsOpen(true);
       }
       if ((e.metaKey || e.ctrlKey) && e.key === 'n') {
@@ -270,9 +293,12 @@ export default function App() {
   useEffect(() => {
     const handleOpenSettings = (event: Event) => {
       const { detail } = event as OpenSettingsEvent;
+      const targetCurrentConnection = typeof detail === 'object' && detail?.page === 'api' && detail.connection === 'current';
       if (typeof detail === 'string' && detail.trim()) {
         setSettingsPage(detail);
       }
+      if (targetCurrentConnection) setSettingsPage('api');
+      setInitialModelConnection(targetCurrentConnection ? 'current' : undefined);
       setSettingsOpen(true);
     };
 
@@ -305,6 +331,7 @@ export default function App() {
         onToggleTheme={toggleTheme}
         onOpenSettings={() => {
           setSettingsPage('personality');
+          setInitialModelConnection(undefined);
           setSettingsOpen(true);
         }}
         onOpenQuickSwitch={() => setCommandPaletteOpen(true)}
@@ -318,6 +345,7 @@ export default function App() {
       )}
       {currentPage === 'chat' ? (
         <ChatArea workbenchOpen={workbenchOpen} onToggleWorkbench={workbenchAvailable ? toggleWorkbench : undefined}
+          delegationActions={delegationChat} onOpenDelegation={workbenchAvailable ? openDelegation : undefined}
           onOpenWorkbenchView={workbenchAvailable ? openWorkbenchView : undefined}
           replyTarget={replyTarget?.workspaceId === activeWorkspaceId && replyTarget.sessionId === activeSessionId ? replyTarget : null}
           unreadReply={activeUnread?.sessionId === visibleChatSession ? activeUnread : undefined}
@@ -334,6 +362,17 @@ export default function App() {
       {workbenchOpen && workbenchAvailable && currentPage === 'chat' && (
         <RightPanel
           onClose={closeWorkbench}
+          onReturnFocus={focusWorkbenchToggle}
+          delegationId={delegationId} onOpenDelegation={openDelegation}
+          onDelegationList={() => openWorkbenchView('activity')}
+          onReviewDelegation={(messageId, callId) => {
+            closeWorkbench();
+            delegationChat.current?.reveal(messageId, callId);
+          }}
+          onApplyDelegation={async (messageId, callId) => {
+            if (!delegationChat.current || !activeSessionId) throw new Error('请重新打开当前任务。');
+            await delegationChat.current.apply(activeSessionId, messageId, callId);
+          }}
           locateRequest={scopedFileLocator}
           workspaceView={workbenchRequest?.view}
           workspaceViewRevision={workbenchRequest?.revision}
@@ -342,7 +381,11 @@ export default function App() {
       <SettingsModal
         isOpen={settingsOpen}
         initialPage={settingsPage}
-        onClose={() => setSettingsOpen(false)}
+        initialModelConnection={initialModelConnection}
+        onClose={() => {
+          setSettingsOpen(false);
+          setInitialModelConnection(undefined);
+        }}
       />
       <CommandPalette
         isOpen={commandPaletteOpen}

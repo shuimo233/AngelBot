@@ -33,6 +33,8 @@ pub(super) fn prepare() -> Result<Option<ResolvedForegroundModel>, ModelResoluti
 enum DesktopE2eReply {
     /// Hold one owned inference until Stop drops its streaming future.
     Pending,
+    /// Fail the inference boundary until the process restarts.
+    Disconnect,
     Text {
         text: String,
         #[serde(default, rename = "finishReason")]
@@ -50,6 +52,8 @@ enum DesktopE2eReply {
         calls: Vec<crate::llm::ToolCall>,
         #[serde(default)]
         text: Option<String>,
+        #[serde(default, rename = "expectUserContentIncludes")]
+        expect_user_content_includes: Vec<String>,
     },
     /// Resolve the exact delivery identifier from the trusted structured
     /// context injected by the foreground assembler.  A static E2E fixture
@@ -224,6 +228,7 @@ impl LlmProvider for DesktopE2eProvider {
         let reply = self.replies.get(index);
         let stage = match reply {
             Some(DesktopE2eReply::Pending) => "pending",
+            Some(DesktopE2eReply::Disconnect) => return Err("Connection reset by peer".into()),
             Some(DesktopE2eReply::Text { .. }) => "text",
             Some(DesktopE2eReply::ToolCalls { .. }) => "tool_calls",
             Some(DesktopE2eReply::DeliveryReview { .. }) => "delivery_review",
@@ -261,7 +266,15 @@ impl LlmProvider for DesktopE2eProvider {
                     ),
                 })
             }
-            Some(DesktopE2eReply::ToolCalls { calls, text }) => {
+            Some(DesktopE2eReply::Disconnect) => {
+                unreachable!("handled before protocol diagnostics")
+            }
+            Some(DesktopE2eReply::ToolCalls {
+                calls,
+                text,
+                expect_user_content_includes,
+            }) => {
+                desktop_e2e_assert_request(messages, tools, expect_user_content_includes, &[])?;
                 Ok(crate::llm::LlmResponse::ToolCalls {
                     calls: calls.clone(),
                     text: text.clone(),

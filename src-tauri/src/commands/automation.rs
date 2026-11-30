@@ -34,6 +34,7 @@ const RECEIPT_PRIORITY_SQL: &str =
           WHEN run.status IN ('queued','awaiting_confirmation') THEN 2 ELSE 3 END";
 const EFFECTIVE_RECEIPT_SQL: &str =
     "(run.status NOT IN ('skipped','missed') OR owner.executor_kind='notification')";
+const UNKNOWN_RUN_CHANGED: &str = "运行状态已改变，请核对当前任务后再试。";
 const DAILY_OWNED_GRACE_SECONDS: i64 = 15 * 60;
 const AUTOMATION_COLUMNS_SQL: &str = "a.id,a.title,a.prompt,a.trigger_kind,a.trigger_value,a.enabled,a.permission_summary,a.executor_kind,a.script_path,a.script_args,a.working_dir,a.timeout_seconds,a.next_run_at,a.last_run_at,a.workspace_id";
 
@@ -49,7 +50,7 @@ pub use overview::{
 #[path = "automation_script_admission.rs"]
 mod script_admission;
 pub(crate) use maa::create_maa_automation_definition;
-pub use maa::create_maa_automation_impl;
+pub use maa::{create_maa_automation_impl, ExpectedMaaApp};
 
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
@@ -61,6 +62,7 @@ pub fn create_maa_automation(
     app_id: String,
     launch_emulator: bool,
     timeout_seconds: Option<u64>,
+    expected_app: ExpectedMaaApp,
 ) -> Result<Automation, String> {
     create_maa_automation_impl(
         &state,
@@ -70,6 +72,7 @@ pub fn create_maa_automation(
         app_id,
         launch_emulator,
         timeout_seconds,
+        expected_app,
     )
 }
 
@@ -176,6 +179,8 @@ pub struct AutomationRun {
     pub stop_control: Option<AutomationStopControl>,
     #[serde(rename = "ownerReviewedAt", skip_serializing_if = "Option::is_none")]
     pub owner_reviewed_at: Option<i64>,
+    #[serde(rename = "maaTasks", skip_serializing_if = "Option::is_none")]
+    pub maa_tasks: Option<crate::maa_routine::MaaTaskResults>,
 }
 
 #[derive(Debug)]
@@ -185,6 +190,7 @@ struct ScriptRunResult {
     exit_code: Option<i32>,
     output: String,
     supervisor_input_id: Option<String>,
+    maa_tasks: Option<crate::maa_routine::MaaTaskResults>,
 }
 
 /// Durable identity bridging one automation run to the Main-Agent turn that
@@ -516,6 +522,7 @@ fn execute_script_command(
             exit_code: None,
             output: String::new(),
             supervisor_input_id: None,
+            maa_tasks: None,
         });
     }
     crate::child_process_env::apply_minimal_child_environment(&mut command);
@@ -564,6 +571,7 @@ fn execute_script_command(
             exit_code: None,
             output: String::new(),
             supervisor_input_id: None,
+            maa_tasks: None,
         });
     }
     cleanup?;
@@ -575,6 +583,7 @@ fn execute_script_command(
             exit_code: stopped_status.and_then(|status| status.code()),
             output,
             supervisor_input_id: None,
+            maa_tasks: None,
         });
     }
     if timed_out {
@@ -584,6 +593,7 @@ fn execute_script_command(
             exit_code: stopped_status.and_then(|status| status.code()),
             output,
             supervisor_input_id: None,
+            maa_tasks: None,
         });
     }
     let status = status.ok_or_else(|| "脚本缺少退出状态".to_string())?;
@@ -596,6 +606,7 @@ fn execute_script_command(
             exit_code,
             output,
             supervisor_input_id: None,
+            maa_tasks: None,
         }
     } else {
         ScriptRunResult {
@@ -607,6 +618,7 @@ fn execute_script_command(
             exit_code,
             output,
             supervisor_input_id: None,
+            maa_tasks: None,
         }
     })
 }
@@ -632,6 +644,7 @@ fn execute_script(
         exit_code: None,
         output: error,
         supervisor_input_id: None,
+        maa_tasks: None,
     })
 }
 
@@ -1356,8 +1369,11 @@ pub async fn run_automation_now(
     app_handle: AppHandle,
     id: String,
     run_id: Option<String>,
+    expected_unknown_run_id: Option<String>,
 ) -> Result<ManualAutomationStart, String> {
-    if run_id.as_deref().is_some_and(|id| !is_manual_run_id(id)) {
+    if run_id.as_deref().is_some_and(|id| !is_manual_run_id(id))
+        || (expected_unknown_run_id.is_some() && run_id.is_none())
+    {
         return Ok(ManualAutomationStart::Rejected {
             error: "无效的自动化运行编号".into(),
         });
@@ -1370,6 +1386,7 @@ pub async fn run_automation_now(
             &state,
             &id,
             run_id.as_deref(),
+            expected_unknown_run_id.as_deref(),
             &|| {
                 let _ = blocking_app.emit("angelbot:automations-updated", ());
             },
@@ -1468,7 +1485,7 @@ fn run_automation_now_with_notification_impl(
     id: &str,
 ) -> Result<Option<ReminderNotification>, String> {
     // Development/test-only execution has no native notification handle.
-    run_automation_now_with_events_impl(state, id, None, &|| {}, &|_| {}).map_err(|error| {
+    run_automation_now_with_events_impl(state, id, None, None, &|| {}, &|_| {}).map_err(|error| {
         match error {
             ManualRunError::NotStarted(message) | ManualRunError::Unconfirmed(message) => message,
         }
@@ -1518,6 +1535,7 @@ fn run_automation_now_with_events_impl(
     state: &AppState,
     id: &str,
     manual_run_id: Option<&str>,
+    expected_unknown_run_id: Option<&str>,
     on_update: &dyn Fn(),
     on_complete: &dyn Fn(script_admission::OwnedRunOutcome),
 ) -> Result<Option<ReminderNotification>, ManualRunError> {
@@ -1540,10 +1558,12 @@ fn run_automation_now_with_events_impl(
         // stored definition before a ticket can start.
         drop(transaction);
         drop(conn);
-        let origin = manual_run_id.map_or(
-            script_admission::Origin::Manual,
-            script_admission::Origin::ManualRequest,
-        );
+        let origin = manual_run_id.map_or(script_admission::Origin::Manual, |run_id| {
+            script_admission::Origin::ManualRequest {
+                run_id,
+                expected_unknown_run_id,
+            }
+        });
         // Admission only creates a durable ticket. No process has started if it fails.
         match script_admission::admit(state, id, origin, now, on_update)
             .map_err(ManualRunError::NotStarted)?
@@ -1560,6 +1580,9 @@ fn run_automation_now_with_events_impl(
             script_admission::Admission::Consumed | script_admission::Admission::NotDue => {}
         }
         return Ok(None);
+    }
+    if expected_unknown_run_id.is_some() {
+        return Err(ManualRunError::NotStarted(UNKNOWN_RUN_CHANGED.into()));
     }
     // Keep the selected schedule and its update in one transaction so a
     // concurrent schedule edit cannot be overwritten with the old next time.
@@ -1626,6 +1649,7 @@ fn persist_agent_automation_run_in_tx(
             exit_code: None,
             output: String::new(),
             supervisor_input_id: Some(input.id),
+            maa_tasks: None,
         },
         now,
         claim_token,
@@ -1660,6 +1684,7 @@ fn pause_unsupported_schedule_in_tx(
             exit_code: None,
             output: String::new(),
             supervisor_input_id: None,
+            maa_tasks: None,
         },
         now,
         claim_token,
@@ -1681,6 +1706,7 @@ fn notification_run_result() -> ScriptRunResult {
         exit_code: None,
         output: String::new(),
         supervisor_input_id: None,
+        maa_tasks: None,
     }
 }
 
@@ -2999,22 +3025,57 @@ pub fn get_automation_runs_impl(
     state: &AppState,
     automation_id: &str,
 ) -> Result<Vec<AutomationRun>, String> {
+    query_automation_runs(state, automation_id, None)
+}
+
+#[tauri::command]
+pub fn get_automation_run(
+    state: State<AppState>,
+    workspace_id: String,
+    automation_id: String,
+    run_id: String,
+) -> Result<Option<AutomationRun>, String> {
+    get_automation_run_impl(&state, &workspace_id, &automation_id, &run_id)
+}
+
+pub fn get_automation_run_impl(
+    state: &AppState,
+    workspace_id: &str,
+    automation_id: &str,
+    run_id: &str,
+) -> Result<Option<AutomationRun>, String> {
+    Ok(query_automation_runs(state, automation_id, Some((workspace_id, run_id)))?.pop())
+}
+
+fn query_automation_runs(
+    state: &AppState,
+    automation_id: &str,
+    exact: Option<(&str, &str)>,
+) -> Result<Vec<AutomationRun>, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
+    let (filter, bindings): (_, &[&dyn rusqlite::ToSql]) = match &exact {
+        Some((workspace_id, run_id)) => (
+            "AND owner.workspace_id=?2 AND run.id=?3",
+            &[&automation_id, workspace_id, run_id],
+        ),
+        None => ("", &[&automation_id]),
+    };
     // Keep important receipts even if more than 20 later outcomes exist, but
     // preserve the chronological history contract for the selected rows.
     let sql = format!(
-        "SELECT id,status,summary,exit_code,output,started_at,notification_status,owner_reviewed_at,scheduled_at FROM (
+        "SELECT id,status,summary,exit_code,output,started_at,notification_status,owner_reviewed_at,scheduled_at,maa_tasks FROM (
              SELECT run.id,run.status,run.summary,run.exit_code,run.output,run.started_at,run.notification_status,run.owner_reviewed_at,run.scheduled_at,
+                    CASE WHEN owner.executor_kind='maa' THEN run.maa_tasks END AS maa_tasks,
                     run.rowid AS insertion_order
              FROM automation_runs run JOIN automations owner ON owner.id=run.automation_id
-             WHERE run.automation_id=?1
+             WHERE run.automation_id=?1 {filter}
              ORDER BY {},run.started_at DESC,run.rowid DESC LIMIT 20
          ) ORDER BY started_at DESC,insertion_order DESC",
         RECEIPT_PRIORITY_SQL
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map(params![automation_id], |r| {
+        .query_map(bindings, |r| {
             let notification_status: Option<String> = r.get(6)?;
             let summary: String = r.get(2)?;
             Ok(AutomationRun {
@@ -3032,6 +3093,7 @@ pub fn get_automation_runs_impl(
                 notification_status,
                 stop_control: None,
                 owner_reviewed_at: r.get(7)?,
+                maa_tasks: maa::read_tasks(r, 9)?,
             })
         })
         .map_err(|e| e.to_string())?;

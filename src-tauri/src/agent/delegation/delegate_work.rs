@@ -33,6 +33,10 @@ pub use super::delegation_issuance::ForegroundRunIdentity;
 pub type DelegateWorkInput = DelegationRequest;
 pub(crate) const CODEX_TOOL: &str = "delegate_codex_change";
 
+pub(crate) fn codex_cli_available() -> bool {
+    super::codex_cli::installed_executable().is_some()
+}
+
 #[derive(Clone)]
 pub struct DelegateWorkHandler {
     issuer: DelegationIssuance,
@@ -70,7 +74,7 @@ impl ToolHandler for ConfirmedCodexChange {
         if !context.is_confirmation_approval() {
             return self.execute(arguments, dir);
         }
-        if super::codex_cli::installed_executable().is_none() {
+        if !codex_cli_available() {
             return ToolResult::error(
                 CODEX_TOOL,
                 "未找到已安装的 Codex CLI；本次未派发，也未切换执行器。",
@@ -517,10 +521,10 @@ pub fn register(
         return;
     };
     let codex = Tool::new(CODEX_TOOL,
-        "Queue a bounded coding task for the installed Codex CLI, only when the user explicitly requests Codex. User approval is mandatory. Codex runs in the candidate worktree; it cannot apply the result to the project.",
+        "Propose a bounded project change to Codex when it needs coordinated implementation and verification, or when the user requests Codex. This call shows the goal for approval; only approval queues work in a candidate worktree. Applying the reviewed change requires a separate decision. Handle small edits directly. Respect a request to work without delegation.",
         json!({"type":"object","additionalProperties":false,"required":["goal"],"properties":{"goal":{"type":"string","minLength":1,"maxLength":600}}}))
         .with_confirmation(true).with_label("委派给 Codex")
-        .with_prompt_snippet("仅在用户明确要求把编程任务交给 Codex 时使用 delegate_codex_change。目标只包含完成当前项目任务所需信息，不附加会话历史、个人记忆或密钥。等待用户确认；不可用时报告原因，不自动改用其他执行器。");
+        .with_prompt_snippet("普通小改动由你完成。用户点名 Codex，或项目改动需要跨模块协调并验证、适合在候选工作树独立交付时，可直接调用 delegate_codex_change 提议委派。目标写明要改什么、怎样验收，只提供任务所需信息，不附加会话历史、个人记忆或密钥。宿主会展示一次具体审批，批准前 Codex 不启动，无需先在聊天里再问一遍。用户要求亲自处理、禁止外包或已拒绝此次委派时不再提议；不可用时说明已知原因。");
     registry.register(
         codex,
         Arc::new(ConfirmedCodexChange(DelegateWorkHandler::new(

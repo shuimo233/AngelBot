@@ -7,6 +7,11 @@
 }
 .workspace-automation-indicator:hover { background: var(--ui-hover); color: var(--color-text); }
 .workspace-automation-indicator:focus-visible { outline: 2px solid var(--color-accent-border); outline-offset: 2px; }
+.workspace-automation-notice { display: inline-flex; align-items: center; min-width: 0; }
+.workspace-automation-receipt { display: inline-flex; gap: 3px; align-items: baseline; }
+.workspace-automation-receipt > span { overflow: hidden; text-overflow: ellipsis; }
+.workspace-automation-dismiss { flex: none; font-size: 16px; }
+.chat-header-right:has(.workspace-automation-notice) { max-width: calc(100% - 44px); min-width: 0; }
 
 .workspace-reminders-content { display: grid; gap: var(--ui-space-3); }
 .workspace-reminders-section h4 { margin: 0 0 var(--ui-space-2); font-size: var(--ui-size-sm); font-weight: 600; }

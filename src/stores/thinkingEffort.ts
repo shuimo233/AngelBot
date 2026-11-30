@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 
-export type ThinkingEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type ThinkingEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
 
 export type ThinkingCapability = {
   options: ThinkingEffort[];
@@ -10,7 +10,7 @@ export type ThinkingCapability = {
 };
 
 interface ThinkingEffortState {
-  effort: ThinkingEffort;
+  effort?: ThinkingEffort;
   legacyEffort: boolean;
   setEffort: (effort: ThinkingEffort) => void;
 }
@@ -18,7 +18,7 @@ interface ThinkingEffortState {
 export const useThinkingEffortStore = create<ThinkingEffortState>()(
   persist(
     (set) => ({
-      effort: 'medium',
+      effort: undefined,
       legacyEffort: false,
       setEffort: (effort) => set({ effort, legacyEffort: false }),
     }),
@@ -30,7 +30,7 @@ export const useThinkingEffortStore = create<ThinkingEffortState>()(
         if (effort === 'low' || effort === 'medium' || effort === 'high') {
           return { effort, legacyEffort: true };
         }
-        return { effort: 'medium', legacyEffort: false };
+        return { legacyEffort: false };
       },
     }
   )

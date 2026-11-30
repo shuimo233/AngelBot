@@ -4,10 +4,12 @@ import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ComposerInput, type ComposerInputProps, type ComposerInputHandle, type ComposerSendResult } from './ComposerInput';
 import {
+  chatgptPlanModels,
   getAgentExecutionPermission,
   setAgentExecutionPermission,
 } from '$lib/commands/settings';
 import { useThinkingEffortStore } from '$stores/thinkingEffort';
+import { useConversationModelOptionsStore } from '$stores/conversationModelOptions';
 import { useExecutionPermissionStore } from '$stores/executionPermission';
 import { usePreferencesStore } from '$stores/preferences';
 import { useSettingsStore } from '$stores/settings';
@@ -17,6 +19,7 @@ import { extractDocumentText } from '$lib/commands/message';
 vi.mock('$lib/commands/message', () => ({ extractDocumentText: vi.fn() }));
 
 vi.mock('$lib/commands/settings', () => ({
+  chatgptPlanModels: vi.fn(),
   getAgentExecutionPermission: vi.fn(),
   setAgentExecutionPermission: vi.fn(),
 }));
@@ -30,6 +33,7 @@ describe('ComposerInput execution permission', () => {
     vi.stubEnv('MODE', 'development');
     setPermissionMock.mockImplementation(async (permission) => permission);
     useThinkingEffortStore.setState({ effort: 'medium', legacyEffort: false });
+    useConversationModelOptionsStore.setState({ defaultFastMode: undefined, conversations: {} });
     useSettingsStore.setState({ activeApiConfig: {
       ...useSettingsStore.getInitialState().activeApiConfig,
       provider: 'openai', model: 'gpt-6-luna', protocol: 'openai_responses',
@@ -60,7 +64,7 @@ describe('ComposerInput execution permission', () => {
     const fullAccess = permission.getByRole('button', { name: '完全访问' });
     expect(fullAccess).toHaveAttribute('aria-pressed', 'true');
     expect(fullAccess).toHaveAccessibleDescription('自动调用已授权工具。受保护操作仍需确认。');
-    expect(permission.getByRole('button', { name: '工作区自动' })).toHaveAccessibleDescription(/已启用的 MCP.*其他文件操作按规则确认/);
+    expect(permission.getByRole('button', { name: '工作区自动' })).toHaveAccessibleDescription(/已授权目录新建、修改或覆盖文件.*已启用的 MCP/);
   });
 
   it('keeps advanced model and reasoning choices behind one clear disclosure', async () => {
@@ -69,6 +73,7 @@ describe('ComposerInput execution permission', () => {
 
     render(
       <ComposerInput
+        sessionId="configured-session"
         value=""
         onChange={vi.fn()}
         onSend={vi.fn()}
@@ -87,7 +92,8 @@ describe('ComposerInput execution permission', () => {
     expect(screen.getByRole('button', { name: '请求批准' })).toHaveAttribute('aria-pressed', 'true');
 
     await user.click(screen.getByRole('button', { name: '超高' }));
-    expect(useThinkingEffortStore.getState().effort).toBe('xhigh');
+    expect(useConversationModelOptionsStore.getState().conversations['configured-session']?.thinkingEffort).toBe('xhigh');
+    expect(useThinkingEffortStore.getState().effort).toBe('medium');
     const reasoningModel = useSettingsStore.getState().activeApiConfig;
     act(() => useSettingsStore.setState({ activeApiConfig: {
       ...reasoningModel, model: 'gpt-4.1', reasoning: { options: [], default_effort: null },
@@ -101,6 +107,41 @@ describe('ComposerInput execution permission', () => {
     await user.keyboard('{Escape}');
     expect(screen.queryByRole('button', { name: '深入' })).not.toBeInTheDocument();
     expect(options).toHaveFocus();
+  });
+
+  it('keeps account model choices, thinking and speed scoped to a conversation', async () => {
+    const user = userEvent.setup();
+    getPermissionMock.mockResolvedValue('ask');
+    vi.mocked(chatgptPlanModels).mockResolvedValue([
+      { id: 'gpt-6-sol', name: 'Sol', reasoning: { options: ['medium', 'ultra'], default_effort: 'medium' }, fast_mode_supported: true },
+      { id: 'known-without-controls', name: '基础模型', fast_mode_supported: false },
+    ]);
+    useSettingsStore.setState(state => ({ activeApiConfig: { ...state.activeApiConfig,
+      authMode: 'chatgpt_plan', planEnabled: true, credentialRef: 'fixture', fastModeSupported: true,
+    } }));
+    useConversationModelOptionsStore.setState({ defaultFastMode: true });
+    const { rerender } = render(<AttachmentComposer sessionId="session-one" scopeKey="session-one" />);
+    await user.click(screen.getByRole('button', { name: '对话选项' }));
+    const models = screen.getByRole('combobox', { name: '会话模型' });
+    await waitFor(() => expect(models).toBeEnabled());
+    await user.selectOptions(models, 'gpt-6-sol');
+    await user.click(screen.getByRole('button', { name: '极高' }));
+    await user.click(within(screen.getByRole('group', { name: '快速模式' })).getByRole('button', { name: '标准' }));
+    expect(screen.getByRole('button', { name: '极高' })).toHaveAttribute('aria-pressed', 'true');
+    expect(useConversationModelOptionsStore.getState().conversations['session-one']).toMatchObject({
+      model: { id: 'gpt-6-sol' }, thinkingEffort: 'ultra', fastMode: false,
+    });
+    await user.selectOptions(models, 'known-without-controls');
+    expect(screen.queryByRole('group', { name: '思考强度' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('group', { name: '快速模式' })).not.toBeInTheDocument();
+    await user.selectOptions(models, 'gpt-6-sol');
+    expect(screen.getByRole('button', { name: '极高' })).toHaveAttribute('aria-pressed', 'true');
+    rerender(<AttachmentComposer sessionId="session-two" scopeKey="session-two" />);
+    await user.click(screen.getByRole('button', { name: '对话选项' }));
+    expect(screen.getByRole('combobox', { name: '会话模型' })).toHaveValue('');
+    expect(screen.getByRole('button', { name: '默认 · 快速' })).toHaveAttribute('aria-pressed', 'true');
+    expect(useSettingsStore.getState().activeApiConfig.model).toBe('gpt-6-luna');
+    expect(setPermissionMock).not.toHaveBeenCalled();
   });
 
   it('updates the composer when the shared settings page commits a permission change', async () => {
@@ -161,6 +202,28 @@ describe('ComposerInput text files', () => {
     useExecutionPermissionStore.setState({ permission: 'ask', loading: false, saving: false, error: null });
   });
 
+  it('shows starter actions only for a model-ready, idle draft without files', async () => {
+    const user = userEvent.setup();
+    const original = useSettingsStore.getState();
+    const config = { ...useSettingsStore.getInitialState().activeApiConfig, provider: 'anthropic' as const, model: 'configured', apiKey: '', hasApiKey: false };
+    useSettingsStore.setState({ activeApiConfig: config, apiConfigLoaded: true, apiConfigLoadError: null });
+    try {
+      render(<AttachmentComposer idleContent={<button type="button">起始示例</button>} />);
+      expect(screen.queryByRole('button', { name: '起始示例' })).not.toBeInTheDocument();
+      act(() => useSettingsStore.setState({ activeApiConfig: { ...config, hasApiKey: true } }));
+      expect(screen.getByRole('button', { name: '起始示例' })).toBeVisible();
+      await user.upload(screen.getByLabelText('选择文本附件'), new File(['snapshot'], 'draft.txt'));
+      await screen.findByText('draft.txt');
+      expect(screen.queryByRole('button', { name: '起始示例' })).not.toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: '移除附件 draft.txt' }));
+      expect(screen.getByRole('button', { name: '起始示例' })).toBeVisible();
+      await user.type(screen.getByRole('textbox', { name: '消息输入' }), '有内容');
+      expect(screen.queryByRole('button', { name: '起始示例' })).not.toBeInTheDocument();
+    } finally {
+      act(() => useSettingsStore.setState(original));
+    }
+  });
+
   it.each([
     ['not_sent', false], ['not_sent', true], ['unknown', false], ['unknown', true],
   ] as const)('preserves an unsent or unconfirmed draft without conflating delivery (%s, attachment=%s)', async (result, hasAttachment) => {
@@ -199,7 +262,7 @@ describe('ComposerInput text files', () => {
     render(<AttachmentComposer onSend={onSend} />);
     await user.upload(screen.getByLabelText('选择文本附件'), new File(['one,two\n1,2'], 'tasks.csv'));
     expect(await screen.findByText('tasks.csv')).toBeInTheDocument();
-    expect(screen.getByText(/发送后内容将交给当前配置的模型/)).toBeVisible();
+    expect(screen.getByText('普通附件的文字随消息发给模型。')).toBeVisible();
     expect(screen.getByLabelText('附件文字 tasks.csv')).not.toBeVisible();
     await user.click(screen.getByText('tasks.csv'));
     expect(screen.getByLabelText('附件文字 tasks.csv')).toBeVisible();
@@ -317,7 +380,11 @@ describe('ComposerInput text files', () => {
       expect(screen.getByText(/正在读取文件文字/)).toBeVisible();
       const snapshot = { name, text: `【${extension.toUpperCase()} 文字快照】\n正文` };
       await act(async () => finish(snapshot));
+      expect(screen.getByText('普通附件的文字随消息发给模型。')).toBeVisible();
+      expect(screen.getByText(notice)).not.toBeVisible();
+      await user.click(screen.getByText(name));
       expect(screen.getByText(notice)).toBeVisible();
+      expect(screen.getByLabelText(`附件文字 ${name}`)).toHaveAccessibleDescription(notice);
       await user.click(screen.getByRole('button', { name: '发送' }));
       expect(onSend).toHaveBeenCalledWith('', [snapshot]);
       expect(screen.getByRole('alert')).toHaveTextContent('附件仍保留');

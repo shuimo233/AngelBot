@@ -9,12 +9,17 @@
 - Collect review findings and finish the intended edits before final verification.
   Reuse evidence that remains valid; do not repeat reads, tests or reviews without
   a changed input, acceptance condition or unresolved finding.
-- Put manual build/test logs in ignored `logs/` or existing `src-tauri/target/`
-  evidence paths, not the repository root. Use task-owned temporary locations;
-  do not sweep runtime data or delete files solely because their names look temporary.
+- Group new manual test logs, screenshots and receipts in `logs/runs/<task>/<run>/`.
+  Keep a report with its evidence. Use `artwork/local/prototypes/<topic>/` for
+  standalone UI drafts. Keep existing replay paths and task-owned native evidence
+  in place when tooling reads them. Do not sweep runtime data or delete files
+  solely because their names look temporary.
 
 ## Execution cadence
 
+- By default, delegate implementation, research and focused checks to other
+  agents or existing project chats. The coordinating chat owns priorities,
+  integration, review and final acceptance.
 - Use the latest local `docs/current-roadmap.md` and the user's current request
   to choose the next approved milestone. Do not substitute an older public copy
   or expand the product scope to keep working. Choose ordinary implementation

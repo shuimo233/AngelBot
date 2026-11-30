@@ -155,6 +155,8 @@ pub enum AgentEvent {
     /// Error occurred during agent execution
     Error {
         code: ErrorCode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_failure: Option<crate::llm::LlmFailureKind>,
         message: String,
         #[serde(default)]
         recoverable: bool,
@@ -719,6 +721,7 @@ macro_rules! agent_event {
     (Error, $code:expr, $message:expr) => {
         AgentEvent::Error {
             code: $code,
+            model_failure: None,
             message: $message.to_string(),
             recoverable: false,
             turn_id: None,

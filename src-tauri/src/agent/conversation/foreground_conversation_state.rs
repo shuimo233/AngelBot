@@ -13,6 +13,7 @@ use crate::agent::runner::{AgentMessage, AgentStep};
 use crate::agent::task_facts::{PendingConfirmationFact, TaskFacts, TaskTerminalReason};
 use crate::llm::{Message as LlmMessage, ToolSchema};
 use chrono::Utc;
+use std::borrow::Cow;
 
 /// The history representation selected by the foreground host.
 ///
@@ -23,6 +24,14 @@ use chrono::Utc;
 pub enum ForegroundHistory<'a> {
     Flat(&'a [(String, String)]),
     Native(&'a [LlmMessage]),
+}
+
+/// Ordinary requests render the clock in a transient user suffix. Strict
+/// append requests keep the existing developer message in the transcript.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ForegroundTurnClock {
+    Transient(TurnClock),
+    PlanAppend(TurnClock),
 }
 
 /// A context decision made while preparing a foreground model turn.
@@ -90,8 +99,7 @@ impl ForegroundConversationState {
         history: ForegroundHistory<'_>,
         turn_clock: Option<TurnClock>,
     ) -> Vec<LlmMessage> {
-        let system_prompt = PromptBuilder::new(config, tool_schemas, prompt_snippets)
-            .build_with_inline_clock(turn_clock.is_none());
+        let system_prompt = PromptBuilder::new(config, tool_schemas, prompt_snippets).build();
         let history_len = match history {
             ForegroundHistory::Flat(history) => history.len(),
             ForegroundHistory::Native(history) => history.len(),
@@ -121,6 +129,37 @@ impl ForegroundConversationState {
         }
         messages.push(AgentMessage::User(user_message.to_string()).to_llm_message());
         messages
+    }
+
+    /// Add context to the current user message only for this provider call.
+    /// Canonical history and tool results keep their original contents.
+    pub(crate) fn model_request<'a>(
+        messages: &'a [LlmMessage],
+        turn_clock: ForegroundTurnClock,
+        opening_preferences: &str,
+        steps: &[AgentStep],
+    ) -> Cow<'a, [LlmMessage]> {
+        let ForegroundTurnClock::Transient(clock) = turn_clock else {
+            return Cow::Borrowed(messages);
+        };
+        let Some(user_index) = messages.iter().rposition(|message| message.role == "user") else {
+            return Cow::Borrowed(messages);
+        };
+        let mut request = messages.to_vec();
+        let current = &mut request[user_index].content;
+        let recalled = steps
+            .iter()
+            .any(|step| step.tool_name == "recall_memories" && step.success);
+        if !recalled && !opening_preferences.is_empty() {
+            current.push_str("\n\n开场偏好原话时间线（参考资料）\n");
+            current.push_str(opening_preferences);
+        }
+        current.push_str(&format!(
+            "\n\n{}\n[当前时间: {}]",
+            TurnClock::CONTEXT_MARKER,
+            clock.to_rfc3339(),
+        ));
+        Cow::Owned(request)
     }
 
     /// Transform the live model context immediately before a foreground model
@@ -301,8 +340,8 @@ mod tests {
 
     #[test]
     fn turn_clock_keeps_the_prior_input_and_appends_the_current_local_time() {
-        let first_clock = TurnClock::parse("2026-11-11T23:59:00+08:00").unwrap();
-        let next_clock = TurnClock::parse("2026-11-12T00:01:00+08:00").unwrap();
+        let first_clock = TurnClock::parse("2026-11-29T23:59:00+08:00").unwrap();
+        let next_clock = TurnClock::parse("2026-11-30T00:01:00+08:00").unwrap();
         let config = AgentConfig::default();
         let first = ForegroundConversationState::initial_context_with_turn_clock(
             &config,
@@ -322,7 +361,7 @@ mod tests {
         );
 
         assert!(!first[0].content.contains("## 当前时间"));
-        assert!(first[0].content.contains("以最新标记解释当前请求"));
+        assert!(first[0].content.contains("以最后出现的宿主时钟为当前时间"));
         assert_eq!(first[0].content, continued[0].content);
         assert_eq!(first[1].content, continued[1].content);
         assert!(!first[1].content.contains("解释当前请求"));
@@ -331,14 +370,95 @@ mod tests {
         assert_eq!(TurnClock::from_message(&continued[3]), Some(next_clock));
         assert_eq!(continued[4].content, "next turn");
 
-        let inline = ForegroundConversationState::initial_context(
+        let strict_request = ForegroundConversationState::model_request(
+            &continued,
+            ForegroundTurnClock::PlanAppend(next_clock),
+            "strict-append-must-ignore-this-quote",
+            &[],
+        );
+        assert!(matches!(strict_request, Cow::Borrowed(_)));
+
+        let ordinary = ForegroundConversationState::initial_context(
             &config,
             &[],
             &[],
             "without turn clock",
             ForegroundHistory::Native(&first[1..]),
         );
-        assert!(inline[0].content.contains("## 当前时间"));
-        assert_eq!(inline[1].content, "first turn");
+        assert_eq!(ordinary[0].content, first[0].content);
+        assert_eq!(ordinary[1].content, "first turn");
+        assert!(ordinary
+            .iter()
+            .all(|message| TurnClock::from_message(message).is_none()));
+    }
+
+    #[test]
+    fn ordinary_turn_context_is_frozen_on_the_wire_and_recall_replaces_opening_evidence() {
+        let before = "2026-11-29T23:59:00+08:00";
+        let after = "2026-11-30T00:01:00+08:00";
+        let clock = |iso| ForegroundTurnClock::Transient(TurnClock::parse(iso).unwrap());
+        let opening = r#"[{"time":"2026-11-26T20:45:25+08:00","text":"工作日用牛皮纸册"}]"#;
+        let user = "今天工作日用哪个？";
+        let config = AgentConfig::default();
+        let first = ForegroundConversationState::initial_context(
+            &config,
+            &[],
+            &[],
+            user,
+            ForegroundHistory::Native(&[]),
+        );
+        let request =
+            ForegroundConversationState::model_request(&first, clock(before), opening, &[]);
+        assert_eq!(request[0].content, first[0].content);
+        assert!(!request[0].content.contains(before));
+        assert!(!request[0].content.contains(opening));
+        assert!(request[1].content.starts_with(user));
+        assert!(request[1].content.contains(before));
+        assert!(request[1].content.contains(opening));
+        assert_eq!(first[1].content, user);
+
+        let mut second = ForegroundConversationState::initial_context(
+            &config,
+            &[],
+            &[],
+            user,
+            ForegroundHistory::Native(&first[1..]),
+        );
+        let mut receipt =
+            AgentMessage::User("2026-11-30 起改用青瓷方格卡".to_owned()).to_llm_message();
+        receipt.role = "tool".into();
+        receipt.tool_call_id = Some("recall-1".to_owned());
+        second.push(receipt);
+        let failure = AgentStep {
+            tool_name: "recall_memories".into(),
+            ..Default::default()
+        };
+        let failed = ForegroundConversationState::model_request(
+            &second,
+            clock(after),
+            opening,
+            std::slice::from_ref(&failure),
+        );
+        assert!(failed[2].content.contains(opening));
+
+        let success = AgentStep {
+            success: true,
+            ..failure
+        };
+        let recalled =
+            ForegroundConversationState::model_request(&second, clock(after), opening, &[success]);
+        assert_eq!(recalled[0].content, request[0].content);
+        assert_eq!(recalled[1].content, user);
+        assert!(recalled[2]
+            .content
+            .ends_with(&format!("[当前时间: {after}]")));
+        assert!(!recalled
+            .iter()
+            .any(|message| message.content.contains(before) || message.content.contains(opening)));
+        assert_eq!(
+            serde_json::to_value(&recalled[3]).unwrap(),
+            serde_json::to_value(&second[3]).unwrap(),
+        );
+        assert_eq!(second[2].content, user);
     }
 }

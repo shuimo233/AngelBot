@@ -94,7 +94,7 @@ pub fn create_provider_with_credentials(
     config: &ProviderConfig,
     source: Option<Arc<dyn ModelCredentialSource>>,
 ) -> Result<Box<dyn LlmProvider>, String> {
-    create_bound_provider(config, source, None)
+    create_bound_provider(config, source, None, None)
 }
 
 struct ForegroundBinding<'a> {
@@ -102,10 +102,20 @@ struct ForegroundBinding<'a> {
     cache_session_id: Option<&'a str>,
 }
 
+pub(super) fn requested_service_tier(
+    config: &ProviderConfig,
+    fast_mode: Option<bool>,
+) -> Option<&'static str> {
+    fast_mode
+        .filter(|_| fast_mode_supported(config))
+        .map(|fast| if fast { "priority" } else { "default" })
+}
+
 fn create_bound_provider(
     config: &ProviderConfig,
     source: Option<Arc<dyn ModelCredentialSource>>,
     foreground: Option<ForegroundBinding<'_>>,
+    fast_mode: Option<bool>,
 ) -> Result<Box<dyn LlmProvider>, String> {
     let mut config = config.clone();
     if config.base_url.is_empty() {
@@ -121,12 +131,14 @@ fn create_bound_provider(
     if config.requires_api_key() && config.api_key.trim().is_empty() {
         return Err("API Key is required for the selected provider".into());
     }
+    let service_tier = requested_service_tier(&config, fast_mode);
     match config.effective_protocol() {
         ModelProtocol::OpenaiResponses => {
             let credentials = source.unwrap_or_else(|| {
                 StaticCredentialSource::new(config.api_key.clone(), config.credential_identity())
             });
-            let provider = OpenAiResponsesProvider::new(&config, credentials)?;
+            let provider =
+                OpenAiResponsesProvider::new(&config, credentials)?.with_service_tier(service_tier);
             Ok(Box::new(match foreground {
                 Some(binding) => {
                     let provider = provider.with_foreground_websocket(binding.slot);
@@ -147,14 +159,17 @@ fn create_bound_provider(
             )
             .with_endpoint(config.base_url, config.provider),
         )),
-        ModelProtocol::OpenaiChatCompletions => Ok(Box::new(OpenAiCompatibleProvider::new(
-            config.api_key,
-            config.model,
-            config.base_url,
-            config.max_tokens,
-            config.temperature,
-            config.provider,
-        ))),
+        ModelProtocol::OpenaiChatCompletions => Ok(Box::new(
+            OpenAiCompatibleProvider::new(
+                config.api_key,
+                config.model,
+                config.base_url,
+                config.max_tokens,
+                config.temperature,
+                config.provider,
+            )
+            .with_service_tier(service_tier),
+        )),
     }
 }
 
@@ -162,15 +177,16 @@ pub fn create_provider_for_app(
     config: &ProviderConfig,
     app: Option<&tauri::AppHandle>,
 ) -> Result<Box<dyn LlmProvider>, String> {
-    create_app_provider(config, app, ForegroundRoute::Disabled)
+    create_app_provider(config, app, ForegroundRoute::Disabled, None)
 }
 
 /// A foreground execution owns its connection until its final tool step or cancellation.
 pub(crate) fn create_foreground_provider_for_app(
     config: &ProviderConfig,
     app: Option<&tauri::AppHandle>,
+    fast_mode: Option<bool>,
 ) -> Result<Box<dyn LlmProvider>, String> {
-    create_app_provider(config, app, ForegroundRoute::OneTurn)
+    create_app_provider(config, app, ForegroundRoute::OneTurn, fast_mode)
 }
 
 /// Only admitted append turns may share the transport. Each turn still owns
@@ -180,6 +196,7 @@ pub(crate) fn create_session_foreground_provider_for_app(
     app: Option<&tauri::AppHandle>,
     session_id: &str,
     execution_permission: &str,
+    fast_mode: Option<bool>,
 ) -> Result<Box<dyn LlmProvider>, String> {
     create_app_provider(
         config,
@@ -188,6 +205,7 @@ pub(crate) fn create_session_foreground_provider_for_app(
             session_id,
             execution_permission,
         },
+        fast_mode,
     )
 }
 
@@ -214,12 +232,13 @@ fn create_app_provider(
     config: &ProviderConfig,
     app: Option<&tauri::AppHandle>,
     route: ForegroundRoute<'_>,
+    fast_mode: Option<bool>,
 ) -> Result<Box<dyn LlmProvider>, String> {
     if config.auth_mode != ModelAuthMode::ChatgptPlan {
         if let ForegroundRoute::Session { session_id, .. } = route {
             invalidate_foreground_websocket_for_app(app, session_id);
         }
-        return create_bound_provider(config, None, None);
+        return create_bound_provider(config, None, None, fast_mode);
     }
 
     let app = app.ok_or("ChatGPT plan credential store is unavailable")?;
@@ -266,7 +285,7 @@ fn create_app_provider(
             })
         }
     };
-    create_bound_provider(config, Some(source), slot)
+    create_bound_provider(config, Some(source), slot, fast_mode)
 }
 
 #[cfg(test)]

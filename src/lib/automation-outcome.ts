@@ -1,4 +1,4 @@
-import type { AutomationRunSummary } from '$lib/commands/automation';
+import type { AutomationRunSummary, MaaTaskReceipt, MaaTaskResults, MaaTaskStatus } from '$lib/commands/automation';
 
 type WorkspaceAction = '确认' | '继续处理' | '查看结果' | '查看进度';
 
@@ -7,7 +7,43 @@ type AutomationOutcome = {
   state: 'completed' | 'verify' | 'attention' | 'pending' | 'neutral';
   guidance?: string;
   workspaceAction?: WorkspaceAction;
+  unconfirmedTaskCount?: number;
 };
+
+const maaTaskNames = new Map([
+  ['StartUp', '启动游戏'], ['CloseDown', '关闭游戏'], ['Fight', '刷理智'],
+  ['Recruit', '自动公招'], ['Infrast', '基建换班'], ['Mall', '信用收支'],
+  ['Award', '领取奖励'], ['Roguelike', '集成战略'], ['Copilot', '自动作战'],
+  ['SSSCopilot', '保全派驻'], ['ParadoxCopilot', '悖论模拟'], ['Depot', '仓库识别'],
+  ['OperBox', '干员识别'], ['Reclamation', '生息演算'],
+]);
+
+const maaTaskStatus: Record<MaaTaskStatus, string> = {
+  completed: 'MAA 报告完成',
+  failed: 'MAA 报告失败',
+  unconfirmed: '未收到结束结果',
+};
+
+export function maaTaskName(task: MaaTaskReceipt): string {
+  return task.chain ? maaTaskNames.get(task.chain) ?? task.chain : `任务 #${task.taskId}`;
+}
+
+export function maaTaskResultLabel(task: MaaTaskReceipt): string {
+  return maaTaskStatus[task.status];
+}
+
+export function maaTaskSummary(results?: MaaTaskResults): string | undefined {
+  if (!results?.items.length) return undefined;
+  const attention = results.items.filter(task => task.status !== 'completed');
+  const tasks = attention.length ? attention : results.items;
+  const first = tasks.slice(0, 3);
+  const remainder = tasks.length - first.length;
+  return [
+    ...first.map(task => `${maaTaskName(task)}（${maaTaskResultLabel(task)}）`),
+    remainder > 0 ? `其余 ${remainder} 项见运行记录` : undefined,
+    results.omitted > 0 ? `另有 ${results.omitted} 项超出记录上限` : undefined,
+  ].filter(Boolean).join('、');
+}
 
 /** A newer missed slot can take precedence over retained, settled evidence. */
 export function shouldPrioritizeMissedSlot(
@@ -24,23 +60,19 @@ export function automationOutcome(executorKind: string, run: AutomationRunSummar
   const reminder = executorKind === 'notification';
   switch (run.status) {
     case 'queued':
-      return { label: '排队中', state: 'pending', guidance: '等待主 Agent 处理' };
+      return { label: '排队中', state: 'pending' };
     case 'running':
       if (agent) return { label: '执行中', state: 'pending', workspaceAction: '查看进度' };
-      if (run.stopControl === 'requested') return { label: '正在停止', state: 'pending', guidance: '正在清理本次运行，等待结束回执。' };
-      return {
-        label: '已登记，等待结果', state: 'pending',
-        guidance: run.stopControl === 'available' ? '停止针对本次运行，暂停影响后续调度。' : '只有开始回执，运行状态待确认。',
-      };
+      return { label: run.stopControl === 'requested' ? '正在停止' : '等待运行结果', state: 'pending' };
     case 'awaiting_confirmation':
       return { label: '等待确认', state: 'attention', workspaceAction: agent ? '确认' : undefined };
     case 'attention_required':
       if (run.ownerReviewedAt != null) {
-        return { label: '结果未知 · 已核对', state: 'neutral' };
+        return { label: '已核对，结果未知', state: 'neutral' };
       }
       return {
         label: '结果未知', state: 'attention',
-        guidance: `请核对${maa ? ' MAA 的队列' : local ? '脚本的执行' : '实际'}状态，确认本次已结束。`,
+        guidance: maa ? '请确认 MAA 队列是否已结束。' : local ? '请确认脚本是否已结束。' : '请确认本次运行是否已结束。',
       };
     case 'needs_attention':
       return {
@@ -49,8 +81,8 @@ export function automationOutcome(executorKind: string, run: AutomationRunSummar
       };
     case 'failed':
       return {
-        label: maa ? '队列有失败' : '执行失败', state: 'attention', workspaceAction: agent ? '继续处理' : undefined,
-        guidance: maa ? '请在 MAA 核对失败项。' : local ? '请检查运行输出和实际结果。' : undefined,
+        label: maa ? 'MAA 有任务失败' : '执行失败', state: 'attention', workspaceAction: agent ? '继续处理' : undefined,
+        guidance: maa ? '请到 MAA 查看失败项。' : local ? '请查看运行记录并核对实际结果。' : undefined,
       };
     case 'timed_out':
       return { label: '已超时', state: 'attention', guidance: '请核对实际结果后再重试。' };
@@ -59,10 +91,16 @@ export function automationOutcome(executorKind: string, run: AutomationRunSummar
         guidance: agent ? undefined : '请核对实际结果后再重试。' };
     case 'completed':
       if (agent) return { label: '已完成', state: 'completed', workspaceAction: '查看结果' };
-      if (reminder) return { label: '提醒已触发', state: 'neutral', guidance: 'Windows 通知送达情况未知。' };
+      if (reminder) return { label: '提醒已触发', state: 'neutral', guidance: '请查看 Windows 通知确认是否收到。' };
+      if (maa && run.maaTasks?.items.length) {
+        const unconfirmed = run.maaTasks.items.filter(task => task.status === 'unconfirmed').length;
+        return unconfirmed
+          ? { label: '队列已结束', state: 'verify', guidance: '请到 MAA 查看未确认项。', unconfirmedTaskCount: unconfirmed }
+          : { label: '队列已结束', state: 'neutral' };
+      }
       return {
         label: maa ? '队列已结束' : local ? '脚本已结束' : '执行已结束', state: 'verify',
-        guidance: maa ? '请到 MAA 核对游戏结果。' : '业务结果待核对。',
+        guidance: maa ? '请到 MAA 核对游戏结果。' : '请核对实际结果。',
       };
     case 'cancelled':
       return { label: local ? '已停止' : '已取消', state: 'neutral', guidance: local ? '已发生的操作不会撤回。' : undefined };

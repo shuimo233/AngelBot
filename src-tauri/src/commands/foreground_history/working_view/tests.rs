@@ -351,7 +351,7 @@ fn oversized_plan_history_projects_receipts_and_keeps_user_turn_clock() {
     use crate::agent::prompt::TurnClock;
 
     let conn = seed();
-    let time = "2026-11-12T23:59:59+08:00";
+    let time = "2026-11-29T23:59:00.000+08:00";
     let content = "x".repeat(PLAN_NATIVE_BYTES);
     conn.execute(
         "UPDATE messages SET content=?1,metadata=?2 WHERE id='u'",
@@ -367,6 +367,10 @@ fn oversized_plan_history_projects_receipts_and_keeps_user_turn_clock() {
     assert_eq!(
         TurnClock::from_message(&selected.messages[0]),
         TurnClock::parse(time)
+    );
+    assert_eq!(
+        selected.messages[0].content,
+        format!("{}\n{time}", TurnClock::MARKER)
     );
     assert_eq!(selected.messages[1].role, "user");
     assert_eq!(selected.messages[1].content, content);

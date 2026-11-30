@@ -59,6 +59,47 @@ describe('WorkspaceActivityCapsule', () => {
     });
   });
 
+  it('opens the exact delegation from one row, keeps decisions first and historical work in the workbench', () => {
+    const projection = useWorkspaceActivityStore.getState().projection!;
+    const work = projection.work[0];
+    const decision = { ...work, id: 'awaiting', goal: '核对导出文件', status: 'needsDecision' as const };
+    const history = { ...work, id: 'finished', goal: '较早委派', status: 'completed' as const };
+    useWorkspaceActivityStore.setState({ projection: { ...projection,
+      work: [history, work, decision],
+      pendingDecisions: [{ workId: decision.id, goal: decision.goal, questions: ['采用哪个版本？'], risks: [], updatedAt: 1 }],
+    } });
+    const open = vi.fn();
+    const view = render(<WorkspaceActivityCapsule onOpenDelegation={open} />);
+    const buttons = screen.getAllByRole('button');
+    expect(buttons).toHaveLength(2);
+    expect(buttons[0]).toHaveTextContent('核对导出文件');
+    fireEvent.click(buttons[0]);
+    expect(open).toHaveBeenLastCalledWith('awaiting');
+    fireEvent.click(buttons[1]);
+    expect(open).toHaveBeenLastCalledWith('delegation-1');
+    view.rerender(<WorkspaceActivityCapsule mode="panel" onOpenDelegation={open} />);
+    expect(screen.getAllByText(decision.goal)).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: /较早委派.*已完成/ }));
+    expect(open).toHaveBeenLastCalledWith('finished');
+    expect(screen.queryByText('任务已完成')).not.toBeInTheDocument();
+  });
+
+  it('updates the same delegated task with observed Codex activity in the conversation and workbench', () => {
+    const projection = useWorkspaceActivityStore.getState().projection!;
+    const work = { ...projection.work[0], activity: 'Codex 已建立会话' };
+    useWorkspaceActivityStore.setState({ projection: { ...projection, work: [work] } });
+    const view = render(<WorkspaceActivityCapsule />);
+    expect(screen.getByText('Codex 已建立会话')).toBeVisible();
+    act(() => useWorkspaceActivityStore.setState({
+      projection: { ...projection, work: [{ ...work, activity: 'Codex 已报告操作' }] },
+    }));
+    expect(screen.queryByText('Codex 已建立会话')).not.toBeInTheDocument();
+    expect(screen.getByText('Codex 已报告操作')).toBeVisible();
+    view.rerender(<WorkspaceActivityCapsule mode="panel" />);
+    expect(screen.getByText('Codex 已报告操作')).toBeVisible();
+    expect(screen.queryByText(/已应用|\d+%/)).not.toBeInTheDocument();
+  });
+
   it('shows an unknown delegation without implying execution or reusing an old stage', () => {
     const projection = useWorkspaceActivityStore.getState().projection!;
     const [running] = projection.work;

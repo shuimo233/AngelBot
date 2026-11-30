@@ -139,9 +139,7 @@ fn checkpoint_prompt_with_contract(
              Drop or update a commitment only when newer evidence specifically cancels, completes, or replaces it. \
              Then summarize the newly covered work under Goal through Next Steps. If that work has no next steps, \
              earlier open steps still belong under Continuing Commitments. Reconcile the earlier items before finalizing; \
-             do not copy the old checkpoint wholesale. Under Verification, cite the exact source_ref from \
-             archived-tool-sources for each new tool-backed outcome you retain, even if the separate verified-task-facts \
-             block has an empty verification list. A successful read supports only what was observed.\n\n",
+             do not copy the old checkpoint wholesale.\n\n",
         )
     } else {
         ("", "")
@@ -159,12 +157,27 @@ fn checkpoint_prompt_with_contract(
          Preserve only supported facts. Keep unfinished work explicitly unfinished. \
          When an earlier checkpoint is included, merge it with the newer transcript; \
          newer evidence supersedes a detail only when it actually corrects or resolves that detail. \
+         Preserve the stated conditions of each user preference. Within the same scope and condition, \
+         use the user's latest explicit correction as the current preference. Keep preferences for different conditions \
+         alongside each other. A more specific preference applies within its condition, with the broader preference \
+         as the fallback elsewhere, unless the user explicitly withdrew it. \
          A new task does not cancel earlier goals, user preferences, corrections or unfinished work. \
          Carry those forward unless explicit evidence changes, cancels or completes them. \
+         Settle one-time instructions against the transcript and execution receipts. If a reply or receipt \
+         shows the specified task consumed the instruction or the user canceled it, remove it from pending items \
+         and do not carry it forward as a preference. If it is still pending, retain it only with the specific task \
+         object and the original user quote and source reference when available. If execution was attempted and its \
+         outcome is unknown, mark it as needing verification (待核对) and do not replay it. \
          Task facts are authoritative only for their own run, not a complete conversation ledger: \
          that run's goal or completion does not replace unrelated goals or user agreements. \
          Empty verification or confirmation fields mean no record in that run; they do not \
          negate older receipts or mean all user work is complete. \
+         Keep pending approvals and operations with an unknown outcome explicitly unresolved. \
+         Do not treat an attempted dispatch as completion or permission to repeat it. \
+         Under Verification, cite the exact source_ref from archived-tool-sources when available for each \
+         tool-backed outcome you retain, even if the separate verified-task-facts block has an empty \
+         verification list. Keep that reference with the outcome in later checkpoints. \
+         A successful read supports only what was observed. \
          Preserve speaker attribution and dates for user self-reports and corrections. \
          Keep them distinct from assistant guesses and independently verified external facts; \
          marking an external claim unverified must not erase what the user reported. \
@@ -411,6 +424,21 @@ mod tests {
             assert!(project.contains("exact source message ID and revision"));
             assert!(project.contains("A nearby task heading or task-local rule does not narrow"));
             assert!(project.contains("old receipt as authority"));
+            let (contract, _) = generic.split_once("\n\n<conversation>\n").unwrap();
+            assert!(contract.contains("Within the same scope and condition"));
+            assert!(contract.contains("use the user's latest explicit correction"));
+            assert!(contract.contains("Keep preferences for different conditions"));
+            assert!(contract.contains("as the fallback elsewhere"));
+            assert!(contract.contains("shows the specified task consumed the instruction or the user canceled it, remove it from pending items"));
+            assert!(contract.contains(
+                "object and the original user quote and source reference when available"
+            ));
+            assert!(
+                contract.contains("mark it as needing verification (待核对) and do not replay it")
+            );
+            assert!(contract.contains("operations with an unknown outcome explicitly unresolved"));
+            assert!(contract.contains("exact source_ref from archived-tool-sources"));
+            assert!(contract.contains("Keep that reference with the outcome in later checkpoints"));
             assert_eq!(
                 daily.replace(CheckpointPolicy::Daily.guidance(), ""),
                 generic
@@ -488,12 +516,22 @@ mod tests {
     async fn token_budget_keeps_complete_recent_turns() {
         let provider: Arc<dyn LlmProvider> = Arc::new(SummaryProvider);
         let hook = DefaultCompactionHook::with_token_budget(provider, 4, 3);
+        let mut call = message_with_role("assistant", "");
+        call.tool_calls = Some(vec![crate::llm::ToolCall {
+            id: "recent-read".into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({"path":"draft.txt"}),
+        }]);
+        let mut result = message_with_role("tool", "draft verified");
+        result.tool_call_id = Some("recent-read".into());
         let mut messages = vec![
             message_with_role("system", "system rules"),
             message_with_role("user", &"old task ".repeat(60)),
             message_with_role("assistant", "old tool call"),
             message_with_role("tool", "old tool result"),
             message_with_role("user", "new task"),
+            call,
+            result,
             message_with_role("assistant", "new answer"),
         ];
 
@@ -509,7 +547,13 @@ mod tests {
         assert!(messages[1].content.contains("Context checkpoint"));
         assert_eq!(messages[2].role, "user");
         assert_eq!(messages[2].content, "new task");
-        assert_eq!(messages[3].role, "assistant");
+        assert_eq!(
+            messages[3].tool_calls.as_ref().unwrap()[0].id,
+            "recent-read"
+        );
+        assert_eq!(messages[4].tool_call_id.as_deref(), Some("recent-read"));
+        assert_eq!(messages[4].content, "draft verified");
+        assert_eq!(messages[5].content, "new answer");
     }
 
     #[tokio::test]

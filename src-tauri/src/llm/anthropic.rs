@@ -14,6 +14,7 @@ use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
 pub struct AnthropicProvider {
+    client: Result<reqwest::Client, &'static str>,
     /// Arc<Mutex<...>> allows `refresh_api_key` and `set_model` without &mut self.
     api_key: Arc<Mutex<String>>,
     model: Arc<Mutex<String>>,
@@ -27,6 +28,8 @@ pub struct AnthropicProvider {
 impl AnthropicProvider {
     pub fn new(api_key: String, model: String, max_tokens: u32, temperature: f64) -> Self {
         Self {
+            client: transport::model_http_client(std::time::Duration::from_secs(600))
+                .map_err(|_| "Cannot initialize Anthropic-compatible connection"),
             api_key: Arc::new(Mutex::new(api_key)),
             model: Arc::new(Mutex::new(model)),
             max_tokens,
@@ -91,13 +94,10 @@ impl LlmProvider for AnthropicProvider {
         let body = self.build_request_body(messages, tools, thinking);
 
         let api_key = self.api_key.lock().unwrap().clone();
-        let mut request = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(std::time::Duration::from_secs(30))
-            .timeout(std::time::Duration::from_secs(600))
-            .build()
-            .map_err(|_| "Cannot initialize Anthropic-compatible connection")?
+        let mut request = self
+            .client
+            .as_ref()
+            .map_err(|error| *error)?
             .post(&self.endpoint)
             .header("anthropic-version", "2023-06-01")
             .header("Content-Type", "application/json")
