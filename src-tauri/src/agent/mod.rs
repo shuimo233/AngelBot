@@ -247,12 +247,12 @@ pub use otel::{AgentOtelBridge, OtelConfig, OtelExporter, OtelTracer, SharedSpan
 pub use planner::{ExecutionPlan, Executor, PlanMode, PlanStep, Planner, TaskComplexity};
 #[allow(unused_imports)]
 pub use prompt::{build_agent_system_prompt, build_simple_system_prompt};
-pub(crate) use registry::operation_repair_matches;
 #[cfg(test)]
 pub(crate) use registry::repairs_argument_rejection;
 pub(crate) use registry::requires_argument_confirmation;
 #[allow(unused_imports)]
 pub use registry::ToolRegistry;
+pub(crate) use registry::{is_side_effect_tool, operation_repair_matches};
 #[allow(unused_imports)]
 pub use router::{SharedToolRouter, ToolRouter};
 pub use run_state::{derive_run_state, AgentRunStatus, ConfirmationState, RunStateInput};

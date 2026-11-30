@@ -28,7 +28,7 @@ struct ProjectedHistory {
     message_ids: Vec<String>,
     source_count: usize,
     native_verified: bool,
-    clocks: Vec<(usize, crate::agent::prompt::TurnClock)>,
+    clocks: Vec<(usize, LlmMessage)>,
 }
 
 #[derive(Clone, Copy)]
@@ -202,7 +202,7 @@ fn select_history(
                 let mut with_clocks = Vec::with_capacity(messages.len() + clocks.len());
                 for (position, message) in messages.into_iter().enumerate() {
                     if clocks.peek().is_some_and(|(index, _)| *index == position) {
-                        with_clocks.push(clocks.next().expect("checked next clock").1.to_message());
+                        with_clocks.push(clocks.next().expect("checked next clock").1);
                     }
                     with_clocks.push(message);
                 }

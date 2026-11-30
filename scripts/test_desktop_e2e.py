@@ -24,6 +24,7 @@ import desktop_manual_acceptance as manual
 import desktop_model_recovery as recovery
 import desktop_project_restore as restore
 import desktop_restore_assertions as restore_assertions
+import desktop_two_file_recovery as two_file_recovery
 import browser_form_acceptance as browser_acceptance
 import companion_eval
 import agent_eval
@@ -991,7 +992,9 @@ class DesktopE2eArtifactTests(unittest.TestCase):
                 visible = visible[:slots]
                 system = 'identity\n\n## Learned interaction defaults\nShared policy remains fixed.\n'
                 system += f'Working view: {slots} shown; {46-slots} additional eligible records omitted. Rest of the guidance.\n'
-                system += '\n'.join('- user-stated preference: '+json.dumps(v,ensure_ascii=False)+' (global scope, confidence 100%)' for v in visible)
+                evidence = [dict(scope='global', source='user_statement', source_time='2026-11-23T09:31:22Z', text=value)
+                            for value in visible]
+                system += '\n### Preference evidence\n' + json.dumps(evidence, ensure_ascii=False, separators=(',', ':'))
                 system += '\n\n## 当前时间\n本机当前时间为 '+case['clock']+'。解释relative\n\npolicy'
                 first = copy.deepcopy(template['providerInputs'][0])
                 first.update(messages=[dict(role='system',content=system),dict(role='user',content=case['question'])],
@@ -1014,6 +1017,9 @@ class DesktopE2eArtifactTests(unittest.TestCase):
         self.assertAlmostEqual(result['inputReductionRatio'],5/6)
         changed = copy.deepcopy(rows)
         changed[0]['providerInputs'][0]['messages'][0]['content'] = changed[0]['providerInputs'][0]['messages'][0]['content'].replace('Shared policy remains fixed.','Altered policy.')
+        self.assertFalse(assess(changed)['checks']['window_shirt_0/windowOnlyInput'])
+        changed = copy.deepcopy(rows)
+        changed[0]['providerInputs'][0]['messages'][0]['content'] = changed[0]['providerInputs'][0]['messages'][0]['content'].replace('09:31:22Z', '09:31:23Z', 1)
         self.assertFalse(assess(changed)['checks']['window_shirt_0/windowOnlyInput'])
         changed = copy.deepcopy(rows)
         changed[0]['providerInputs'][0]['messages'][0]['content'] = changed[0]['providerInputs'][0]['messages'][0]['content'].replace('34 additional','35 additional')
@@ -2157,6 +2163,22 @@ class DesktopE2eArtifactTests(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(verify.run_check(verify.Check('required contracts', ('cargo',), minimum_rust_tests=1), True), expected)
 
+    def test_chat_handoff_gate_requires_an_executed_vitest_case(self):
+        (check,) = verify.PROFILES['chat-handoff']
+        self.assertIn(check, verify.PROFILES['quick'])
+        self.assertEqual(check.minimum_vitest_tests, 1)
+        for summary, expected in (
+                ('      Tests  142 skipped (142)', False),
+                ('      Tests  no tests', False),
+                ('  ❯ ChatArea\n\x1b[32m      Tests  1 passed | 141 skipped (142)\x1b[0m', True)):
+            with self.subTest(summary=summary), \
+                    patch.object(verify, 'executable_available', return_value=True), \
+                    patch.object(verify, 'platform_command', side_effect=lambda command: command), \
+                    patch.object(verify.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout=summary)), \
+                    io.TextIOWrapper(io.BytesIO(), encoding='ascii') as output, \
+                    contextlib.redirect_stdout(output):
+                self.assertEqual(verify.run_check(check, True), expected)
+
     def test_owned_control_journey_distinguishes_checkbox_from_its_caption(self):
         script = r'''
 import assert from 'node:assert/strict';
@@ -2302,10 +2324,17 @@ console.log('bounded synthetic diagnostics checked');
         self.assertEqual(len(native_checks), 1)
         self.assertEqual(native_checks[0].minimum_rust_tests, 1)
         contracts = [check for check in verify.PROFILES['full'] if '--features' in check.command]
-        self.assertEqual(len(contracts), 1)
+        self.assertEqual(len(contracts), 2 if os.name == 'nt' else 1)
         self.assertIn('desktop-e2e', contracts[0].command)
         self.assertIn('commands::foreground_model_factory::desktop_e2e::desktop_e2e_tests::', contracts[0].command)
         self.assertEqual(contracts[0].minimum_rust_tests, 1)
+        if os.name == 'nt':
+            delegated = contracts[1]
+            self.assertIn('commands::foreground_model_factory::desktop_e2e::coding_wish_codex::rough_coding_wish_codex_review_apply_and_reopen',
+                          delegated.command)
+            self.assertIn('--exact', delegated.command)
+            self.assertIn('--ignored', delegated.command)
+            self.assertEqual(delegated.minimum_rust_tests, 1)
         self.assertIn('--exact', native_checks[0].command)
         self.assertIn('--ignored', native_checks[0].command)
         self.assertIn('llm::chatgpt_auth::tests::native_profile_cutover_keeps_windows_vault_binding',
@@ -2381,6 +2410,194 @@ console.log('bounded synthetic diagnostics checked');
                              ["native-recovery-initial", "native-recovery-next", "native-recovery-reopen"])
             with self.assertRaises(ValueError):
                 recovery.recovery_environment(runtime, runtime / "evidence", "typo")
+
+    def test_two_file_recovery_requires_original_intent_and_rejects_replayed_writes(self):
+        first = two_file_recovery.recovery_script("first")
+        self.assertEqual(first[1], {"type": "disconnect"})
+        reopened = two_file_recovery.recovery_script("reopen")
+        self.assertEqual([reply["expectUserContentIncludes"] for reply in reopened],
+                         [[two_file_recovery.REQUEST, "继续"]] * 4)
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory)
+            project = runtime / "project"
+            project.mkdir()
+            for path, content in two_file_recovery.FILES.items():
+                (project / path).write_bytes((content + "\n").encode())
+            data = runtime / "angelbot-data"
+            data.mkdir()
+            with contextlib.closing(sqlite3.connect(data / "data.db")) as db:
+                db.executescript("""
+                    CREATE TABLE messages (session_id TEXT, role TEXT, content TEXT);
+                    CREATE TABLE agent_steps (session_id TEXT, call_id TEXT, tool_name TEXT,
+                        tool_input TEXT, tool_output TEXT, success INT);
+                    CREATE TABLE task_runs (status TEXT);
+                """)
+                db.executemany("INSERT INTO messages VALUES ('project-main','user',?)",
+                               [(two_file_recovery.REQUEST,), ("继续",)])
+                rows = [("project-main", call_id, tool, json.dumps({"path": path}), two_file_recovery.FILES[path], 1)
+                        for call_id, tool, path in two_file_recovery.OPERATIONS]
+                db.executemany("INSERT INTO agent_steps VALUES (?,?,?,?,?,?)", rows)
+                db.commit()
+                receipts = two_file_recovery.verify_project(runtime, project, "project-main", "reopen")
+                self.assertEqual([receipt["callId"] for receipt in receipts], [row[1] for row in rows])
+                db.execute("INSERT INTO agent_steps VALUES (?,?,?,?,?,?)", rows[0])
+                db.commit()
+                with self.assertRaises(AssertionError):
+                    two_file_recovery.verify_project(runtime, project, "project-main", "reopen")
+
+    @staticmethod
+    def _write_model_recovery_phase(env, fault=None):
+        phase = env["ANGELBOT_DESKTOP_E2E_MODEL_RECOVERY"]
+        evidence = Path(env["ANGELBOT_DESKTOP_E2E_RECOVERY_EVIDENCE_DIR"])
+        png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==")
+        result = {"phase": phase, "status": "passed", "ordinaryMessageCompleted": True,
+                  "messageCount": 8 if phase == "first" else 10, "readOnlyReceiptCount": 1}
+        if phase == "first":
+            result.update(nativeStopButton=True, stopMilliseconds=419)
+            (evidence / "failure.png").write_bytes(png if fault != "corrupt" else png[:30])
+            data = Path(env["ANGELBOT_DESKTOP_E2E_DATA_DIR"])
+            data.mkdir()
+            with contextlib.closing(sqlite3.connect(data / "data.db")) as db:
+                db.executescript("""
+                    CREATE TABLE agent_steps (tool_name TEXT, success INTEGER);
+                    INSERT INTO agent_steps VALUES ('list_automations', 1), ('agent_loop', 0);
+                    CREATE TABLE task_runs (status TEXT, resumable INTEGER, step_count INTEGER);
+                    INSERT INTO task_runs VALUES ('stopped', 0, 0);
+                    CREATE TABLE automation_runs (id TEXT);
+                """)
+                if fault == "database":
+                    db.execute("INSERT INTO automation_runs VALUES ('unexpected-synthetic-run')")
+                    db.commit()
+        else:
+            result["historyRetained"] = fault != "phase_check"
+        if phase != "reopen" or fault != "missing":
+            (evidence / f"{phase}.png").write_bytes(png)
+        (evidence / f"{phase}.json").write_text(json.dumps(result), encoding="utf-8")
+
+    def test_model_recovery_report_links_verified_native_and_persisted_evidence(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()) as console:
+            root = Path(directory)
+            evidence = root / "src-tauri/target/e2e/model-recovery"
+            with patch.object(recovery, "run_native_spec", side_effect=lambda _root, _npx, env: self._write_model_recovery_phase(env)):
+                self.assertEqual(recovery.run_model_recovery(root, lambda *_: None, lambda _: None, True, False, False), 0)
+            markdown = (evidence / "acceptance.md").read_text(encoding="utf-8")
+            report = json.loads((evidence / "acceptance.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "passed")
+            self.assertEqual(report["screenshots"], ["failure.png", "first.png", "reopen.png"])
+            self.assertEqual((report["readOnlyReceiptCount"], report["activeTasks"], report["automationRuns"], report["stoppedRuns"]), (1, 0, 0, 1))
+            for name in (*report["screenshots"], "first.json", "reopen.json", "acceptance.json"):
+                self.assertIn(f"]({name})", markdown)
+                self.assertTrue((evidence / name).is_file())
+            for text in ("本次验收通过", "419 ms", "8 条", "10 条", "确定性脚本模型"):
+                self.assertIn(text, markdown)
+            self.assertIn(str(evidence / "acceptance.md"), console.getvalue())
+
+    def test_model_recovery_report_invalidates_previous_pass_before_preparation(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()) as console:
+            root = Path(directory)
+            evidence = root / "src-tauri/target/e2e/model-recovery"
+            evidence.mkdir(parents=True)
+            for name in ("acceptance.json", "first.json", "reopen.json"):
+                (evidence / name).write_text('{"status":"passed"}', encoding="utf-8")
+            (evidence / "acceptance.md").write_text("PREVIOUS_PASS [旧截图](reopen.png)", encoding="utf-8")
+            owned_files = ("failure.png", "first.png", "reopen.png", "inspection.json", "inspection-done")
+            for name in (*owned_files, "other-check.png"):
+                (evidence / name).write_bytes(b"previous evidence")
+
+            def fail_prepare(*_args):
+                self.assertEqual(json.loads((evidence / "acceptance.json").read_text())["status"], "running")
+                self.assertIn("本次验收进行中", (evidence / "acceptance.md").read_text(encoding="utf-8"))
+                self.assertFalse(any((evidence / name).exists() for name in owned_files))
+                raise subprocess.CalledProcessError(2, "PRIVATE_STARTUP_ERROR")
+
+            with patch.object(recovery, "run_native_spec") as driver, self.assertRaises(subprocess.CalledProcessError):
+                recovery.run_model_recovery(root, fail_prepare, lambda _: None, False, False, False)
+            driver.assert_not_called()
+            markdown = (evidence / "acceptance.md").read_text(encoding="utf-8")
+            report = json.loads((evidence / "acceptance.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "failed")
+            self.assertEqual(report["failure"]["stage"], "prepare")
+            self.assertFalse(report["phases"])
+            self.assertFalse(report["screenshots"])
+            self.assertNotIn("PRIVATE_STARTUP_ERROR", markdown + json.dumps(report))
+            self.assertIn("本次验收未通过", markdown)
+            self.assertNotIn("PREVIOUS_PASS", markdown)
+            self.assertNotIn("](reopen.png)", markdown)
+            self.assertTrue((evidence / "other-check.png").is_file())
+            self.assertIn(str(evidence / "acceptance.md"), console.getvalue())
+            for phase in ("first", "reopen"):
+                self.assertEqual(json.loads((evidence / f"{phase}.json").read_text())["status"], "not_started")
+
+    def test_model_recovery_refuses_overlapping_process_and_releases_evidence(self):
+        contender = """
+import sys
+from pathlib import Path
+from desktop_model_recovery import run_model_recovery
+
+def unexpected(*_args):
+    raise AssertionError('A competing run reached desktop preparation')
+
+raise SystemExit(run_model_recovery(Path(sys.argv[1]), unexpected, unexpected, True, False, False))
+"""
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(directory)
+            evidence = root / "src-tauri/target/e2e/model-recovery"
+
+            def check_overlap(env):
+                if env["ANGELBOT_DESKTOP_E2E_MODEL_RECOVERY"] != "reopen":
+                    return
+                files = ("acceptance.md", "acceptance.json", "first.json", "reopen.json", "failure.png", "first.png")
+                original = {name: (evidence / name).read_bytes() for name in files}
+                attempt = subprocess.run([sys.executable, "-c", contender, str(root)], cwd=REPO_ROOT / "scripts",
+                                         env={**os.environ, "PYTHONUTF8": "1"}, capture_output=True,
+                                         encoding="utf-8", timeout=10)
+                self.assertEqual(attempt.returncode, 1)
+                self.assertIn("另一次模型恢复验收正在使用证据目录", attempt.stderr)
+                self.assertNotIn("Traceback", attempt.stderr)
+                self.assertEqual({name: (evidence / name).read_bytes() for name in files}, original)
+
+            def interrupted(_root, _npx, env):
+                if env["ANGELBOT_DESKTOP_E2E_MODEL_RECOVERY"] == "reopen":
+                    raise subprocess.CalledProcessError(2, "synthetic reopen")
+                self._write_model_recovery_phase(env)
+
+            with patch.object(recovery, "run_native_spec", side_effect=interrupted), self.assertRaises(subprocess.CalledProcessError):
+                recovery.run_model_recovery(root, lambda *_: None, check_overlap, True, False, False)
+            report = json.loads((evidence / "acceptance.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "failed")
+            self.assertEqual(report["screenshots"], ["failure.png", "first.png"])
+
+            def complete(_root, _npx, env):
+                self._write_model_recovery_phase(env)
+
+            with patch.object(recovery, "run_native_spec", side_effect=complete):
+                self.assertEqual(recovery.run_model_recovery(root, lambda *_: None, lambda _: None, True, False, False), 0)
+            report = json.loads((evidence / "acceptance.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "passed")
+            self.assertEqual(report["screenshots"], ["failure.png", "first.png", "reopen.png"])
+
+    def test_model_recovery_report_withholds_pass_when_phase_or_database_evidence_fails(self):
+        for fault, stage, verified, reason in (
+                ("corrupt", "first", [], "failure.png"),
+                ("missing", "reopen", ["first"], "reopen.png"),
+                ("phase_check", "reopen", ["first"], "断言证据不完整"),
+                ("database", "database", ["first", "reopen"], "核对持久回执")):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+                root = Path(directory)
+                evidence = root / "src-tauri/target/e2e/model-recovery"
+                def driver(_root, _npx, env):
+                    self._write_model_recovery_phase(env, fault)
+                with patch.object(recovery, "run_native_spec", side_effect=driver), self.assertRaises((recovery.RecoveryEvidenceError, AssertionError)):
+                    recovery.run_model_recovery(root, lambda *_: None, lambda _: None, True, False, False)
+                markdown = (evidence / "acceptance.md").read_text(encoding="utf-8")
+                report = json.loads((evidence / "acceptance.json").read_text(encoding="utf-8"))
+                self.assertEqual(report["status"], "failed")
+                self.assertEqual(report["failure"]["stage"], stage)
+                self.assertEqual(list(report["phases"]), verified)
+                self.assertNotIn("activeTasks", report)
+                self.assertIn(reason, markdown)
+                self.assertEqual("](failure.png)" in markdown, "first" in verified)
+                self.assertEqual("](reopen.png)" in markdown, "reopen" in verified)
 
     def test_project_restore_isolates_profiles_and_never_reuses_stale_passes(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
@@ -3133,8 +3350,8 @@ console.log('bounded synthetic diagnostics checked');
                 normal = root / "src-tauri/target/debug/angelbot.exe"
                 normal.parent.mkdir(parents=True)
                 normal.write_bytes(b"daily desktop")
-                normal_frontend = root / "dist/index.html"
-                normal_frontend.parent.mkdir()
+                normal_frontend = root / "src-tauri" / normal_config["build"]["frontendDist"] / "index.html"
+                normal_frontend.parent.mkdir(parents=True, exist_ok=True)
                 normal_frontend.write_text("daily frontend")
                 isolated = root / "src-tauri/target/desktop-e2e/debug/angelbot.exe"
                 if mode == "cached":
@@ -3246,13 +3463,18 @@ console.log('bounded synthetic diagnostics checked');
         self.assertIsNotNone(node, "Node is required by the existing desktop/frontend toolchain")
         script = """
           const {config} = await import(process.argv[1]);
+          const {execFileSync} = await import('node:child_process');
+          const workerPath = execFileSync(process.execPath, ['--input-type=module', '-e',
+            'console.log((await import(process.argv[1])).config.outputDir)', process.argv[1]],
+            {encoding: 'utf8', env: {...process.env, WDIO_WORKER_ID: '0-0'}}).trim();
           console.log(JSON.stringify({paths: [
             config.capabilities[0]['tauri:options'].application,
             config.capabilities[0]['wdio:tauriServiceOptions'].appBinaryPath,
             config.services[0][1].appBinaryPath,
-          ], specs: config.specs, timeout: config.mochaOpts.timeout, bail: config.mochaOpts.bail}));
+          ], specs: config.specs, outputDir: config.outputDir, workerPath, timeout: config.mochaOpts.timeout, bail: config.mochaOpts.bail}));
         """
         binary = REPO_ROOT / "src-tauri/target/desktop-e2e/debug/angelbot.exe"
+        run_ids = set()
         for supplied, probe, suite in ((False, None, None), (True, None, None),
                                        (True, None, "smoke"), (True, None, "journey"),
                                        (True, "reply-export", None), (True, "model-recovery", None),
@@ -3277,6 +3499,11 @@ console.log('bounded synthetic diagnostics checked');
                     self.assertEqual(configuration["paths"], [str(binary)] * 3)
                     spec = probe or ("desktop-smoke" if suite == "smoke" else "first-run")
                     self.assertEqual(configuration["specs"], [f"./specs/{spec}.e2e.mjs"])
+                    output = Path(configuration["outputDir"])
+                    self.assertEqual(output.parent, Path.cwd() / "logs" / "runs" / "desktop-e2e" / spec)
+                    self.assertEqual(str(output), configuration["workerPath"])
+                    self.assertNotIn(output.name, run_ids)
+                    run_ids.add(output.name)
                     timeout = {"project-restore": 600_000, "reply-export": 300_000,
                                "model-recovery": 300_000, "desktop-smoke": 60_000, "first-run": 90_000}
                     self.assertEqual(configuration["timeout"], timeout[spec])

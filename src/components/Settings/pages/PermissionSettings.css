@@ -3,7 +3,7 @@
   margin: 0;
   color: var(--ui-text-secondary);
   font-size: var(--ui-size-sm);
-  line-height: var(--ui-leading-base);
+  line-height: var(--settings-leading-copy);
 }
 
 .permission-inline-state,
@@ -59,16 +59,12 @@
 .execution-mode-option[aria-pressed='true'] .execution-mode-marker { border: 5px solid var(--ui-accent-text); }
 .execution-mode-copy { display: grid; gap: 3px; }
 .execution-mode-copy strong { font-size: var(--ui-size-base); font-weight: var(--ui-weight-title); }
-.execution-mode-copy > span { color: var(--ui-text-secondary); font-size: var(--ui-size-sm); line-height: var(--ui-leading-base); }
-
-.permission-file-scope .settings-row-description { overflow-wrap: anywhere; font-family: var(--ui-font-mono); }
+.execution-mode-copy > span { color: var(--ui-text-secondary); font-size: var(--ui-size-sm); line-height: var(--settings-leading-copy); }
 
 .desktop-permissions { container-type: inline-size; }
 .desktop-permission-form { padding-block: var(--ui-space-3); }
 .desktop-permission-form > * + * { border-block-start: 0; margin-block-start: var(--ui-space-3); }
 .desktop-permission-field { display: grid; gap: var(--ui-space-1); }
-.desktop-permission-identity { display: grid; gap: var(--ui-space-2); min-width: 0; }
-.desktop-permission-identity { grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr)); }
 .desktop-permission-field :is(.ui-field-label, input) { min-width: 0; }
 
 .desktop-permission-options {
@@ -103,7 +99,7 @@
 .desktop-permission-upgrade strong { font-size: var(--ui-size-sm); }
 .desktop-permission-copy p,
 .desktop-permission-upgrade p,
-.desktop-permission-results p { margin: 0; font-size: var(--ui-size-caption); line-height: var(--ui-leading-base); }
+.desktop-permission-results p { margin: 0; font-size: var(--ui-size-sm); line-height: var(--settings-leading-copy); overflow-wrap: anywhere; }
 .desktop-permission-copy p:not(.permission-warning),
 .desktop-permission-upgrade p:not(.permission-error),
 .desktop-permission-results p:not(.permission-warning),
@@ -116,8 +112,18 @@
 .desktop-permission-apps { margin: 0; list-style: none; }
 .desktop-permission-app { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--ui-space-2); padding-block: var(--ui-space-3); }
 .desktop-permission-app :is(strong, code, small) { display: block; overflow-wrap: anywhere; }
-.desktop-permission-app code { margin-block: var(--ui-space-1); font-size: var(--ui-size-caption); color: var(--ui-text-secondary); }
+.desktop-permission-app code { margin-block: var(--ui-space-1); color: var(--ui-text-secondary); font-size: var(--ui-size-sm); line-height: var(--settings-leading-copy); }
 .desktop-permission-app small:not(.permission-error) { color: var(--ui-text-secondary); }
+
+@container (max-width: 520px) {
+  .permission-file-scope > .settings-row:has(.ui-button) { grid-template-columns: minmax(0, 1fr); }
+}
+
+@container (max-width: 420px) {
+  .execution-mode-note,
+  .execution-mode-copy > span,
+  .desktop-permission-upgrade p { text-wrap: balance; }
+}
 
 @container (max-width: 320px) {
   .desktop-permission-app, .desktop-permission-options { grid-template-columns: minmax(0, 1fr); }
@@ -125,5 +131,5 @@
 
 @container (max-width: 430px) {
   .permission-related-action { grid-template-columns: minmax(0, 1fr); }
-  .permission-related-action > .ui-button { justify-self: start; }
+  .permission-related-action > .ui-button { justify-self: end; }
 }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { MessageMarkdown } from './MessageMarkdown';
 import type { LiveBlock } from '$stores/messages';
 import { desktopConfirmationOperation, requiresDesktopConfirmationPreview } from '$lib/tool-confirmation';
@@ -6,6 +6,7 @@ import { toolActionReceipt } from '$lib/tool-action-result';
 import { getToolDisplayName } from '$lib/tool-display';
 import { DesktopActionApproval, type DesktopApprovalRecheck, type DesktopApprovalResolution } from './DesktopActionApproval';
 import { ToolActionApproval } from './ToolActionApproval';
+import { Dialog } from '../ui/Dialog';
 import '../styles/content-block-renderer.css';
 
 interface ContentBlockRendererProps {
@@ -28,8 +29,7 @@ interface ContentBlockRendererProps {
  *    into one paragraph. Each new text segment starts on a new line.
  *  - Consecutive tool blocks with the same user-facing action merge
  *    into one "execution slice" card — even across agent iterations —
- *    as a collapsible panel that lists
- *    each tool call as a row. Two reasons:
+ *    with a compact status line and a separate step viewer. Two reasons:
  *      1. A 10-tool reading burst would otherwise create ten inline
  *         badges, drowning the model's reasoning.
  *      2. The UI gains a natural place to show progress ("3/10 done")
@@ -41,8 +41,8 @@ interface ContentBlockRendererProps {
  *    that no longer happens after grouping.
  *
  * Action policy:
- *  - `running` shows a spinner inline. Details hidden by default.
- *  - `completed` shows a check + condensed label. Details hidden by default.
+ *  - `running` shows progress inline. Tool output opens separately.
+ *  - `completed` shows a check + condensed label and a step viewer.
  *  - `failed` shows an X + condensed label + recovery hint when present.
  *  - `needs_approval` pauses the slice and renders inline allow/deny buttons.
  */
@@ -198,7 +198,7 @@ export function ContentBlockRenderer({
 
 function TextSegment({ segment }: { segment: Extract<Segment, { kind: 'text' }> }) {
   return (
-    <div className="content-block-text">
+    <div className="message-prose">
       <MessageMarkdown content={segment.content} />
     </div>
   );
@@ -231,17 +231,12 @@ function ToolSlice({
     && receipts.every((receipt) => receipt?.status === 'verified');
   const hasVerifiedControl = allDesktopVerified
     && segment.tools.some((tool) => tool.toolName === 'operate_trusted_app_control');
-  // Keep completed work compact. A running or approval-gated slice remains
-  // open so progress and its action are immediately visible. Observation
-  // failures and uncertain actions keep their safe recovery explanation open.
-  const [open, setOpen] = useState(
-    status === 'needs_approval' || status === 'running' || needsReview,
-  );
-  useEffect(() => {
-    // Live work stays visible. Once a batch reaches a terminal state it
-    // returns to the compact summary unless its recovery needs review.
-    setOpen(status === 'needs_approval' || status === 'running' || needsReview);
-  }, [status, needsReview]);
+  // Active steps and recovery guidance remain in the conversation so the
+  // user can act on them immediately.
+  const inline = status === 'needs_approval' || status === 'running' || needsReview;
+  const [viewer, setViewer] = useState<'steps' | 'output' | null>(null);
+  const [outputIndex, setOutputIndex] = useState<number>();
+  const selectedTool = segment.tools.find((tool) => tool.index === outputIndex);
   const label = aggregateLabel(segment.tools);
   const title = hasUnknownAction
     ? segment.action === 'desktop' ? '桌面操作结果待核对' : '操作结果待核对'
@@ -257,22 +252,21 @@ function ToolSlice({
 
   return (
     <div className={`content-block-slice content-block-slice--${status}`} aria-live="polite">
-      <button
-        type="button"
-        className="content-block-slice-header"
-        onClick={() => setOpen((v) => !v)}
-        aria-expanded={open}
-      >
-        <span className="content-block-slice-chevron" aria-hidden="true">
-          {open ? '▾' : '▸'}
-        </span>
+      <div className="content-block-slice-header">
         <span className={`content-block-slice-icon content-block-slice-icon--${status}`}>
           <SliceStatusIcon status={status} />
         </span>
         <span className="content-block-slice-title">{title}</span>
         <span className="content-block-slice-count">{label}</span>
-      </button>
-      {open && (
+        {!inline && <button
+          type="button"
+          className="content-block-process-button"
+          aria-haspopup="dialog"
+          aria-label={`查看步骤（${title}）`}
+          onClick={() => { setOutputIndex(undefined); setViewer('steps'); }}
+        >查看步骤</button>}
+      </div>
+      {inline && (
         <div className="content-block-slice-list" role="list">
           {segment.tools.map((tool, i) => (
             <div key={`${tool.callId}-${i}`} role="listitem">
@@ -283,11 +277,39 @@ function ToolSlice({
                 messageId={messageId}
                 desktopRecheck={desktopRecheck}
                 onResolveConfirmation={onResolveConfirmation}
+                onShowOutput={() => { setOutputIndex(tool.index); setViewer('output'); }}
               />
             </div>
           ))}
         </div>
       )}
+      <Dialog
+        open={viewer !== null}
+        title={viewer === 'output' && selectedTool ? `${verbForTool(selectedTool.toolName)}的输出` : '执行过程'}
+        onClose={() => setViewer(null)}
+        initialFocusSelector=".content-block-process-close"
+        className="content-block-process-dialog"
+      >
+        {viewer === 'steps' && <ul className="content-block-process-steps" aria-label="本次执行步骤">
+          {segment.tools.map((tool, i) => <li key={`${tool.callId}-${i}`}>
+            <ToolStep
+              tool={tool}
+              onShowOutput={() => setOutputIndex((current) => current === tool.index ? undefined : tool.index)}
+              outputSelected={tool.index === outputIndex}
+            />
+          </li>)}
+        </ul>}
+        {selectedTool && (selectedTool.error || selectedTool.output) && (
+          <section className="content-block-process-output" aria-label={`${verbForTool(selectedTool.toolName)}的输出`}>
+            {viewer === 'steps' && <h4>{verbForTool(selectedTool.toolName)}的输出</h4>}
+            <pre className="content-block-tool-details">{selectedTool.error ?? selectedTool.output}</pre>
+          </section>
+        )}
+        <div className="content-block-process-actions">
+          <button type="button" className="ui-button ui-button--secondary content-block-process-close"
+            onClick={() => setViewer(null)}>关闭</button>
+        </div>
+      </Dialog>
     </div>
   );
 }
@@ -299,6 +321,7 @@ function InlineToolRow({
   messageId,
   desktopRecheck,
   onResolveConfirmation,
+  onShowOutput,
 }: {
   tool: Extract<LiveBlock, { kind: 'tool_call' }>;
   approvalBlocked: boolean;
@@ -306,35 +329,15 @@ function InlineToolRow({
   messageId?: string;
   desktopRecheck?: DesktopApprovalRecheck;
   onResolveConfirmation?: (callId: string, decision: 'approved' | 'rejected', previewId?: string) => DesktopApprovalResolution | Promise<DesktopApprovalResolution>;
+  onShowOutput: () => void;
 }) {
-  const [detailsOpen, setDetailsOpen] = useState(false);
-  const verb = verbForTool(tool.toolName);
   const needsApproval = tool.status === 'needs_approval';
   const desktopOperation = desktopConfirmationOperation(tool.toolName, tool.arguments);
   const needsDesktopPreview = requiresDesktopConfirmationPreview(tool.toolName, tool.arguments);
-  const hasDetails = Boolean(tool.error || tool.output);
-  const receipt = liveActionReceipt(tool);
 
   return (
-    <div className={`content-block-tool content-block-tool--${tool.status}`}>
-      {hasDetails ? (
-        <button
-          type="button"
-          className="content-block-tool-row content-block-tool-row--expandable"
-          onClick={() => setDetailsOpen((v) => !v)}
-          aria-expanded={detailsOpen}
-          aria-label={`${detailsOpen ? '收起' : '展开'} ${verb} 的输出`}
-        >
-          <span className="content-block-tool-chevron" aria-hidden="true">{detailsOpen ? '▾' : '▸'}</span>
-          <ToolRowLabel tool={tool} verb={verb} />
-          {receipt && <span className="content-block-tool-receipt">{receipt.label}：{receipt.explanation}</span>}
-        </button>
-      ) : (
-        <div className="content-block-tool-row">
-          <ToolRowLabel tool={tool} verb={verb} />
-          {receipt && <span className="content-block-tool-receipt">{receipt.label}：{receipt.explanation}</span>}
-        </div>
-      )}
+    <div className={`content-block-tool content-block-tool--${tool.status}`} data-approval-call={needsApproval ? tool.callId : undefined} tabIndex={needsApproval ? -1 : undefined}>
+      <ToolStep tool={tool} onShowOutput={onShowOutput} />
       {needsApproval && onResolveConfirmation && needsDesktopPreview && (
         <DesktopActionApproval
           sessionId={sessionId}
@@ -357,25 +360,37 @@ function InlineToolRow({
           onResolve={(decision) => onResolveConfirmation(tool.callId, decision)}
         />
       )}
-      {detailsOpen && (tool.error || tool.output) && (
-        <pre className="content-block-tool-details">{tool.error ?? tool.output}</pre>
-      )}
     </div>
   );
 }
 
-function ToolRowLabel({
+function ToolStep({
   tool,
-  verb,
+  onShowOutput,
+  outputSelected,
 }: {
   tool: Extract<LiveBlock, { kind: 'tool_call' }>;
-  verb: string;
+  onShowOutput: () => void;
+  outputSelected?: boolean;
 }) {
+  const verb = verbForTool(tool.toolName);
+  const receipt = liveActionReceipt(tool);
   return (
-    <span className={`content-block-tool-badge content-block-tool-badge--${tool.status}`}>
-      <InlineStatusIcon status={tool.status} />
-      <span className="content-block-tool-verb">{verb}</span>
-    </span>
+    <div className="content-block-tool-row">
+      <span className={`content-block-tool-badge content-block-tool-badge--${tool.status}`}>
+        <InlineStatusIcon status={tool.status} />
+        <span className="content-block-tool-verb">{verb}</span>
+      </span>
+      {receipt && <span className="content-block-tool-receipt">{receipt.label}：{receipt.explanation}</span>}
+      {(tool.error || tool.output) && <button
+        type="button"
+        className="content-block-process-button"
+        aria-label={`查看输出（${verb}）`}
+        aria-haspopup={outputSelected === undefined ? 'dialog' : undefined}
+        aria-pressed={outputSelected}
+        onClick={onShowOutput}
+      >查看输出</button>}
+    </div>
   );
 }
 

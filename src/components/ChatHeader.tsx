@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { useSessionsStore } from '$stores/sessions';
 import { useWorkspacesStore } from '$stores/workspaces';
 import { useMessagesStore } from '$stores/messages';
@@ -10,7 +10,11 @@ import { getContextUsage, type ContextUsage } from '$lib/commands/session';
 import { getSessionUsage } from '$lib/commands/usage';
 import './ChatHeader.css';
 
-export function ChatHeader({ onToggleWorkbench, workbenchOpen = false }: { onToggleWorkbench?: () => void; workbenchOpen?: boolean }) {
+export function ChatHeader({ onToggleWorkbench, workbenchOpen = false, runtimeStatus }: {
+  onToggleWorkbench?: () => void;
+  workbenchOpen?: boolean;
+  runtimeStatus?: ReactNode;
+}) {
   const activeSession = useSessionsStore((state) => state.activeSession);
   const workspaces = useWorkspacesStore((state) => state.workspaces);
   const activeWorkspaceId = useWorkspacesStore((state) => state.activeWorkspaceId);
@@ -113,6 +117,7 @@ export function ChatHeader({ onToggleWorkbench, workbenchOpen = false }: { onTog
             <span>所有项目</span>
           </button>
         )}
+        {runtimeStatus}
         {onToggleWorkbench && (
           <button type="button" className="chat-header-action chat-header-workbench" onClick={onToggleWorkbench} title={`${workbenchOpen ? '收起' : '打开'}工作台 (Ctrl+.)`} aria-label={workbenchOpen ? '收起工作台' : '打开工作台'} aria-expanded={workbenchOpen} aria-controls="conversation-workbench"
             aria-keyshortcuts="Control+." aria-description={attentionCount ? `${attentionCount} 条任务提醒` : undefined}>

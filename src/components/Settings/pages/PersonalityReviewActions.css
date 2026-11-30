@@ -1,0 +1,53 @@
+.ui-dialog.personality-review-dialog {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  gap: 0;
+  padding: 0;
+}
+
+.personality-review-dialog > .ui-dialog-title,
+.personality-review-footer {
+  flex: none;
+  padding: var(--ui-space-3) var(--ui-space-5);
+}
+
+.personality-review-body {
+  display: grid;
+  gap: var(--ui-space-4);
+  padding: var(--ui-space-2) var(--ui-space-5) var(--ui-space-4);
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.personality-file-action,
+.personality-review-footer {
+  display: flex;
+  align-items: center;
+  gap: var(--ui-space-2);
+}
+
+.personality-file-action { justify-content: space-between; }
+.personality-file-action > span { color: var(--ui-text-secondary); font-size: var(--ui-size-sm); }
+.personality-file-action > button { flex: none; }
+.personality-review-footer {
+  justify-content: flex-end;
+  border-block-start: 1px solid var(--ui-border);
+}
+
+.personality-review-body .personality-dialog-form {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+}
+
+.personality-learning-details .proposal-actions {
+  gap: var(--ui-space-2);
+  justify-content: flex-end;
+}
+
+@container (max-width: 480px) {
+  .personality-habit-list .personality-habit { grid-template-columns: minmax(0, 1fr) auto; }
+  .personality-habit-list .personality-habit p { grid-column: 1 / -1; }
+  .personality-habit-list .personality-habit button { grid-row: 2; grid-column: 2; }
+}

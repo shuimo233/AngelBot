@@ -466,7 +466,7 @@ fn configured_cache_append_chain() {
         };
     let websocket = std::env::var("ANGELBOT_CACHE_APPEND_CHAIN_WS").as_deref() == Ok("1");
     let provider = if websocket {
-        crate::llm::create_foreground_provider_for_app(&config, Some(app.handle()))
+        crate::llm::create_foreground_provider_for_app(&config, Some(app.handle()), None)
             .expect("configured Plan WebSocket probe")
     } else {
         crate::llm::create_provider_for_app(&config, Some(app.handle())).unwrap()
@@ -963,17 +963,14 @@ impl LlmProvider for BoundedProvider {
             "tools":tools,
             "resolvedThinking":thinking.map(|settings| serde_json::json!({
                 "protocol":match settings.protocol {
+                    ThinkingProtocol::OpenAiChatCompletions => "openai_chat_completions",
                     ThinkingProtocol::OpenAiResponses => "openai_responses",
                     ThinkingProtocol::DeepSeek => "deepseek",
                     ThinkingProtocol::AnthropicManual => "anthropic_manual",
                     ThinkingProtocol::AnthropicAdaptive => "anthropic_adaptive",
                     ThinkingProtocol::AnthropicEffortOnly => "anthropic_effort_only",
                 },
-                "effort":match settings.effort {
-                    ThinkingEffort::Low => "low",
-                    ThinkingEffort::Medium => "medium",
-                    ThinkingEffort::High => "high",
-                },
+                "effort":settings.effort.as_str(),
                 "budgetTokens":settings.budget_tokens,
             })),
         }));
@@ -2067,7 +2064,7 @@ fn configured_agent_benchmarks() {
                 };
                 row["status"]=serde_json::json!(status);
                 match response {
-                    AgentResponse::TextWithToolCalls {text,steps}=>{row["text"]=serde_json::json!(text);row["steps"]=serde_json::json!(steps);},
+                    AgentResponse::TextWithToolCalls {text,steps}|AgentResponse::Paused {text,steps}=>{row["text"]=serde_json::json!(text);row["steps"]=serde_json::json!(steps);},
                     AgentResponse::Text(text)=>row["text"]=serde_json::json!(text),
                     AgentResponse::Error(_)=>row["status"]=serde_json::json!("runner_error"),
                 }

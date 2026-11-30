@@ -18,7 +18,7 @@ use crate::agent::{
         CleanupStatus as ResourceCleanupStatus, ResourceBindingRepository, ResourceKind,
     },
     shared_db::SharedDb,
-    tool::{ToolCall, ToolHandler},
+    tool::{ToolCall, ToolCancellation, ToolExecutionContext, ToolHandler},
     ToolRegistry,
 };
 use rusqlite::OptionalExtension;
@@ -104,7 +104,7 @@ fn configured_cache_clock_reminder_proposal() {
         Some(current_clock),
     );
     let (provider, metrics) = super::agent_benchmarks::meter_provider(
-        crate::llm::create_foreground_provider_for_app(&model, Some(app.handle())).unwrap(),
+        crate::llm::create_foreground_provider_for_app(&model, Some(app.handle()), None).unwrap(),
         &root,
         1,
     );
@@ -625,13 +625,14 @@ pub(super) async fn verify_candidate(
         // Explicit approval inside the disposable fixture, through the exact Main
         // control handler. No native UI or model-driven Main approval is implied.
         for (call_id, repeated) in [("approved-once", false), ("approval-replay", true)] {
-            let result = tools.execute(
+            let result = tools.execute_with_context(
                 &ToolCall::new(
                     "materialize_delegated_change".into(),
                     serde_json::json!({"delivery_id":delivery}),
                 ),
                 call_id,
                 &workspace,
+                &ToolExecutionContext::new(call_id, ToolCancellation::new()).for_confirmation(None),
             );
             assert!(
                 result.result.success,
@@ -1189,6 +1190,8 @@ async fn main_turn_for_session(
                 personality: None,
                 preferences: None,
                 thinking_effort: Some("low".into()),
+                model_override: None,
+                fast_mode: None,
                 web_search_setup: None,
             },
             None,

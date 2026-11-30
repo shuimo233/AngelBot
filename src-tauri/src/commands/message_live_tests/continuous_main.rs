@@ -1,5 +1,8 @@
 //! Main prepare -> real registry -> coordinator -> durable completion. Each
 //! invocation owns one process phase; no normal app, desktop or scheduler.
+#[path = "continuous_main/minimal_preference.rs"]
+mod minimal_preference;
+
 use super::agent_benchmarks::{
     meter_provider, meter_provider_with_pacer, row_metrics, RequestPacer,
 };
@@ -26,6 +29,9 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 use tauri::Manager;
+
+#[path = "continuous_main/companion_feedback.rs"]
+mod companion_feedback;
 
 const FOREIGN: &str = "PRIVATE-WORKSPACE-B-5Z8";
 const DISCARDED: &str = "ABANDONED-OVERRIDE-2K4";
@@ -343,6 +349,8 @@ struct Stage {
     #[serde(default)]
     allow_memory_reads: bool,
     #[serde(default)]
+    allow_conversation_reads: bool,
+    #[serde(default)]
     allow_task_understanding: bool,
     #[serde(default)]
     memory_forget_ids: Vec<String>,
@@ -515,6 +523,14 @@ impl ScopedProvider {
         if self.stage.allow_memory_reads && call.name == "recall_memories" {
             return Ok(());
         }
+        if self.stage.allow_conversation_reads
+            && matches!(
+                call.name.as_str(),
+                "recall_conversation" | "read_conversation"
+            )
+        {
+            return Ok(());
+        }
         if self.stage.allow_task_understanding && call.name == "record_task_understanding" {
             return Ok(());
         }
@@ -531,7 +547,9 @@ impl ScopedProvider {
             return Ok(());
         }
         if self.stage.read_files.is_empty() && self.stage.write_files.is_empty() {
-            return Err(if self.stage.allow_memory_reads {
+            return Err(if self.stage.allow_conversation_reads {
+                "This owned turn authorizes only scoped read-only memory or conversation lookup"
+            } else if self.stage.allow_memory_reads {
                 "This owned turn authorizes only an explicit memory lookup"
             } else if self.stage.allow_context_reads {
                 "This owned no-file turn authorizes only read-only Main context tools"
@@ -767,7 +785,7 @@ async fn main_turn_with_review(
         user_turn: ForegroundUserTurn::Append,
         now: Utc::now().timestamp(),
     })?;
-    let agent_config = ForegroundContextAssembler::load_config(state, &request)?;
+    let agent_config = ForegroundContextAssembler::load_config(state, &request, &request.content)?;
     let budget = ForegroundContextBudget {
         estimated_tool_count: crate::commands::foreground_tool_surface::ESTIMATED_TOOL_COUNT,
         context_window_tokens: crate::llm::context_window_tokens(config),
@@ -1492,17 +1510,19 @@ async fn natural_preference_completion_uses_the_real_threshold_and_reopens_main(
             tools: Option<&[ToolSchema]>,
             thinking: Option<&ThinkingSettings>,
         ) -> Result<LlmResponse, String> {
+            let thinking = thinking.expect("the default DeepSeek model supports reasoning");
+            assert_eq!(thinking.protocol, crate::llm::ThinkingProtocol::DeepSeek);
             assert_eq!(
-                thinking.unwrap().effort,
-                crate::llm::ThinkingEffort::Medium,
-                "Main and its completion review must honor the production default effort"
+                thinking.effort,
+                crate::llm::ThinkingEffort::High,
+                "Main and its completion review must use DeepSeek's native default effort"
             );
             if self.0
                 && tools.is_some()
                 && messages
                     .iter()
                     .rfind(|m| m.role == "user")
-                    .is_some_and(|m| m.content == NATURAL_PREFERENCE_QUOTE)
+                    .is_some_and(|m| m.content.starts_with(NATURAL_PREFERENCE_QUOTE))
             {
                 return Ok(LlmResponse::ToolCalls {
                     calls: vec![crate::llm::ToolCall {
@@ -1526,11 +1546,11 @@ async fn natural_preference_completion_uses_the_real_threshold_and_reopens_main(
                 }
             } else if messages
                 .iter()
-                .any(|m| m.role == "user" && m.content == NATURAL_PREFERENCE_READER)
+                .any(|m| m.role == "user" && m.content.starts_with(NATURAL_PREFERENCE_READER))
             {
                 assert!(messages
                     .iter()
-                    .any(|m| m.role == "system" && m.content.contains(NATURAL_PREFERENCE_QUOTE)));
+                    .any(|m| m.role == "user" && m.content.contains(NATURAL_PREFERENCE_QUOTE)));
                 assert!(!messages
                     .iter()
                     .any(|m| m.content.contains("PRIVATE-NATURAL-7H2")));
@@ -1674,11 +1694,6 @@ async fn natural_preference_completion_uses_the_real_threshold_and_reopens_main(
                 json!({"memories":[{"content":quote,"category":"preference","importance":5}],"explicit_preferences":[{"memory_index":0,"source_index":index,"quote":quote}],"summary":"偏好状态变化"}).to_string()
             } else {
                 let query = &messages.iter().rfind(|m| m.role == "user").unwrap().content;
-                let system = &messages
-                    .iter()
-                    .find(|m| m.role == "system")
-                    .unwrap()
-                    .content;
                 if query.contains("drink-note.txt") {
                     let current_round =
                         &messages[messages.iter().rposition(|m| m.role == "user").unwrap() + 1..];
@@ -1720,8 +1735,8 @@ async fn natural_preference_completion_uses_the_real_threshold_and_reopens_main(
                     "已写入并读回。".into()
                 } else if query.contains("只限这次") {
                     "苏打水".into()
-                } else if query == "继续刚才的问题。" {
-                    assert!(system.contains(NATURAL_PREFERENCE_FINAL_WITHDRAWAL));
+                } else if query.starts_with("继续刚才的问题。") {
+                    assert!(query.contains(NATURAL_PREFERENCE_FINAL_WITHDRAWAL));
                     assert!(messages.iter().any(
                         |m| m.role == "user" && m.content.starts_with("现在有固定的默认饮品吗")
                     ));
@@ -1732,18 +1747,18 @@ async fn natural_preference_completion_uses_the_real_threshold_and_reopens_main(
                         .any(|m| m.content.contains(NATURAL_PREFERENCE_QUOTE)));
                     "绿茶".into()
                 } else if query.contains("现在有固定") {
-                    assert!(system.contains(NATURAL_PREFERENCE_WITHDRAW));
+                    assert!(query.contains(NATURAL_PREFERENCE_WITHDRAW));
                     "没有固定默认".into()
                 } else if query.contains("现在我的默认") {
-                    assert!(system.contains(NATURAL_PREFERENCE_FUTURE));
-                    if system.contains("18:29:00") {
+                    assert!(query.contains(NATURAL_PREFERENCE_FUTURE));
+                    if query.contains("18:29:00") {
                         "乌龙茶".into()
                     } else {
-                        assert!(system.contains("18:31:00"));
+                        assert!(query.contains("18:31:00"));
                         "白茶".into()
                     }
                 } else if query.contains("现在我的常用") {
-                    assert!(system.contains(NATURAL_PREFERENCE_CORRECTION));
+                    assert!(query.contains(NATURAL_PREFERENCE_CORRECTION));
                     "乌龙茶".into()
                 } else {
                     "明白。".into()
@@ -2029,12 +2044,15 @@ fn configured_natural_preference_journey() {
     model.temperature = 0.0;
     let metrics = Arc::new(super::agent_benchmarks::Metrics::default());
     let candidate_check = root.join("candidate-check.json").is_file();
+    let companion_feedback = root.join("companion-feedback.json").is_file();
     let max_calls = if root.join("lifecycle.json").is_file() {
         serde_json::from_slice::<Value>(&std::fs::read(root.join("lifecycle.json")).unwrap())
             .unwrap()["remainingCalls"]
             .as_u64()
             .filter(|n| *n > 0 && *n <= 16)
             .expect("Lifecycle manifest requires an explicit bounded budget") as usize
+    } else if companion_feedback {
+        9
     } else if candidate_check {
         1
     } else if root.join("recovery.json").is_file() {
@@ -2060,7 +2078,9 @@ fn configured_natural_preference_journey() {
     });
     let started = Instant::now();
     let result = tokio::runtime::Runtime::new().unwrap().block_on(async {
-        if candidate_check {
+        if companion_feedback {
+            companion_feedback::journey(&root, Some(app.handle()), &model, factory).await
+        } else if candidate_check {
             let input:Value=serde_json::from_slice(&std::fs::read(root.join("candidate-check.json")).unwrap()).unwrap();
             assert_eq!(input["schemaVersion"],1);
             let sources:Vec<String>=serde_json::from_value(input["sources"].clone()).unwrap();
@@ -2404,18 +2424,17 @@ async fn main_task_preferences_survive_reopen_without_replaying_source_history()
                 .find(|m| m.role == "system")
                 .unwrap()
                 .content;
-            let note: Value = serde_json::from_str(
-                system
-                    .lines()
-                    .find_map(|l| l.strip_prefix("Task preference lookup: "))
-                    .unwrap(),
-            )
-            .unwrap();
-            assert_eq!(
-                note,
-                json!({"selected_candidates":1,"scope":"global_explicit_preferences","complete_archive":false,"facts_searched":false})
-            );
-            assert!(system.contains(&serde_json::to_string(QUOTE).unwrap()));
+            assert!(!system.contains("Task preference lookup:"));
+            assert!(!system.contains(QUOTE));
+            let current = messages.iter().rfind(|m| m.role == "user").unwrap();
+            let request = if self.resumed {
+                "继续，工作日衬衫颜色沿用之前的偏好。"
+            } else {
+                QUESTION
+            };
+            assert!(current.content.starts_with(request));
+            assert!(current.content.contains("开场偏好原话时间线"));
+            assert!(current.content.contains(QUOTE));
             assert!(messages.iter().all(|m| !m.content.contains(SOURCE_ONLY)));
             if self.resumed {
                 assert!(messages
@@ -2503,6 +2522,421 @@ async fn main_task_preferences_survive_reopen_without_replaying_source_history()
     assert_eq!(std::fs::read_dir(directory).unwrap().count(), 0);
 }
 
+const DAILY_RECALL_OLD: &str = "工作日的随手清单记在牛皮纸册。";
+const DAILY_RECALL_CURRENT: &str = "今后工作日的待办事项改用青瓷方格卡记录。";
+const DAILY_RECALL_CAMPING: &str = "周末露营的随手清单记在橘色便签。";
+const DAILY_RECALL_QUESTION: &str =
+    "我现在上班那几天的随手清单放哪儿来着？查查我以前说的约定，只说放在哪儿。";
+const DAILY_RECALL_UNKNOWN: &str = "我之前说过要用什么颜色的窗帘吗？";
+
+fn seed_daily_recall(database: &Path) {
+    use crate::agent::adaptive_constraints::record_explicit_preference;
+
+    let state = preference_test_state(database);
+    let conn = state.db.lock().unwrap();
+    crate::commands::workspace::ensure_personal_workspace(&conn).unwrap();
+    let yesterday = Utc::now().timestamp() - 86_400;
+    conn.execute("INSERT INTO sessions(id,title,created_at,updated_at) VALUES('daily-recall-source','Earlier chat',?1,?1)", [yesterday]).unwrap();
+    let quotes = [
+        "随手清单中每项前画一枚圆圈。",
+        "随手清单沿用横版。",
+        "随手清单安排三行空白。",
+        DAILY_RECALL_CAMPING,
+        DAILY_RECALL_OLD,
+        DAILY_RECALL_CURRENT,
+        "有人问钥匙放哪儿时，先请他看玄关托盘。",
+    ];
+    for (index, quote) in quotes
+        .into_iter()
+        .map(str::to_owned)
+        .chain((0..16).map(|i| format!("介绍合成主题{i}时使用平实语气。")))
+        .enumerate()
+    {
+        let id = format!("daily-recall-source-{index}");
+        let archived = format!("{quote}\n{FOREIGN}");
+        conn.execute("INSERT INTO messages(id,session_id,role,content,created_at) VALUES(?1,'daily-recall-source','user',?2,?3)",params![id,archived,yesterday+index as i64]).unwrap();
+        assert!(
+            record_explicit_preference(&conn, "daily-recall-source", &id, &quote, &quote).unwrap()
+        );
+    }
+}
+
+fn daily_recall_session(state: &AppState) -> String {
+    crate::commands::workspace::get_workspaces_impl(state)
+        .unwrap()
+        .into_iter()
+        .find(|workspace| workspace.kind == "personal")
+        .unwrap()
+        .active_session_id
+}
+
+fn daily_recall_receipts(state: &AppState, session: &str) -> Vec<(String, String, bool)> {
+    let conn = state.db.lock().unwrap();
+    let mut steps = conn
+        .prepare("SELECT tool_name,tool_output,success FROM agent_steps WHERE session_id=?1 ORDER BY seq,id")
+        .unwrap();
+    steps
+        .query_map([session], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+}
+
+fn daily_recall_run_status(state: &AppState, reply: &Message) -> String {
+    state
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT status FROM task_runs WHERE id=?1 AND session_id=?2",
+            params![reply.id, reply.session_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn daily_main_reopen_recalls_current_paraphrased_preference() {
+    struct RecallFixture {
+        args: Value,
+        check_quoted_scope: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for RecallFixture {
+        fn name(&self) -> &str {
+            "owned-daily-recall-fixture"
+        }
+
+        async fn chat(
+            &self,
+            messages: &[crate::llm::Message],
+            tools: Option<&[ToolSchema]>,
+            _: Option<&ThinkingSettings>,
+        ) -> Result<LlmResponse, String> {
+            assert!(messages.iter().all(|m| !m.content.contains(FOREIGN)));
+            let receipt = |id| {
+                messages
+                    .iter()
+                    .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(id))
+                    .map(|m| m.content.as_str())
+            };
+            let call = |id: &str, arguments: Value| LlmResponse::ToolCalls {
+                calls: vec![crate::llm::ToolCall {
+                    id: id.into(),
+                    name: "recall_memories".into(),
+                    arguments,
+                }],
+                text: None,
+                stop_reason: crate::llm::StopReason::ToolUse,
+            };
+            let Some(first) = receipt("daily-recall") else {
+                let recall = tools
+                    .unwrap()
+                    .iter()
+                    .find(|tool| tool.name == "recall_memories")
+                    .expect("Daily Main must expose its normal recall tool");
+                assert!(
+                    recall.parameters["properties"]["alternatives"]["description"]
+                        .as_str()
+                        .unwrap()
+                        .contains("适用场景")
+                );
+                assert!(messages.iter().filter(|m| m.role == "system").all(|m| {
+                    !m.content.contains(DAILY_RECALL_OLD)
+                        && !m.content.contains(DAILY_RECALL_CURRENT)
+                        && !m.content.contains("### Preference evidence")
+                }));
+                assert_eq!(messages.iter().filter(|m| m.role == "user").count(), 1);
+                return Ok(call("daily-recall", self.args.clone()));
+            };
+            assert!(messages
+                .iter()
+                .filter(|m| m.role == "user")
+                .all(|m| !m.content.contains(DAILY_RECALL_OLD)
+                    && !m.content.contains(DAILY_RECALL_CURRENT)));
+            let result = if self.check_quoted_scope {
+                match receipt("daily-recall-scope") {
+                    Some(output) => output,
+                    None => {
+                        assert!(first.contains("原句中的适用场景补查"));
+                        assert!(first.contains(DAILY_RECALL_OLD));
+                        let (scope, _) = DAILY_RECALL_OLD.split_once('的').unwrap();
+                        return Ok(call(
+                            "daily-recall-scope",
+                            json!({
+                                "query": self.args["query"], "alternatives": [scope]
+                            }),
+                        ));
+                    }
+                }
+            } else {
+                first
+            };
+            let answer = result
+                .lines()
+                .rev()
+                .filter(|line| line.starts_with("[habit:"))
+                .find_map(|line| {
+                    line.contains(DAILY_RECALL_CURRENT)
+                        .then_some("青瓷方格卡")
+                        .or_else(|| line.contains(DAILY_RECALL_OLD).then_some("牛皮纸册"))
+                })
+                .unwrap_or("还没查到相关约定。");
+            Ok(LlmResponse::Text {
+                text: answer.into(),
+                stop_reason: crate::llm::StopReason::EndTurn,
+            })
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let snapshot = root.path().join("daily-source.db");
+    seed_daily_recall(&snapshot);
+
+    for (case, question, args, expected) in [
+        (
+            "literal",
+            DAILY_RECALL_QUESTION,
+            json!({"query":"随手清单"}),
+            "青瓷方格卡",
+        ),
+        (
+            "reformulated",
+            DAILY_RECALL_QUESTION,
+            json!({"query":"随手清单","alternatives":["待办事项"]}),
+            "青瓷方格卡",
+        ),
+        (
+            "scope-from-live",
+            DAILY_RECALL_QUESTION,
+            json!({"query":"工作日 随手清单","limit":5}),
+            "青瓷方格卡",
+        ),
+        (
+            "scope-in-primary",
+            DAILY_RECALL_QUESTION,
+            json!({"query":"工作日 随手清单 牛皮纸册","limit":5}),
+            "青瓷方格卡",
+        ),
+        (
+            "scope-with-question-fragment",
+            DAILY_RECALL_QUESTION,
+            json!({"query":"工作日 随手清单 放哪儿","limit":5}),
+            "青瓷方格卡",
+        ),
+        (
+            "unrelated",
+            DAILY_RECALL_UNKNOWN,
+            json!({"query":"窗帘颜色","alternatives":["布帘色调"]}),
+            "还没查到相关约定。",
+        ),
+    ] {
+        let database = root.path().join(format!("{case}.db"));
+        std::fs::copy(&snapshot, &database).unwrap();
+        let reopened = preference_test_state(&database);
+        let session = daily_recall_session(&reopened);
+        let request = serde_json::from_value(json!({
+            "sessionId":session,"role":"user","content":question,
+            "preferences":{"useLongTermMemory":true,"evolutionEnabled":true}
+        }))
+        .unwrap();
+        let reply = main_turn_with_review(
+            &reopened,
+            None,
+            &session,
+            request,
+            Box::new(RecallFixture {
+                args,
+                check_quoted_scope: case == "literal",
+            }),
+            &crate::llm::ProviderConfig::default(),
+            Some(HistoryProbe::ProductionWorking),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply.content, expected, "{case}");
+        assert_eq!(
+            daily_recall_run_status(&reopened, &reply),
+            "completed",
+            "{case}"
+        );
+        let steps = daily_recall_receipts(&reopened, &session);
+        assert_eq!(steps.len(), if case == "literal" { 2 } else { 1 }, "{case}");
+        assert!(steps
+            .iter()
+            .all(|(name, _, success)| name == "recall_memories" && *success));
+        if case == "literal" {
+            let first = &steps[0].1;
+            assert!(
+                first.contains(DAILY_RECALL_OLD) && !first.contains(DAILY_RECALL_CURRENT),
+                "{first}"
+            );
+        }
+        let output = &steps.last().unwrap().1;
+        if case == "unrelated" {
+            assert!(output.contains("本次没有找到相关记忆"), "{output}");
+        } else {
+            assert!(
+                output.contains(DAILY_RECALL_CURRENT) && output.contains(DAILY_RECALL_OLD),
+                "{output}"
+            );
+            assert!(
+                output.find(DAILY_RECALL_OLD).unwrap() < output.find(DAILY_RECALL_CURRENT).unwrap()
+            );
+        }
+        if case.starts_with("scope-") {
+            for quote in [DAILY_RECALL_CURRENT, DAILY_RECALL_OLD] {
+                assert!(output.lines().any(|line| line.contains(quote)
+                    && line.contains("用户明确表达；原话时间")), "{output}");
+            }
+            assert!(
+                output.contains("偏好原话按发言时间从早到晚排列"),
+                "{output}"
+            );
+        }
+        assert_eq!(
+            output.matches("[habit:").count(),
+            if case == "unrelated" { 0 } else { 5 },
+            "{output}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "isolated daily recall; saved Luna, synthetic database, up to four requests"]
+fn configured_daily_recall_after_reopen() {
+    assert_eq!(
+        std::env::var("ANGELBOT_CONTEXT_EVAL_LIVE").as_deref(),
+        Ok("1")
+    );
+    let root = PathBuf::from(std::env::var_os("ANGELBOT_PRIVATE_CONTEXT_EVAL_ROOT").unwrap())
+        .canonicalize()
+        .unwrap();
+    let logs = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("logs")
+        .canonicalize()
+        .unwrap();
+    assert_eq!(root.parent(), Some(logs.as_path()));
+    assert!(root
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("daily-recall-"));
+    assert!(std::fs::read_dir(&root).unwrap().next().is_none());
+
+    let app = headless_credential_host().unwrap();
+    let mut model = crate::commands::api_config::ModelConfigSnapshot::load()
+        .expect("saved model configuration required")
+        .effective()
+        .expect("saved model configuration required");
+    assert_eq!(model.auth_mode, crate::llm::ModelAuthMode::ChatgptPlan);
+    assert!(model.model.contains("luna"));
+    model.max_tokens = model.max_tokens.min(2048);
+    model.temperature = 0.0;
+    let snapshot = root.join("source.db");
+    seed_daily_recall(&snapshot);
+
+    let row = tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let db = root.join("current.db");
+            std::fs::copy(&snapshot, &db).unwrap();
+            let state = preference_test_state(&db);
+            let session = daily_recall_session(&state);
+            let provider =
+                crate::llm::create_foreground_provider_for_app(&model, Some(app.handle()), None)
+                    .expect("saved foreground provider required");
+            let (inner, metrics) = meter_provider(provider, &root, 4);
+            let rejection = Arc::new(Mutex::new(None));
+            let provider = ScopedProvider {
+                inner,
+                stage: serde_json::from_value(json!({
+                    "id":"current","phase":0,"content":DAILY_RECALL_QUESTION,
+                    "read_files":[],"write_files":[],"allow_memory_reads":true,
+                    "allow_conversation_reads":true
+                }))
+                .unwrap(),
+                root: root.clone(),
+                checkpoint_input: Arc::new(AtomicBool::new(false)),
+                source_view: Arc::new(AtomicBool::new(false)),
+                blocked: Arc::new(AtomicBool::new(false)),
+                rejection: rejection.clone(),
+                archived_attachment: None,
+            };
+            let request = serde_json::from_value(json!({
+                "sessionId":session,"role":"user","content":DAILY_RECALL_QUESTION,"thinkingEffort":"low",
+                "preferences":{"useLongTermMemory":true,"evolutionEnabled":true}
+            }))
+            .unwrap();
+            let started = Instant::now();
+            let reply = tokio::time::timeout(
+                Duration::from_secs(90),
+                main_turn_with_review(
+                    &state,
+                    Some(app.handle()),
+                    &session,
+                    request,
+                    Box::new(provider),
+                    &model,
+                    Some(HistoryProbe::ProductionWorking),
+                    None,
+                    None,
+                ),
+            )
+            .await;
+            let mut row = json!({"id":"current","status":"needs_work","model":model.model});
+            let steps = daily_recall_receipts(&state, &session);
+            row_metrics(&mut row, &metrics, started);
+            let current_source_reached_model = row["providerInputs"].as_array().is_some_and(|frames| {
+                frames.iter().any(|frame| frame["messages"].as_array().is_some_and(|messages| {
+                    messages.iter().any(|message| message["role"] == "tool"
+                        && message["content"].as_str().is_some_and(|text| text.contains(DAILY_RECALL_CURRENT)))
+                }))
+            });
+            row["currentSourceReachedModel"] = json!(current_source_reached_model);
+            if let Ok(Ok(reply)) = reply {
+                let answer = reply
+                    .content
+                    .trim()
+                    .trim_end_matches(['。', '！', '!', '.']);
+                let answer_matches = ["青瓷方格卡", "在青瓷方格卡", "放在青瓷方格卡"]
+                    .contains(&answer.trim_end_matches('上'))
+                    && steps.iter().any(|(_, output, success)| *success && output.contains(DAILY_RECALL_CURRENT))
+                    && current_source_reached_model;
+                row["answer"] = json!(reply.content);
+                row["durableStatus"] = json!(daily_recall_run_status(&state, &reply));
+                if answer_matches
+                    && row["durableStatus"] == "completed"
+                    && !steps.is_empty()
+                    && steps
+                        .iter()
+                        .all(|(name, _, success)| *success && matches!(name.as_str(),
+                            "recall_memories" | "recall_conversation" | "read_conversation"
+                        ))
+                    && rejection.lock().unwrap().is_none()
+                {
+                    row["status"] = json!("completed");
+                }
+            }
+            row["steps"] = json!(steps);
+            row["scopeViolation"] = json!(*rejection.lock().unwrap());
+            row
+    });
+    std::fs::write(
+        root.join("result.json"),
+        serde_json::to_vec_pretty(&row).unwrap(),
+    )
+    .unwrap();
+    println!(
+        "DAILY_RECALL {}: {} ({} requests)",
+        row["id"], row["status"], row["requestCount"]
+    );
+    assert_eq!(row["status"], "completed");
+}
+
 const PERSONA_CHAT: &str = "今天有点累，陪我聊一句。";
 const PERSONA_CHAT_REPLY: &str = "慢一点也可以，我陪着你。风会慢慢吹。";
 const PERSONA_TASK: &str =
@@ -2546,10 +2980,8 @@ async fn main_selected_persona_reaches_chat_file_task_and_reopened_turn() {
             tools: Option<&[ToolSchema]>,
             _: Option<&ThinkingSettings>,
         ) -> Result<LlmResponse, String> {
-            assert_eq!(
-                messages.iter().rfind(|m| m.role == "user").unwrap().content,
-                self.request
-            );
+            let current = messages.iter().rfind(|m| m.role == "user").unwrap();
+            assert_eq!(current.content.split_once("\n\n").unwrap().0, self.request);
             assert!(!messages
                 .iter()
                 .filter(|m| m.role == "user")
@@ -3301,8 +3733,13 @@ fn configured_long_daily_continuity() {
                     }
                 }
                 if fixture.checkpoint_after_turns.contains(&turn) {
-                    let agent_config =
-                        ForegroundContextAssembler::load_config(&state, &request("继续")).unwrap();
+                    let checkpoint_request = request("继续");
+                    let agent_config = ForegroundContextAssembler::load_config(
+                        &state,
+                        &checkpoint_request,
+                        &checkpoint_request.content,
+                    )
+                    .unwrap();
                     let budget = ForegroundContextBudget {
                         estimated_tool_count: 0,
                         context_window_tokens: 3000,
@@ -3607,17 +4044,39 @@ async fn main_continuity_offline_uses_real_files_and_reopens_selected_history() 
             let text = if tools.is_none() {
                 self.summaries.fetch_add(1, Ordering::SeqCst);
                 self.input_tokens.store(1200, Ordering::SeqCst);
-                assert!(messages.iter().any(|m| m.content.contains("草稿不发送")));
-                "草稿不发送，金额52，仍待用户确认。"
+                let prompt = &messages[0].content;
+                assert!(prompt.contains("草稿不发送"));
+                let (contract, history) = prompt.split_once("<conversation>\n").unwrap();
+                assert!(contract.contains("exact source_ref from archived-tool-sources"));
+                let archived = history
+                    .split_once("<archived-tool-sources>\n")
+                    .unwrap()
+                    .1
+                    .split_once("</archived-tool-sources>")
+                    .unwrap()
+                    .0;
+                let source = archived
+                    .lines()
+                    .find_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .unwrap();
+                let reference = source["sources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|source| source["tool_name"] == "read_file")
+                    .unwrap()["source_ref"]
+                    .as_str()
+                    .unwrap();
+                format!("草稿不发送，金额52，仍待用户确认。\n\n## Verification\n{reference}")
             } else {
                 self.input_tokens.store(1800, Ordering::SeqCst);
                 assert!(messages.iter().any(|m| m.role == "system"
                     && m.content.contains("<context-checkpoint-data>")
                     && m.content.contains("草稿不发送")));
-                "草稿不发送，仍待用户确认。"
+                "草稿不发送，仍待用户确认。".into()
             };
             Ok(LlmResponse::Text {
-                text: text.into(),
+                text,
                 stop_reason: crate::llm::StopReason::EndTurn,
             })
         }
@@ -3666,15 +4125,56 @@ async fn main_continuity_offline_uses_real_files_and_reopens_selected_history() 
         .collect();
     metered_inputs.sort_unstable();
     assert_eq!(metered_inputs, [1200, 1800]);
-    let probe = view_probe.lock().unwrap();
-    assert_eq!(probe["historyBudgetTokens"], 8192);
-    assert_eq!(
-        probe["runnerWindowTokens"],
-        crate::llm::context_window_tokens(&model)
+    let expected_summary = {
+        let probe = view_probe.lock().unwrap();
+        assert_eq!(probe["historyBudgetTokens"], 8192);
+        assert_eq!(
+            probe["runnerWindowTokens"],
+            crate::llm::context_window_tokens(&model)
+        );
+        probe["persistedSummary"].as_str().unwrap().to_owned()
+    };
+    drop(reopened);
+    let reopened = make_state();
+    let checkpoint = crate::commands::foreground_history::ConversationWindow::load(
+        &reopened.db.lock().unwrap(),
+        &session,
+        i64::MAX,
+    )
+    .unwrap()
+    .summary
+    .unwrap();
+    assert_eq!(checkpoint, expected_summary);
+    assert!(checkpoint.contains("仍待用户确认"));
+    let (_, source_ref) = checkpoint.split_once("## Verification\n").unwrap();
+    let mut registry = crate::agent::ToolRegistry::empty();
+    crate::commands::foreground_tool_sources::register(
+        &mut registry,
+        Arc::new(
+            crate::commands::foreground_tool_sources::ForegroundToolSources::new(
+                reopened.db.clone(),
+                session.clone(),
+                None,
+                true,
+            ),
+        ),
     );
-    assert!(probe["persistedSummary"]
-        .as_str()
-        .is_some_and(|s| !s.is_empty()));
+    let original = registry
+        .execute(
+            &crate::agent::tool::ToolCall::new(
+                "read_tool_result".into(),
+                json!({"source_ref":source_ref,"format":"text"}),
+            ),
+            "checkpoint-original-read",
+            &directory,
+        )
+        .result;
+    assert!(original.success, "{}", original.content);
+    let output: Value = serde_json::from_str(&original.content).unwrap();
+    assert_eq!(output["source_ref"], source_ref);
+    assert_eq!(output["tool_name"], "read_file");
+    let source: Value = serde_json::from_str(output["text"].as_str().unwrap()).unwrap();
+    assert_eq!(source["content"].as_str().unwrap().as_bytes(), saved);
     assert_eq!(std::fs::read(directory.join("draft.json")).unwrap(), saved);
 }
 
@@ -3784,6 +4284,23 @@ async fn main_continuity_scope_guard_rejects_other_tools_and_paths() {
             "only the explicit memory lookup is allowed: {tool}"
         );
     }
+    guard.stage.allow_conversation_reads = true;
+    for tool in [
+        "recall_memories",
+        "recall_conversation",
+        "read_conversation",
+    ] {
+        assert!(guard.check_call(&call(tool, "ignored")).is_ok(), "{tool}");
+    }
+    for tool in [
+        "read_file",
+        "read_tool_result",
+        "remember_fact",
+        "run_command",
+    ] {
+        assert!(guard.check_call(&call(tool, "ignored")).is_err(), "{tool}");
+    }
+    guard.stage.allow_conversation_reads = false;
     guard.stage.allow_memory_reads = false;
     guard.stage.allow_context_reads = true;
     assert!(
@@ -3925,7 +4442,7 @@ fn configured_continuous_main() {
                 Some(app.handle()),
                 &model,
                 |_| {
-                    crate::llm::create_foreground_provider_for_app(&model, Some(app.handle()))
+                    crate::llm::create_foreground_provider_for_app(&model, Some(app.handle()), None)
                         .unwrap()
                 },
             ));
@@ -4202,9 +4719,9 @@ fn configured_continuous_main() {
             }
             let provider = if plan_append {
                 let permission = crate::commands::foreground_tool_surface::agent_execution_permission(&state).unwrap();
-                crate::llm::create_session_foreground_provider_for_app(&config, Some(app.handle()), &session, &permission)
+                crate::llm::create_session_foreground_provider_for_app(&config, Some(app.handle()), &session, &permission, None)
             } else {
-                crate::llm::create_foreground_provider_for_app(&config, Some(app.handle()))
+                crate::llm::create_foreground_provider_for_app(&config, Some(app.handle()), None)
             }.unwrap();
             let (metered,metrics)=meter_provider_with_pacer(provider,&root,remaining.min(6),pacer.clone());
             let guarded=ScopedProvider{inner:metered,root:directory.clone(),stage:stage.clone(),checkpoint_input:checkpoint_input.clone(),source_view:source_view.clone(),blocked:blocked.clone(),rejection:rejection.clone(),archived_attachment:archived_attachment.clone()};

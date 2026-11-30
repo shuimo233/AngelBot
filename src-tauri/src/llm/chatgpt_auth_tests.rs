@@ -130,7 +130,11 @@ async fn authentication_connection_failure_keeps_request_url_private() {
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap()
-        .get(format!("http://{address}/fixture-private-url"))
+        .post(format!("http://{address}/fixture-private-url"))
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", "fixture-not-sent"),
+        ])
         .send()
         .await
         .err()
@@ -138,13 +142,28 @@ async fn authentication_connection_failure_keeps_request_url_private() {
     let error = AuthError::transport(error);
     assert!(matches!(
         error,
-        AuthError::Transport(TransportFailure::Connect)
+        AuthError::Transport(TransportFailure::UnsentConnect)
     ));
     let message = error.message_at("交换登录授权码");
     assert!(message.contains("连接建立失败"));
     assert!(!message.contains("fixture-private"));
+    assert!(!message.contains("fixture-not-sent"));
     assert!(!message.contains(&address.to_string()));
     assert!(!error.terminal_refresh());
+    let (session, _, transport, reference) = session_with(vec![
+        Err(error),
+        Ok(response(
+            "fixture-access-recovered",
+            "fixture-refresh-recovered",
+        )),
+    ]);
+    assert_eq!(
+        session.bearer(&reference).await.unwrap(),
+        "fixture-access-recovered"
+    );
+    let requests = transport.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
 }
 
 #[tokio::test]
@@ -287,6 +306,8 @@ impl CredentialStore for MemoryStore {
 
 struct FakeTransport {
     responses: Mutex<VecDeque<Result<TokenResponse, AuthError>>>,
+    discovery_errors: Mutex<VecDeque<AuthError>>,
+    jwks_errors: Mutex<VecDeque<AuthError>>,
     requests: Mutex<Vec<Vec<(String, String)>>>,
     refresh_count: AtomicUsize,
     pause_refresh: AtomicBool,
@@ -303,6 +324,8 @@ impl FakeTransport {
     fn new(responses: Vec<Result<TokenResponse, AuthError>>) -> Self {
         Self {
             responses: Mutex::new(responses.into()),
+            discovery_errors: Mutex::new(VecDeque::new()),
+            jwks_errors: Mutex::new(VecDeque::new()),
             requests: Mutex::new(Vec::new()),
             refresh_count: AtomicUsize::new(0),
             pause_refresh: AtomicBool::new(false),
@@ -320,6 +343,9 @@ impl FakeTransport {
 #[async_trait]
 impl AuthTransport for FakeTransport {
     async fn discovery(&self) -> Result<Discovery, AuthError> {
+        if let Some(error) = self.discovery_errors.lock().unwrap().pop_front() {
+            return Err(error);
+        }
         Ok(Discovery {
             issuer: ISSUER.into(),
             authorization_endpoint: AUTHORIZE.into(),
@@ -329,6 +355,9 @@ impl AuthTransport for FakeTransport {
         })
     }
     async fn jwks(&self, _: &str) -> Result<JwkSet, AuthError> {
+        if let Some(error) = self.jwks_errors.lock().unwrap().pop_front() {
+            return Err(error);
+        }
         Ok(fixture_jwks())
     }
     async fn token(&self, parameters: Vec<(String, String)>) -> Result<TokenResponse, AuthError> {
@@ -386,6 +415,7 @@ fn registration() -> Registration {
             scopes: scopes(SCOPE),
             nonce: "fixture-nonce".into(),
         }),
+        pending_refresh: None,
     }
 }
 fn session_with(
@@ -907,6 +937,159 @@ async fn cancelled_bearer_waiter_does_not_drop_an_inflight_rotation() {
     assert_eq!(transport.refresh_count.load(Ordering::SeqCst), 1);
 }
 
+fn signed_refresh(subject: &str) -> TokenResponse {
+    let mut refreshed = response("fixture-access-rotated", "fixture-refresh-rotated");
+    refreshed.id_token = Some(identity_jwt(
+        subject,
+        "oaiapp_fixture",
+        "fixture-nonce",
+        now().saturating_add(600),
+    ));
+    refreshed
+}
+
+#[tokio::test]
+async fn pending_refresh_recovers_after_discovery_or_jwks_failure_without_repeating_post() {
+    for outage_at_discovery in [true, false] {
+        let (session, store, transport, reference) = session_with(vec![
+            Ok(signed_refresh("fixture-subject")),
+            Err(AuthError::OAuth("refresh_token_reused".into())),
+        ]);
+        let failures = if outage_at_discovery {
+            &transport.discovery_errors
+        } else {
+            &transport.jwks_errors
+        };
+        failures
+            .lock()
+            .unwrap()
+            .push_back(AuthError::Transport(TransportFailure::Timeout));
+        let source = source_at_epoch(&session, &reference, 0);
+        assert_eq!(
+            source.bearer_token().await.unwrap_err().kind,
+            LlmFailureKind::TimedOut
+        );
+        let disconnected_snapshot = store.load().unwrap().unwrap();
+        let status = disconnected_snapshot.status();
+        assert!(status.connected && status.plan_enabled && !status.needs_sign_in);
+        // Preserve the same state that a fresh process reads from the encrypted
+        // record. Older readers see tokens=null and ignore pending_refresh.
+        let persisted = serde_json::to_vec(&disconnected_snapshot).unwrap();
+        let reloaded: Record = serde_json::from_slice(&persisted).unwrap();
+        assert!(reloaded.registration.as_ref().unwrap().tokens.is_none());
+        let deadline = reloaded
+            .registration
+            .as_ref()
+            .unwrap()
+            .pending_refresh
+            .as_ref()
+            .unwrap()
+            .expires_at;
+        store.save(&reloaded).unwrap();
+        let restarted = Session {
+            store: store.clone(),
+            transport: transport.clone(),
+            gate: Arc::new(AsyncMutex::new(())),
+            lock_path: None,
+        };
+        restarted.validate_source(&reference, 0, true).unwrap();
+        assert!(restarted.validate_source(&reference, 1, true).is_err());
+        let new_source = source_at_epoch(&restarted, &reference, 0);
+        let was_usable_before_verification = new_source.validate_session().is_ok();
+        let recovered = new_source.bearer_token().await;
+        assert_eq!(
+            transport.refresh_count.load(Ordering::SeqCst),
+            1,
+            "resume only the missing verification, never repeat the token POST"
+        );
+        assert_eq!(recovered.unwrap(), "fixture-access-rotated");
+        assert!(!was_usable_before_verification);
+        new_source.validate_session().unwrap();
+        let active = store.load().unwrap().unwrap().registration.unwrap();
+        assert!(active.pending_refresh.is_none());
+        let active = active.tokens.unwrap();
+        assert_eq!(
+            active.refresh_token.as_deref(),
+            Some("fixture-refresh-rotated")
+        );
+        assert_eq!(active.expires_at, deadline);
+    }
+}
+
+#[tokio::test]
+async fn cross_account_refresh_discards_unverified_candidate_without_reusing_old_token() {
+    let (session, store, transport, reference) =
+        session_with(vec![Ok(signed_refresh("other-subject"))]);
+    let source = source_at_epoch(&session, &reference, 0);
+    assert!(source.bearer_token().await.is_err());
+    assert!(source.validate_session().is_err());
+    assert!(store.load().unwrap().unwrap().status().needs_sign_in);
+    assert_eq!(
+        source.bearer_token().await.unwrap_err().kind,
+        LlmFailureKind::Authentication
+    );
+    assert_eq!(transport.refresh_count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn expired_pending_access_is_replaced_using_only_the_verified_refresh_token() {
+    let (session, store, transport, reference) = session_with(vec![
+        Ok(signed_refresh("fixture-subject")),
+        Ok(response("fixture-access-next", "fixture-refresh-next")),
+    ]);
+    transport
+        .jwks_errors
+        .lock()
+        .unwrap()
+        .push_back(AuthError::Transport(TransportFailure::Timeout));
+    let source = source_at_epoch(&session, &reference, 0);
+    assert!(source.bearer_token().await.is_err());
+    let mut record = store.load().unwrap().unwrap();
+    record
+        .registration
+        .as_mut()
+        .unwrap()
+        .pending_refresh
+        .as_mut()
+        .unwrap()
+        .expires_at = now();
+    store.save(&record).unwrap();
+
+    assert_eq!(source.bearer_token().await.unwrap(), "fixture-access-next");
+    let requests = transport.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1]
+        .iter()
+        .any(|(name, value)| name == "refresh_token" && value == "fixture-refresh-rotated"));
+}
+
+#[tokio::test]
+async fn disconnect_clears_pending_refresh_without_using_unverified_credentials() {
+    let (session, store, transport, reference) =
+        session_with(vec![Ok(signed_refresh("fixture-subject"))]);
+    transport
+        .jwks_errors
+        .lock()
+        .unwrap()
+        .push_back(AuthError::Transport(TransportFailure::Timeout));
+    let source = source_at_epoch(&session, &reference, 0);
+    assert!(source.bearer_token().await.is_err());
+
+    assert!(session
+        .disconnect()
+        .await
+        .unwrap_err()
+        .contains("未确认远端撤销"));
+    let record = store.load().unwrap().unwrap();
+    assert!(record.status().needs_sign_in);
+    assert_eq!(record.authorization_epoch, 1);
+    let registration = record.registration.unwrap();
+    assert!(registration.pending_refresh.is_none() && registration.tokens.is_none());
+    assert!(source.bearer_token().await.is_err());
+    assert_eq!(transport.revoke_count.load(Ordering::SeqCst), 0);
+    assert_eq!(transport.refresh_count.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn terminal_refresh_clears_tokens_but_retains_registration_and_host() {
     let (session, store, _, reference) =
@@ -927,11 +1110,84 @@ async fn terminal_refresh_clears_tokens_but_retains_registration_and_host() {
 }
 
 #[tokio::test]
+async fn bearer_refresh_failures_keep_their_recovery_category() {
+    for (error, kind) in [
+        (
+            AuthError::Transport(TransportFailure::Timeout),
+            LlmFailureKind::TimedOut,
+        ),
+        (
+            AuthError::Transport(TransportFailure::Connect),
+            LlmFailureKind::TransportUnavailable,
+        ),
+        (AuthError::Http(429), LlmFailureKind::RateLimited),
+        (AuthError::Http(503), LlmFailureKind::ServiceUnavailable),
+        (
+            AuthError::OAuth("invalid_grant".into()),
+            LlmFailureKind::Authentication,
+        ),
+    ] {
+        let (session, store, _, reference) = session_with(vec![Err(error)]);
+        let epoch = store.load().unwrap().unwrap().authorization_epoch;
+        let source = source_at_epoch(&session, &reference, epoch);
+        assert_eq!(source.bearer_token().await.unwrap_err().kind, kind);
+        assert_eq!(
+            store
+                .load()
+                .unwrap()
+                .unwrap()
+                .registration
+                .unwrap()
+                .tokens
+                .is_none(),
+            kind == LlmFailureKind::Authentication
+        );
+    }
+}
+
+#[tokio::test]
+async fn unexpired_access_without_refresh_token_remains_usable_until_expiry() {
+    let (session, store, transport, reference) = session_with(vec![]);
+    let mut record = store.load().unwrap().unwrap();
+    let tokens = record
+        .registration
+        .as_mut()
+        .unwrap()
+        .tokens
+        .as_mut()
+        .unwrap();
+    tokens.refresh_token = None;
+    tokens.expires_at = now().saturating_add(30);
+    store.save(&record).unwrap();
+    let source = source_at_epoch(&session, &reference, record.authorization_epoch);
+    source.validate_session().unwrap();
+    assert_eq!(source.bearer_token().await.unwrap(), "fixture-access-old");
+
+    record
+        .registration
+        .as_mut()
+        .unwrap()
+        .tokens
+        .as_mut()
+        .unwrap()
+        .expires_at = now();
+    store.save(&record).unwrap();
+    assert_eq!(
+        source.bearer_token().await.unwrap_err().kind,
+        LlmFailureKind::Authentication
+    );
+    assert_eq!(transport.refresh_count.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn temporary_failure_preserves_credentials_and_invalid_reference_never_refreshes() {
     let (session, store, transport, reference) = session_with(vec![
-        Err(AuthError::Network),
-        Err(AuthError::Network),
-        Err(AuthError::Network),
+        Err(AuthError::Transport(TransportFailure::UnsentConnect)),
+        Err(AuthError::Transport(TransportFailure::UnsentConnect)),
+        Ok(response(
+            "fixture-access-recovered",
+            "fixture-refresh-recovered",
+        )),
     ]);
     assert!(session.bearer(&reference).await.is_err());
     assert!(store
@@ -944,19 +1200,25 @@ async fn temporary_failure_preserves_credentials_and_invalid_reference_never_ref
         .is_some());
     let other = format!("{REFERENCE_PREFIX}00000000-0000-4000-8000-000000000003");
     assert!(session.bearer(&other).await.is_err());
+    assert_eq!(transport.refresh_count.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        session.bearer(&reference).await.unwrap(),
+        "fixture-access-recovered"
+    );
     assert_eq!(transport.refresh_count.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]
 async fn ambiguous_refresh_transport_failure_is_not_replayed_or_treated_as_revocation() {
-    for kind in [
-        TransportFailure::Timeout,
-        TransportFailure::Connect,
-        TransportFailure::Request,
-        TransportFailure::Response,
+    for error in [
+        AuthError::Network,
+        AuthError::Transport(TransportFailure::Timeout),
+        AuthError::Transport(TransportFailure::Connect),
+        AuthError::Transport(TransportFailure::Request),
+        AuthError::Transport(TransportFailure::Response),
     ] {
         let (session, store, transport, reference) = session_with(vec![
-            Err(AuthError::Transport(kind)),
+            Err(error),
             Ok(response(
                 "fixture-access-unexpected",
                 "fixture-refresh-unexpected",

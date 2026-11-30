@@ -108,13 +108,18 @@ describe('LibraryPage skills', () => {
     window.addEventListener('open-settings', openSettings);
     try {
       const entries = Array.from({ length: 25 }, (_, index) => ({ name: '条目 ' + (index + 1), keys: ['key' + index], secondary_keys: index === 2 ? ['secondary2'] : [], selective: index === 2, content: '合成条目内容 ' + (index + 1) + (index === 24 ? ' 尾部测试标记' : ''), enabled: index !== 1, constant: index === 0 }));
-      const imported = applyTavernCard(parseTavernCard({ spec: 'chara_card_v2', spec_version: '2.0', data: { name: '资料页测试人设', description: '主助手设定', character_book: { name: '合成世界书', entries: [...entries, { keys: ['/正则规则/'], content: '仅留存', use_regex: true }] } } }));
+      const imported = applyTavernCard(parseTavernCard({ spec: 'chara_card_v2', spec_version: '2.0', data: { name: '资料页测试人设', description: '主助手设定', scenario: '书店打烊后，门外正在下雨。', character_book: { name: '合成世界书', entries: [...entries, { keys: ['/正则规则/'], content: '仅留存', use_regex: true }] } } }));
       const activeProfile = { ...original, ...imported };
       useSettingsStore.setState({ activeProfile, profile: { ...activeProfile, name: '未保存的名字' } });
       render(<LibraryPage />);
       await user.click(screen.getByRole('tab', { name: '人物卡与世界书' }));
       expect(screen.queryByText('未保存的名字')).not.toBeInTheDocument();
       expect(screen.getByRole('heading', { name: '资料页测试人设' })).toBeVisible();
+      expect(screen.getByText('已导入人物卡 · 未单独设置相处习惯')).toBeVisible();
+      await user.click(screen.getByText('人物卡详情'));
+      expect(screen.getByText('角色底色').nextElementSibling).toHaveTextContent('主助手设定');
+      expect(screen.getByText('相处习惯').nextElementSibling).toHaveTextContent('未单独设置');
+      expect(screen.queryByText('书店打烊后，门外正在下雨。')).not.toBeInTheDocument();
       expect(screen.getByText('可摘录条目中的文字，保存为对话背景。')).toBeVisible();
       const list = screen.getByLabelText('世界书条目列表');
       expect(within(list).getAllByRole('button')).toHaveLength(20);
@@ -163,6 +168,24 @@ describe('LibraryPage skills', () => {
       window.removeEventListener('open-settings', openSettings);
       act(() => useSettingsStore.setState({ profile: original, activeProfile: originalActive }));
       if (stored === null) localStorage.removeItem('angelbot_profile'); else localStorage.setItem('angelbot_profile', stored);
+    }
+  });
+
+  it.each([
+    { bio: '', interactionHabits: '先听我说。' },
+    { bio: '先听我说。', interactionHabits: undefined },
+  ])('shows saved interaction habits in the persona summary (%j)', async fields => {
+    const original = useSettingsStore.getState();
+    const activeProfile = { ...original.activeProfile, characterCard: undefined, ...fields };
+    useSettingsStore.setState({ activeProfile, profile: { ...activeProfile, interactionHabits: '未保存的习惯' } });
+    const user = userEvent.setup();
+    try {
+      render(<LibraryPage />);
+      await user.click(screen.getByRole('tab', { name: '人物卡与世界书' }));
+      expect(screen.getByText('日常人设 · 未导入人物卡 · 先听我说。')).toBeVisible();
+      expect(screen.queryByText('未保存的习惯')).not.toBeInTheDocument();
+    } finally {
+      act(() => useSettingsStore.setState({ profile: original.profile, activeProfile: original.activeProfile }));
     }
   });
 });

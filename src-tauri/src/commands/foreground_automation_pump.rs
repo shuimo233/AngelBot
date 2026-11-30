@@ -228,6 +228,23 @@ impl ForegroundAutomationPump {
             .remove(session_id)
     }
 
+    fn defer_requeued_follow_up(
+        &self,
+        steering: &super::steering::SteeringState,
+        session_id: &str,
+    ) -> Result<bool, String> {
+        self.defer_until_session_release(session_id);
+        // The permit may have been released while we returned the durable
+        // claim to the queue. Retry immediately if that wake already passed.
+        Ok(!steering.has_active_run(session_id)? && self.take_deferred_session_release(session_id))
+    }
+
+    fn try_reacquire_pending_wake(&self) -> bool {
+        // A newer dispatcher may already own the slot. Leave its pending
+        // signal intact so it observes wakes arriving during its own drain.
+        self.pending.load(Ordering::Acquire) && !self.running.swap(true, Ordering::AcqRel)
+    }
+
     async fn run(self, app: AppHandle) {
         loop {
             self.pending.store(false, Ordering::Release);
@@ -240,9 +257,7 @@ impl ForegroundAutomationPump {
             self.running.store(false, Ordering::Release);
             // A wake can land between the previous exchange and releasing the
             // running flag. Re-acquire here so it cannot be lost.
-            if self.pending.swap(false, Ordering::AcqRel)
-                && !self.running.swap(true, Ordering::AcqRel)
-            {
+            if self.try_reacquire_pending_wake() {
                 continue;
             }
             break;
@@ -515,9 +530,10 @@ async fn dispatch_workspace_follow_ups(app: AppHandle, workspace_id: String) -> 
                 if is_session_busy_error(&error) {
                     dispatch.reset_to_queued(&state, now)?;
                     release_claim_if_still_owned(&supervisor, &follow_up.claim, now)?;
-                    state
-                        .foreground_automation_pump
-                        .defer_until_session_release(&follow_up.session_id);
+                    let pump = &state.foreground_automation_pump;
+                    if pump.defer_requeued_follow_up(&state.steering, &follow_up.session_id)? {
+                        pump.wake(app.clone());
+                    }
                     return Ok(());
                 }
 
@@ -589,6 +605,8 @@ fn is_session_busy_error(error: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{is_session_busy_error, ForegroundAutomationPump};
+    use crate::commands::steering::SteeringState;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn busy_session_error_is_retried_without_replaying_work() {
@@ -609,5 +627,34 @@ mod tests {
         assert!(!pump.take_deferred_session_release("session-b"));
         assert!(pump.take_deferred_session_release("session-a"));
         assert!(!pump.take_deferred_session_release("session-a"));
+    }
+
+    #[test]
+    fn requeued_follow_up_retries_when_session_released_before_deferral() {
+        let pump = ForegroundAutomationPump::default();
+        let steering = SteeringState::new();
+        let permit = steering.try_start_run("session").unwrap();
+        assert!(steering.try_start_run("session").is_err());
+
+        // The contender has observed busy, but its durable requeue has not
+        // returned. Simulate the permit holder attempting its release wake.
+        drop(permit);
+        assert!(!pump.take_deferred_session_release("session"));
+        assert!(pump.defer_requeued_follow_up(&steering, "session").unwrap());
+
+        let permit = steering.try_start_run("session").unwrap();
+        assert!(!pump.defer_requeued_follow_up(&steering, "session").unwrap());
+        drop(permit);
+        assert!(pump.take_deferred_session_release("session"));
+    }
+
+    #[test]
+    fn releasing_dispatcher_cannot_consume_another_dispatchers_wake() {
+        let pump = ForegroundAutomationPump::default();
+        pump.running.store(true, Ordering::Release);
+        pump.pending.store(true, Ordering::Release);
+
+        assert!(!pump.try_reacquire_pending_wake());
+        assert!(pump.pending.load(Ordering::Acquire));
     }
 }

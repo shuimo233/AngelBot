@@ -90,14 +90,17 @@ impl ForegroundContextAssembler {
     pub fn load_config(
         state: &AppState,
         request: &SendMessageRequest,
+        goal: &str,
     ) -> Result<AgentConfig, String> {
         let mut agent_config = build_agent_config(state, request)?;
+        // Continuation input also contains past tool results. Only the
+        // admitted goal can select skills for a foreground task.
         agent_config.skill_instructions = state
             .skills
             .registry
             .lock()
             .map_err(|error| error.to_string())?
-            .prompt_instructions();
+            .prompt_instructions(goal);
         Ok(agent_config)
     }
 
@@ -420,18 +423,28 @@ fn review_projection(
     delivery_id: &str,
     delivery_revision: i64,
 ) -> Result<serde_json::Value, String> {
-    let row: Option<(String, Option<String>, Option<String>)> = conn
+    let row = conn
         .query_row(
-            "SELECT r.status,r.outcome_json,h.status
+            "SELECT r.status,r.outcome_json,h.status,
+                    CASE WHEN receipt.status='applied' AND receipt.applied_at IS NULL
+                         THEN 'unknown' ELSE receipt.status END,receipt.error_class
              FROM delegation_review_jobs r
              LEFT JOIN delegation_change_handoffs h ON h.delivery_id=r.delivery_id
+                 AND h.delivery_revision=r.delivery_revision
+             LEFT JOIN delegation_materialization_receipts receipt ON receipt.confirmation_id=h.confirmation_id
+                 AND receipt.artifact_id=h.artifact_id AND receipt.change_set_id=h.change_set_id
+                 AND receipt.work_package_id=h.work_package_id
              WHERE r.delivery_id=?1 AND r.delivery_revision=?2",
             rusqlite::params![delivery_id, delivery_revision],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((
+                row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            )),
         )
         .optional()
         .map_err(|error| error.to_string())?;
-    let Some((status, outcome_json, change_handoff)) = row else {
+    let Some((status, outcome_json, change_handoff, receipt_status, receipt_error)) = row else {
         return Ok(json!({"status":"pending", "workspace_write":"not_applied"}));
     };
     let outcome = outcome_json.as_deref().and_then(|value| {
@@ -440,7 +453,9 @@ fn review_projection(
     Ok(json!({
         "status": status,
         "change_handoff": change_handoff,
-        "workspace_write": workspace_write_projection(change_handoff.as_deref()),
+        "workspace_write": workspace_write_projection(change_handoff.as_deref(), receipt_status.as_deref()),
+        "materialization_status": receipt_status,
+        "materialization_reason": receipt_error,
         "summary": outcome.as_ref().map(|value| value.summary.as_str()),
         "findings": outcome.as_ref().map(|value| value.findings.iter().take(8).collect::<Vec<_>>()),
         "missing_evidence": outcome.as_ref().map(|value| value.missing_evidence.iter().take(8).collect::<Vec<_>>()),
@@ -448,12 +463,16 @@ fn review_projection(
     }))
 }
 
-fn workspace_write_projection(handoff: Option<&str>) -> &'static str {
-    match handoff {
-        Some("materialized") => "applied",
-        None | Some("preparing" | "ready") => "not_applied",
-        // Once confirmation begins, an interrupted/failed materialization
-        // may have effects. Absence of a success is not proof of no write.
+fn workspace_write_projection(handoff: Option<&str>, receipt: Option<&str>) -> &'static str {
+    match (handoff, receipt) {
+        (_, Some("applied")) => "applied",
+        (_, Some("refused")) => "not_applied",
+        // A checkout write always has a receipt before execution starts.
+        (
+            None
+            | Some("preparing" | "ready" | "confirmation_pending" | "needs_decision" | "cancelled"),
+            None,
+        ) => "not_applied",
         _ => "unknown",
     }
 }
@@ -757,14 +776,17 @@ mod tests {
         assert_eq!(projection["status"], "passed");
         assert_eq!(projection["summary"], "checked independently");
         assert_eq!(projection["workspace_write"], "not_applied");
-        assert_eq!(workspace_write_projection(Some("materialized")), "applied");
-        for status in [
-            "confirmation_pending",
-            "needs_decision",
-            "cancelled",
-            "future_state",
+        for (handoff, receipt, expected) in [
+            ("confirmation_pending", None, "not_applied"),
+            ("confirmation_pending", Some("applying"), "unknown"),
+            ("confirmation_pending", Some("unknown"), "unknown"),
+            ("confirmation_pending", Some("refused"), "not_applied"),
+            ("confirmation_pending", Some("applied"), "applied"),
+            ("materialized", None, "unknown"),
+            ("cancelled", None, "not_applied"),
+            ("future_state", None, "unknown"),
         ] {
-            assert_eq!(workspace_write_projection(Some(status)), "unknown");
+            assert_eq!(workspace_write_projection(Some(handoff), receipt), expected);
         }
         assert!(projection.to_string().contains("evidence://review/1"));
         assert!(!projection.to_string().contains("sandbox://a"));

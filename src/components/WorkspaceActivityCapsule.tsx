@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { dismissWorkspaceTaskReminders } from '$lib/commands/workspace-activity';
+import { dismissWorkspaceTaskReminders, type WorkspaceActivityItem } from '$lib/commands/workspace-activity';
 import { useMessagesStore } from '$stores/messages';
 import { useWorkspacesStore } from '$stores/workspaces';
 import { useWorkspaceActivityStore } from '$stores/workspaceActivity';
@@ -13,6 +13,7 @@ export function WorkspaceActivityCapsule({
   reviewInConversation = false,
   workbenchOpen = false,
   onOpenTasks,
+  onOpenDelegation,
 }: {
   mode?: 'capsule' | 'panel';
   onReturnToConversation?: () => void;
@@ -20,6 +21,7 @@ export function WorkspaceActivityCapsule({
   reviewInConversation?: boolean;
   workbenchOpen?: boolean;
   onOpenTasks?: () => void;
+  onOpenDelegation?: (id: string) => void;
 }) {
   const workspaceId = useWorkspacesStore((state) => state.activeWorkspaceId);
   const sessionId = useWorkspacesStore((state) => state.workspaces.find((item) => item.id === workspaceId)?.activeSessionId);
@@ -50,15 +52,17 @@ export function WorkspaceActivityCapsule({
   // refreshing for the newly selected Workspace.
   const visibleProjection = scopeMatches && projection?.workspaceId === workspaceId ? projection : null;
   const work = visibleProjection?.work ?? [];
-  const pending = visibleProjection?.pendingDecisions.length ?? 0;
+  const pendingDecisions = visibleProjection?.pendingDecisions.filter((item) => item.questions.length || item.risks.length) ?? [];
+  const pending = pendingDecisions.length;
+  const decisionIds = new Set(pendingDecisions.map((item) => item.workId));
   const attention = visibleProjection?.attention ?? null;
   const attentionCount = attention?.openCount ?? 0;
   const retryReminderIds = attention?.retryReminderIds ?? [];
   const retriesOnly = attentionCount > 0 && retryReminderIds.length === attentionCount;
   const unsettledWork = work.filter((item) => !isTerminalWorkStatus(item.status));
   const unknown = unsettledWork.filter((item) => item.status === 'unknown').length;
-  const active = unsettledWork.length - unknown;
-  const pendingDecisions = visibleProjection?.pendingDecisions ?? [];
+  const blocked = unsettledWork.filter((item) => item.status === 'needsDecision').length;
+  const active = unsettledWork.length - unknown - blocked;
 
   const dismissReminders = async () => {
     if (!workspaceId || !sessionId || !retryReminderIds.length || dismissing) return;
@@ -106,13 +110,26 @@ export function WorkspaceActivityCapsule({
   const label = pending > 0
     ? `AngelBot 有 ${pending} 项需要和你确认`
     : active > 0 ? `AngelBot 正在处理 ${active} 项工作`
-      : unknown > 0 ? `AngelBot 有 ${unknown} 项工作状态未确认`
-        : `AngelBot 有 ${attentionCount} 项工作需要继续处理`;
+      : blocked > 0 ? `AngelBot 有 ${blocked} 项工作需要继续处理`
+        : unknown > 0 ? `AngelBot 有 ${unknown} 项工作状态未确认`
+          : `AngelBot 有 ${attentionCount} 项工作需要继续处理`;
+
+  function taskButton(id: string, goal: string, stage: string) {
+    return <button type="button" data-delegation-id={id} className="delegation-task-link" title={goal} onClick={() => onOpenDelegation?.(id)}>
+      <span className="delegation-task-link__goal">{goal}</span>
+      <span className="delegation-task-link__stage">{stage}</span>
+      <span className="delegation-task-link__arrow" aria-hidden="true">→</span>
+    </button>;
+  }
 
   if (mode === 'panel') {
     const shownDetails = new Map(work.slice(0, 8).map((item) => [
       item.id, workDetailLabel(item.status, item.reviewerStatus, item.activity, item.summary),
     ]));
+    const listedWork = onOpenDelegation ? work : work.slice(0, 8);
+    const separateDecisions = onOpenDelegation
+      ? pendingDecisions.filter((decision) => !listedWork.some((item) => item.id === decision.workId))
+      : pendingDecisions;
     return (
       <section className="workspace-activity-panel" aria-label="任务与委派">
         <div className="workspace-activity-panel__header">
@@ -158,13 +175,21 @@ export function WorkspaceActivityCapsule({
         )}
         {workspaceId && work.length > 0 && (
           <ol className="workspace-activity-panel__list">
-            {work.slice(0, 8).map((item) => (
+            {listedWork.map((item) => (
               <li key={item.id} className={`is-${item.status}`}>
+                {onOpenDelegation ? taskButton(item.id, item.goal, decisionIds.has(item.id) ? '待处理' : rowStage(item)) : <>
                 <div className="workspace-activity-panel__item-head">
                   <strong>{item.goal}</strong>
                   <span>{workStageLabel(item.status, item.reviewerStatus, 'compact')}</span>
                 </div>
                 <p>{workDetailLabel(item.status, item.reviewerStatus, item.activity, item.summary)}</p>
+                {item.status === 'needsDecision' && item.reviewerStatus === 'passed' && (
+                  <div className="workspace-activity-panel__reminder-actions">
+                    <span>此前独立审校已通过</span>
+                    {onReturnToConversation && <button type="button" onClick={onReturnToConversation}>回到对话核对</button>}
+                  </div>
+                )}
+                </>}
                 {(item.milestonesTotal > 0 || item.verificationsTotal > 0) && (
                   <div className="workspace-activity-panel__evidence">
                     {item.milestonesTotal > 0 && <span>步骤 {item.milestonesCompleted}/{item.milestonesTotal}</span>}
@@ -176,12 +201,12 @@ export function WorkspaceActivityCapsule({
             ))}
           </ol>
         )}
-        {workspaceId && pendingDecisions.length > 0 && (
+        {workspaceId && separateDecisions.length > 0 && (
           <div className="workspace-activity-panel__decisions">
             <h3>需要你确认</h3>
-            {pendingDecisions.map((decision) => (
+            {separateDecisions.map((decision) => (
               <article key={decision.workId}>
-                <strong>{decision.goal}</strong>
+                {onOpenDelegation ? taskButton(decision.workId, decision.goal, '待处理') : <strong>{decision.goal}</strong>}
                 {decision.questions.filter((question) => question !== shownDetails.get(decision.workId))
                   .map((question) => <p key={question}>{question}</p>)}
                 {decision.risks.map((risk) => <p key={risk}>风险：{risk}</p>)}
@@ -194,8 +219,26 @@ export function WorkspaceActivityCapsule({
     );
   }
 
+  if (onOpenDelegation) {
+    const rows = [
+      ...pendingDecisions.map((decision) => ({ id: decision.workId, goal: decision.goal, stage: '待处理' })),
+      ...unsettledWork.filter((item) => !decisionIds.has(item.id))
+        .map((item) => ({ id: item.id, goal: item.goal, stage: rowStage(item) })),
+    ];
+    return (
+      <section className="workspace-activity-capsule workspace-activity-capsule--tasks" aria-label="当前委派" aria-live="polite">
+        {visibleError && <div role="alert">任务状态暂未更新，以下为上次记录。
+          <button type="button" className="workspace-activity-capsule__retry" onClick={() => workspaceId && void refresh(workspaceId)}>重新检查</button>
+        </div>}
+        {(onOpenTasks ? rows.slice(0, 3) : rows).map(({ id, goal, stage }) =>
+          <div key={id}>{taskButton(id, goal, stage)}</div>)}
+        {rows.length > 3 && onOpenTasks && <button type="button" className="workspace-activity-capsule__retry" onClick={onOpenTasks}>查看全部 {rows.length} 项任务</button>}
+      </section>
+    );
+  }
+
   const compactReview = reviewInConversation && Boolean(onOpenTasks);
-  if (compactReview && unknown > 0 && active === 0 && pending === 0 && !visibleError) {
+  if (compactReview && unknown > 0 && active === 0 && pending === 0 && blocked === 0 && !visibleError) {
     if (workbenchOpen) return null;
     return (
       <div className="workspace-activity-capsule workspace-activity-capsule--shortcut">
@@ -211,7 +254,7 @@ export function WorkspaceActivityCapsule({
         {visibleError && <strong role="alert">任务状态暂未更新；以下为上次记录，不代表仍在执行。</strong>}
         <span>{visibleError ? `上次记录：${label}` : label}</span>
         {unknown > 0 && (pending > 0 || active > 0) && !compactReview && <span>另有 {unknown} 项工作状态未确认</span>}
-        {unknown > 0 && onOpenTasks && !visibleError && <button className="workspace-activity-capsule__retry" type="button" onClick={onOpenTasks}>查看任务状态（{unknown} 项）</button>}
+        {unknown + blocked > 0 && onOpenTasks && !visibleError && <button className="workspace-activity-capsule__retry" type="button" onClick={onOpenTasks}>查看任务状态（{unknown + blocked} 项）</button>}
         {visibleError && workspaceId && <button type="button" onClick={() => void refresh(workspaceId)}>重新检查</button>}
         {unsettledWork.filter((item) => !compactReview || visibleError || item.status !== 'unknown').slice(0, 3).map((item) => (
           <div className="workspace-activity-capsule__item" key={item.id}>
@@ -240,6 +283,12 @@ export function WorkspaceActivityCapsule({
       </div>
     </section>
   );
+}
+
+function rowStage(item: WorkspaceActivityItem): string {
+  if (item.status === 'materializationPending') return '等待写入';
+  if (item.status === 'running') return reviewerStatusLabelForActiveWork(item.status, item.reviewerStatus, 'compact') ?? item.activity ?? '正在执行';
+  return workStageLabel(item.status, item.reviewerStatus, 'compact');
 }
 
 function statusLabel(status: string): string {
@@ -275,7 +324,10 @@ function workDetailLabel(
 ): string {
   if (isTerminalWorkStatus(status)) return terminalWorkDetail(status);
   if (status === 'unknown') return '暂时无法确认这项工作是否仍在执行，请刷新后核对。';
-  if (status === 'needsDecision' && !reviewerStatus) return summary ?? '执行需要处理，暂无可交付结果';
+  if (status === 'needsDecision') {
+    if (reviewerStatus === 'passed') return '请回到对话核对已有结果，再决定如何继续。';
+    return reviewerStatusLabel(reviewerStatus) ?? summary ?? '执行需要处理，暂无可交付结果';
+  }
   return reviewerStatusLabelForActiveWork(status, reviewerStatus) ?? activity ?? summary ?? '等待下一步状态';
 }
 
@@ -293,7 +345,7 @@ function reviewerStatusLabelForActiveWork(
   reviewerStatus: string | null,
   mode: 'detail' | 'compact' = 'detail',
 ): string | null {
-  return isTerminalWorkStatus(status) || status === 'unknown' ? null : reviewerStatusLabel(reviewerStatus, mode);
+  return isTerminalWorkStatus(status) || status === 'unknown' || status === 'needsDecision' ? null : reviewerStatusLabel(reviewerStatus, mode);
 }
 
 function reviewerStatusLabel(status: string | null, mode: 'detail' | 'compact' = 'detail'): string | null {

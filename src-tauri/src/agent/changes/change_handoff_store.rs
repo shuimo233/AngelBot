@@ -4,7 +4,7 @@
 //! Worktree paths, model transcripts and raw worker output remain owned by their
 //! respective providers and are never reintroduced at this seam.
 
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, OptionalExtension, Transaction};
 
 use super::shared_db::SharedDb;
 
@@ -132,28 +132,35 @@ impl ChangeHandoffStore {
             change_set_id,
             base_revision,
             None,
-            None,
             now,
         )
     }
 
-    pub fn mark_confirmation_pending(
-        &self,
+    pub(crate) fn record_confirmation(
+        tx: &Transaction<'_>,
         delivery_id: &str,
+        change_set_id: &str,
         confirmation_id: &str,
+        approve: bool,
         now: i64,
-    ) -> Result<ChangeHandoff, ChangeHandoffStoreError> {
-        self.transition(
-            delivery_id,
-            ChangeHandoffStatus::Ready,
-            ChangeHandoffStatus::ConfirmationPending,
-            "",
-            "",
-            "",
-            Some(confirmation_id),
-            None,
-            now,
-        )
+    ) -> Result<(), ChangeHandoffStoreError> {
+        let status = if approve {
+            ChangeHandoffStatus::ConfirmationPending
+        } else {
+            ChangeHandoffStatus::Cancelled
+        };
+        let changed = tx
+            .execute(
+                "UPDATE delegation_change_handoffs SET status=?1, confirmation_id=?2, updated_at=?3
+                 WHERE delivery_id=?4 AND change_set_id=?5 AND status='ready' AND confirmation_id IS NULL",
+                params![status.as_str(), confirmation_id, now, delivery_id, change_set_id],
+            )
+            .map_err(|_| ChangeHandoffStoreError::Storage)?;
+        if changed == 1 {
+            Ok(())
+        } else {
+            Err(ChangeHandoffStoreError::InvalidTransition)
+        }
     }
 
     pub fn mark_materialized(
@@ -169,7 +176,6 @@ impl ChangeHandoffStore {
             "",
             "",
             "",
-            None,
             Some(materialization_id),
             now,
         )
@@ -199,30 +205,6 @@ impl ChangeHandoffStore {
             .map_err(|_| ChangeHandoffStoreError::Storage)?
     }
 
-    pub fn mark_cancelled(
-        &self,
-        delivery_id: &str,
-        now: i64,
-    ) -> Result<(), ChangeHandoffStoreError> {
-        self.db
-            .with_conn_mut(|conn| {
-                let changed = conn
-                    .execute(
-                        "UPDATE delegation_change_handoffs
-                         SET status='cancelled', updated_at=?2
-                         WHERE delivery_id=?1 AND status IN ('preparing','ready','confirmation_pending')",
-                        params![delivery_id, now],
-                    )
-                    .map_err(|_| ChangeHandoffStoreError::Storage)?;
-                if changed == 1 {
-                    Ok(())
-                } else {
-                    Err(ChangeHandoffStoreError::InvalidTransition)
-                }
-            })
-            .map_err(|_| ChangeHandoffStoreError::Storage)?
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn transition(
         &self,
@@ -232,7 +214,6 @@ impl ChangeHandoffStore {
         artifact_id: &str,
         change_set_id: &str,
         base_revision: &str,
-        confirmation_id: Option<&str>,
         materialization_id: Option<&str>,
         now: i64,
     ) -> Result<ChangeHandoff, ChangeHandoffStoreError> {
@@ -245,17 +226,15 @@ impl ChangeHandoffStore {
                              artifact_id=CASE WHEN ?3='' THEN artifact_id ELSE ?3 END,
                              change_set_id=CASE WHEN ?4='' THEN change_set_id ELSE ?4 END,
                              base_revision=CASE WHEN ?5='' THEN base_revision ELSE ?5 END,
-                             confirmation_id=COALESCE(?6, confirmation_id),
-                             materialization_id=COALESCE(?7, materialization_id),
-                             updated_at=?8
-                         WHERE delivery_id=?1 AND status=?9",
+                             materialization_id=COALESCE(?6, materialization_id),
+                             updated_at=?7
+                         WHERE delivery_id=?1 AND status=?8",
                         params![
                             delivery_id,
                             to.as_str(),
                             artifact_id,
                             change_set_id,
                             base_revision,
-                            confirmation_id,
                             materialization_id,
                             now,
                             from.as_str(),

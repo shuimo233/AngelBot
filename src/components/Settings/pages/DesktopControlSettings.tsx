@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import { isTauriRuntime } from '$lib/invoke';
 import {
   confirmDesktopObservationScope,
   deleteDesktopTrustedApp,
@@ -16,7 +17,32 @@ import { Button, Input, TextField } from '../../../ui';
 import { SettingsSection } from '../components/SettingsSection';
 import './PermissionSettings.css';
 
-const emptyForm = { id: '', displayName: '', executablePath: '', launch: true, draft: false, fill: false, interact: false, draftSelector: '', enabled: true };
+type AppEditor = {
+  id: string;
+  original: TrustedDesktopApp | null;
+  displayName: string | null;
+  executablePath: string;
+  launch: boolean;
+  draft: boolean;
+  fill: boolean;
+  interact: boolean;
+  draftSelector: string;
+  enabled: boolean;
+};
+
+function nameFromExecutable(path: string) {
+  const fileName = path.trim().split(/[\\/]/).pop() ?? '';
+  return /\.exe$/i.test(fileName) ? Array.from(fileName.slice(0, -4).trim()).slice(0, 80).join('') : '';
+}
+
+function saveErrorLabel(reason: unknown) {
+  const message = reason instanceof Error ? reason.message : String(reason);
+  if (message.includes('This executable is already trusted')) return '此程序已在列表中，请从对应的一行编辑。';
+  if (message.startsWith('Executable is unavailable') || message.startsWith('Executable path must point')) {
+    return '找不到可用的 .exe 文件，请重新选择程序。';
+  }
+  return message;
+}
 
 function runtimeStatusLabel(status: TrustedDesktopAppRuntimeStatus | undefined) {
   if (status === 'available') return '可供 AngelBot 使用';
@@ -43,18 +69,36 @@ function discoveryErrorLabel(reason: unknown) {
 }
 
 export function DesktopControlSettings() {
+  const hasNativePicker = isTauriRuntime();
   const editorRef = useRef<HTMLDivElement>(null);
+  const editorTrigger = useRef<HTMLButtonElement | null>(null);
   const [apps, setApps] = useState<TrustedDesktopApp[]>([]);
   const [statuses, setStatuses] = useState<Record<string, TrustedDesktopAppRuntimeStatus>>({});
-  const [form, setForm] = useState(emptyForm);
+  const [form, setForm] = useState<AppEditor | null>(null);
   const [busy, setBusy] = useState(false);
+  const [picking, setPicking] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [editorError, setEditorError] = useState<string | null>(null);
+  const [editorNotice, setEditorNotice] = useState<string | null>(null);
   const [scopeError, setScopeError] = useState<string | null>(null);
   const [discovery, setDiscovery] = useState<{ appId: string; executablePath: string; candidates: DesktopDraftTargetCandidate[] } | null>(null);
   const [discoveryBusy, setDiscoveryBusy] = useState(false);
   const [discoveryError, setDiscoveryError] = useState<string | null>(null);
+  const pageGeneration = useRef(0);
   const discoveryRequest = useRef(0);
+  const pickerRequest = useRef(0);
+  const editorId = form?.id;
+
+  useLayoutEffect(() => {
+    if (!editorId) {
+      editorTrigger.current?.focus({ preventScroll: true });
+      return;
+    }
+    editorRef.current?.focus({ preventScroll: true });
+    editorRef.current?.scrollIntoView?.({ block: 'nearest' });
+  }, [editorId]);
+
   const clearDiscovery = () => {
     discoveryRequest.current += 1;
     setDiscovery(null);
@@ -74,72 +118,132 @@ export function DesktopControlSettings() {
       setLoading(false);
     }
   };
-  useEffect(() => { reload().catch((reason) => setError(String(reason))); }, []);
+  useEffect(() => {
+    reload().catch((reason) => setError(String(reason)));
+    return () => {
+      pageGeneration.current += 1;
+      pickerRequest.current += 1;
+      discoveryRequest.current += 1;
+    };
+  }, []);
+
+  const closeEditor = () => {
+    clearDiscovery();
+    setEditorError(null);
+    setEditorNotice(null);
+    setForm(null);
+  };
+
+  const editingApp = form?.original ?? null;
+  const programName = nameFromExecutable(form?.executablePath ?? '');
+  const displayName = form?.displayName?.trim() || programName;
+  const legacyApps = apps.filter((app) => !app.capabilities.includes('observeImage'));
+  const editingLegacyApp = Boolean(editingApp && !editingApp.capabilities.includes('observeImage'));
+  const savedPathChanged = Boolean(editingApp && editingApp.executablePath !== form?.executablePath);
+  const activeDiscovery = discovery && form && discovery.appId === form.id && discovery.executablePath === form.executablePath
+    ? discovery : null;
+  const selectorNotDiscovered = Boolean(activeDiscovery && form?.draftSelector.trim()
+    && !activeDiscovery.candidates.some((item) => item.name === form.draftSelector.trim()));
+  const canSave = Boolean(form && displayName.trim() && /\.exe$/i.test(form.executablePath.trim())
+    && (!savedPathChanged || (!form.draft && !form.fill && !form.interact)));
+  const registerBeforeDiscovery = Boolean(form && !editingApp && form.draft && !form.draftSelector.trim());
+  const valid = Boolean(canSave && (!form?.draft || form.draftSelector.trim() || registerBeforeDiscovery) && !selectorNotDiscovered);
+
+  const refreshAfterSave = async () => {
+    try { await reload(); }
+    catch (reason) { setError(`应用已保存，暂时无法刷新状态。${String(reason)}`); }
+  };
 
   const save = async () => {
+    if (!form || !valid || busy || picking) return;
+    const generation = pageGeneration.current;
+    const saveDraft = form.draft && !registerBeforeDiscovery;
     const capabilities: DesktopCapability[] = [
       ...(form.launch ? ['launch' as const] : []),
-      ...(form.draft ? ['draft' as const] : []),
+      ...(saveDraft ? ['draft' as const] : []),
       ...(form.fill ? ['fill' as const] : []),
       ...(form.interact ? ['interact' as const] : []),
     ];
-    setBusy(true); setError(null);
+    setBusy(true); setError(null); setEditorError(null);
     try {
-      await saveDesktopTrustedApp({ id: form.id, displayName: form.displayName, executablePath: form.executablePath, capabilities, draftSelector: form.draft ? form.draftSelector : null, enabled: form.enabled, createdAt: 0, updatedAt: 0 });
-      clearDiscovery(); setForm(emptyForm); await reload();
-    } catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
-    finally { setBusy(false); }
+      const saved = await saveDesktopTrustedApp({
+        id: form.id, displayName, executablePath: form.executablePath, capabilities,
+        draftSelector: saveDraft ? form.draftSelector : null, enabled: form.enabled,
+        createdAt: editingApp?.createdAt ?? 0, updatedAt: editingApp?.updatedAt ?? 0,
+      });
+      if (generation !== pageGeneration.current) return;
+      setApps((current) => current.some((app) => app.id === saved.id)
+        ? current.map((app) => app.id === saved.id ? saved : app) : [...current, saved]);
+      if (registerBeforeDiscovery) {
+        setForm({ ...form, original: saved, executablePath: saved.executablePath, displayName: saved.displayName });
+        setEditorNotice('应用已添加。选好输入框后保存，即可填写草稿。');
+        void discoverTargets(saved);
+      } else {
+        closeEditor();
+      }
+      await refreshAfterSave();
+    } catch (reason) {
+      if (generation === pageGeneration.current) setEditorError(saveErrorLabel(reason));
+    } finally {
+      if (generation === pageGeneration.current) setBusy(false);
+    }
   };
 
-  const edit = (app: TrustedDesktopApp) => {
-    clearDiscovery(); setError(null);
-    setForm({ id: app.id, displayName: app.displayName, executablePath: app.executablePath, launch: app.capabilities.includes('launch'), draft: app.capabilities.includes('draft'), fill: app.capabilities.includes('fill'), interact: app.capabilities.includes('interact'), draftSelector: app.draftSelector ?? '', enabled: app.enabled });
-    editorRef.current?.focus({ preventScroll: true });
-    editorRef.current?.scrollIntoView?.({ block: 'start' });
-  };
-  const pickExecutable = async () => {
-    setError(null);
+  const pickExecutable = async (id: string, closeOnCancel = false) => {
+    const request = ++pickerRequest.current;
+    setEditorError(null);
+    setPicking(true);
     try {
       const selected = await openDialog({
         multiple: false,
         directory: false,
         filters: [{ name: 'Windows 应用程序', extensions: ['exe'] }],
-        title: '选择 AngelBot 可接触的应用',
+        title: '选择 Windows 应用程序',
       });
-      if (typeof selected !== 'string') return;
-      const filename = selected.split(/[\\/]/).pop() ?? '';
-      const stem = filename.replace(/\.exe$/i, '');
-      const suggestedId = stem.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+      if (request !== pickerRequest.current) return;
+      if (typeof selected !== 'string') {
+        if (closeOnCancel) closeEditor();
+        return;
+      }
       clearDiscovery();
-      setForm((current) => ({
-        ...current,
-        executablePath: selected,
-        displayName: current.displayName || stem,
-        id: current.id || suggestedId,
-      }));
+      setForm((current) => current?.id === id ? { ...current, executablePath: selected } : current);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason));
+      if (request === pickerRequest.current) setEditorError(`暂时无法打开文件选择器，可以手动填写程序路径。${String(reason)}`);
+    } finally {
+      if (request === pickerRequest.current) setPicking(false);
     }
   };
+
+  const add = (event: MouseEvent<HTMLButtonElement>) => {
+    closeEditor();
+    editorTrigger.current = event.currentTarget;
+    let id: string;
+    do { id = `app-${crypto.randomUUID()}`; } while (apps.some((app) => app.id === id));
+    setForm({ id, original: null, displayName: null, executablePath: '', launch: true, draft: false,
+      fill: false, interact: false, draftSelector: '', enabled: true });
+    if (hasNativePicker) void pickExecutable(id, true);
+  };
+
+  const edit = (event: MouseEvent<HTMLButtonElement>, app: TrustedDesktopApp) => {
+    if (form?.original?.id === app.id) return;
+    closeEditor();
+    editorTrigger.current = event.currentTarget;
+    setForm({ id: app.id, original: app, displayName: app.displayName, executablePath: app.executablePath,
+      launch: app.capabilities.includes('launch'), draft: app.capabilities.includes('draft'),
+      fill: app.capabilities.includes('fill'), interact: app.capabilities.includes('interact'),
+      draftSelector: app.draftSelector ?? '', enabled: app.enabled });
+  };
+
   const remove = async (id: string) => {
     setBusy(true); setError(null);
     try {
       await deleteDesktopTrustedApp(id);
-      if (form.id === id) { clearDiscovery(); setForm(emptyForm); }
+      if (form?.original?.id === id) closeEditor();
       await reload();
     }
     catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
     finally { setBusy(false); }
   };
-  const editingApp = apps.find((app) => app.id === form.id);
-  const editing = Boolean(editingApp);
-  const legacyApps = apps.filter((app) => !app.capabilities.includes('observeImage'));
-  const editingLegacyApp = Boolean(editingApp && !editingApp.capabilities.includes('observeImage'));
-  const savedPathChanged = Boolean(editingApp && editingApp.executablePath !== form.executablePath);
-  const canDiscover = Boolean(editingApp && !savedPathChanged);
-  const activeDiscovery = discovery?.appId === form.id && discovery.executablePath === form.executablePath ? discovery : null;
-  const selectorNotDiscovered = Boolean(activeDiscovery && form.draftSelector.trim() && !activeDiscovery.candidates.some((item) => item.name === form.draftSelector.trim()));
-  const valid = form.id.trim() && form.displayName.trim() && form.executablePath.trim() && (!form.draft || form.draftSelector.trim()) && (!savedPathChanged || (!form.draft && !form.fill && !form.interact)) && !selectorNotDiscovered;
   const confirmLegacyApps = async () => {
     setBusy(true); setScopeError(null);
     try {
@@ -148,15 +252,14 @@ export function DesktopControlSettings() {
     } catch (reason) { setScopeError(reason instanceof Error ? reason.message : String(reason)); }
     finally { setBusy(false); }
   };
-  const discoverTargets = async () => {
-    if (!editingApp || !canDiscover) return;
+  const discoverTargets = async (app: TrustedDesktopApp) => {
     const requestId = ++discoveryRequest.current;
     setDiscovery(null); setDiscoveryError(null); setDiscoveryBusy(true);
     try {
-      const result = await inspectDesktopDraftTargets(editingApp.id);
+      const result = await inspectDesktopDraftTargets(app.id);
       if (requestId !== discoveryRequest.current) return;
-      if (result.appId !== editingApp.id) throw new Error('应用已切换，请重新查找输入框。');
-      setDiscovery({ appId: result.appId, executablePath: editingApp.executablePath, candidates: result.candidates });
+      if (result.appId !== app.id) throw new Error('应用已切换，请重新查找输入框。');
+      setDiscovery({ appId: result.appId, executablePath: app.executablePath, candidates: result.candidates });
     } catch (reason) {
       if (requestId === discoveryRequest.current) setDiscoveryError(discoveryErrorLabel(reason));
     } finally {
@@ -165,7 +268,7 @@ export function DesktopControlSettings() {
   };
 
   return <div className="settings-page-content desktop-permissions">
-    <SettingsSection title="受信任应用">
+    <SettingsSection title="受信任应用" action={<Button disabled={busy || picking || loading} onClick={add}>添加应用</Button>}>
       {loading && <p className="permission-copy" aria-live="polite">正在检查应用状态…</p>}
       {!loading && apps.length === 0 && <p className="permission-copy">尚未授权应用。</p>}
       {apps.length > 0 && <ul className="settings-rows desktop-permission-apps">{apps.map((app) => {
@@ -175,8 +278,8 @@ export function DesktopControlSettings() {
         return <li className="desktop-permission-app" key={app.id}>
           <div><strong>{app.displayName}</strong><code>{app.executablePath}</code><small className={runtimeStatus === 'executableUnavailable' ? 'permission-error' : undefined}>{runtimeStatusLabel(runtimeStatus)} · {scope} · {actions.length ? actions.map(capabilityLabel).join(' · ') : '仅查看'}</small></div>
           <div className="settings-form-actions">
-            <Button size="small" variant="ghost" disabled={busy} onClick={() => remove(app.id)}>移除</Button>
-            <Button size="small" disabled={busy} onClick={() => edit(app)}>编辑</Button>
+            <Button size="small" variant="ghost" disabled={busy || picking} onClick={() => remove(app.id)}>移除</Button>
+            <Button size="small" disabled={busy || picking} onClick={(event) => edit(event, app)}>编辑</Button>
           </div>
         </li>;
       })}</ul>}
@@ -185,24 +288,25 @@ export function DesktopControlSettings() {
           <strong>旧配置需要确认</strong>
           <p>{legacyApps.map((app) => app.displayName).join('、')} · 确认后可把窗口图像发给模型，可能含隐私。</p>
         </div>
-        <Button size="small" disabled={busy} onClick={confirmLegacyApps}>允许查看上述应用</Button>
+        <Button size="small" disabled={busy || picking} onClick={confirmLegacyApps}>允许查看上述应用</Button>
         {scopeError && <p className="permission-error" role="alert">确认失败：{scopeError}</p>}
       </div>}
+      {error && <p className="permission-error" role="alert">{error}</p>}
     </SettingsSection>
-    <SettingsSection title={editing ? '编辑受信任应用' : '添加受信任应用'}>
+    {form && <SettingsSection title={editingApp ? '编辑应用' : '添加应用'}>
       <div className="settings-rows desktop-permission-form" ref={editorRef} tabIndex={-1}>
         <div className="desktop-permission-field">
           <label className="ui-field-label" htmlFor="desktop-executable-path">程序路径</label>
-          <div className="settings-field-action">
-            <Input id="desktop-executable-path" value={form.executablePath} onChange={(event) => { clearDiscovery(); setForm({ ...form, executablePath: event.target.value }); }} placeholder="选择或填写完整的 .exe 路径" />
-            <Button disabled={busy} onClick={pickExecutable}>选择程序</Button>
+          <div className={hasNativePicker ? 'settings-field-action' : undefined}>
+            <Input id="desktop-executable-path" value={form.executablePath} disabled={busy || picking}
+              onChange={(event) => { clearDiscovery(); setForm({ ...form, executablePath: event.target.value }); }}
+              placeholder="填写完整的 .exe 路径" />
+            {hasNativePicker && <Button disabled={busy || picking} onClick={() => void pickExecutable(form.id)}>选择程序</Button>}
           </div>
         </div>
-        <div className="desktop-permission-identity">
-          <TextField label="显示名称" value={form.displayName} onChange={(event) => setForm({ ...form, displayName: event.target.value })} placeholder="例如 Codex" />
-          <TextField label="内部标识" value={form.id} disabled={editing} onChange={(event) => setForm({ ...form, id: event.target.value })} placeholder="选择程序后自动生成" />
-        </div>
-        <fieldset className="desktop-permission-options">
+        <TextField label="显示名称" value={form.displayName ?? programName} disabled={busy || picking}
+          onChange={(event) => setForm({ ...form, displayName: event.target.value })} placeholder={programName || '选好程序后自动填写'} />
+        <fieldset className="desktop-permission-options" disabled={busy || picking}>
           <legend>允许操作</legend>
           <label><input type="checkbox" checked={form.launch} onChange={(event) => setForm({ ...form, launch: event.target.checked })} />允许打开应用</label>
           <label><input type="checkbox" checked={form.draft} onChange={(event) => { clearDiscovery(); setForm({ ...form, draft: event.target.checked }); }} />允许填写消息草稿</label>
@@ -210,21 +314,23 @@ export function DesktopControlSettings() {
           <label><input type="checkbox" checked={form.interact} onChange={(event) => setForm({ ...form, interact: event.target.checked })} />操作控件</label>
         </fieldset>
         {form.draft && <div className="desktop-permission-draft">
-          <TextField label="草稿输入框名称" value={form.draftSelector} onChange={(event) => setForm({ ...form, draftSelector: event.target.value })} placeholder="查找或手动填写" hint="按名称定位唯一的普通输入框。" />
+          <TextField label="草稿输入框名称" value={form.draftSelector} disabled={busy || picking}
+            onChange={(event) => setForm({ ...form, draftSelector: event.target.value })}
+            placeholder="自动查找，也可直接填名称" />
           <div className="desktop-permission-discovery permission-related-action">
             <div className="permission-related-copy">
-              {!editing && <small>新应用请先只勾选「允许打开应用」并保存，再编辑查找。</small>}
+              {!editingApp && !form.draftSelector.trim() && <small>打开要填写的窗口。查找前会先允许查看该应用，选好输入框后再授权填写。</small>}
               {savedPathChanged && <small>请先取消草稿权限并保存新路径，再查找。</small>}
-              {canDiscover && <small>请先打开目标输入框所在的窗口。</small>}
+              {editingApp && !savedPathChanged && <small>请先打开目标输入框所在的窗口。</small>}
             </div>
-            <Button size="small" disabled={busy || discoveryBusy || !canDiscover} onClick={discoverTargets}>{discoveryBusy ? '正在查找…' : '查找当前窗口的输入框'}</Button>
+            {editingApp && <Button size="small" disabled={busy || picking || discoveryBusy || savedPathChanged}
+              onClick={() => void discoverTargets(editingApp)}>{discoveryBusy ? '正在查找…' : '查找当前窗口的输入框'}</Button>}
           </div>
           {discoveryError && <p className="permission-error" role="alert">查找失败：{discoveryError}</p>}
           {activeDiscovery && <div className="desktop-permission-results" aria-live="polite">
-            {activeDiscovery.candidates.length === 0 ? <p>没有可安全填写的输入框。请核对窗口或手动填写名称。</p> : <>
-              <p>选定输入框后保存。</p>
+            {activeDiscovery.candidates.length === 0 ? <p>没有可安全填写的输入框。请核对窗口后重试。</p> : <>
               <ul>{activeDiscovery.candidates.map((candidate) => <li key={candidate.name}>
-                <Button size="small" onClick={() => setForm((current) => ({ ...current, draftSelector: candidate.name }))}
+                <Button size="small" disabled={busy || picking} onClick={() => setForm({ ...form, draftSelector: candidate.name })}
                   aria-pressed={form.draftSelector === candidate.name}>选择“{candidate.name}”</Button>
               </li>)}</ul>
             </>}
@@ -233,9 +339,8 @@ export function DesktopControlSettings() {
         </div>}
         <div className="desktop-permission-copy">
           <strong>查看范围</strong>
-          <p>读取目标窗口的控件，含隐私的窗口图像可能发给模型。截图不保存。</p>
-          <p>完全访问可直接查看图像，其余模式需确认。</p>
-          <p>最多读取 80 字可见静态文字，跳过编辑框值、密码、隐藏内容和后台页面。</p>
+          <p>查看图像时，窗口截图会发给模型，可能包含私人内容。截图不在本地保存。完全访问可直接截图，其余模式需确认。</p>
+          <p>读取控件时最多取 80 字可见文字，跳过编辑框值、密码、隐藏内容和后台页面。</p>
           {editingLegacyApp && <p className="permission-warning">保存即授权图像查看。</p>}
           {form.fill && <p>填写需逐次确认，应用可能自动保存或同步。限普通文本字段。</p>}
           {form.interact && <>
@@ -245,15 +350,19 @@ export function DesktopControlSettings() {
           {savedPathChanged && form.fill && <p className="permission-warning">请先取消普通文本字段填写权限，再保存新路径。</p>}
           {savedPathChanged && form.interact && <p className="permission-warning">请先取消操作控件权限，再保存新路径。</p>}
         </div>
+        {editorNotice && <p className="permission-copy" role="status">{editorNotice}</p>}
+        {editorError && <p className="permission-error" role="alert">{editorError}</p>}
         <div className="desktop-permission-submit">
-          <label><input type="checkbox" checked={form.enabled} onChange={(event) => setForm({ ...form, enabled: event.target.checked })} />启用此配置</label>
+          {editingApp && <label><input type="checkbox" checked={form.enabled} disabled={busy || picking}
+            onChange={(event) => setForm({ ...form, enabled: event.target.checked })} />启用此配置</label>}
           <div className="settings-form-actions">
-            {form.id && <Button variant="ghost" disabled={busy} onClick={() => { clearDiscovery(); setForm(emptyForm); }}>取消</Button>}
-            <Button variant="primary" disabled={busy || !valid} onClick={save}>{editingLegacyApp ? '保存并允许查看' : editing ? '保存配置' : '添加并允许查看'}</Button>
+            <Button variant="ghost" disabled={busy || picking} onClick={closeEditor}>取消</Button>
+            <Button variant="primary" disabled={busy || picking || discoveryBusy || !valid} onClick={save}>
+              {registerBeforeDiscovery ? '添加并查找输入框' : editingLegacyApp ? '保存并允许查看' : editingApp ? '保存配置' : '添加并允许查看'}
+            </Button>
           </div>
         </div>
       </div>
-      {error && <p className="permission-error" role="alert">{error}</p>}
-    </SettingsSection>
+    </SettingsSection>}
   </div>;
 }

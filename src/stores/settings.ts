@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import type { Persona, ApiConfig } from '$types';
 import { loadApiConfig as loadApiConfigCmd, saveApiConfig as saveApiConfigCmd, type ApiProviderConfig } from '$lib/commands/settings';
 import { getProviderMeta } from '$lib/providers';
+import { withoutTavernScenario } from '$lib/tavern-card';
 
 interface SettingsState {
   /** Editable settings form. The active copy changes only after a successful save. */
@@ -60,16 +61,25 @@ const defaultApiConfig: ApiConfig = {
   temperature: 0.7,
 };
 
-function loadFromStorage<T>(key: string, fallback: T): T {
+function loadStoredProfile(): Persona {
+  let profile = defaultProfile;
   try {
-    const stored = localStorage.getItem(key);
+    const stored = localStorage.getItem(STORAGE_KEY_PROFILE);
     if (stored) {
-      return { ...fallback, ...JSON.parse(stored) };
+      const saved = JSON.parse(stored);
+      profile = { ...defaultProfile, ...saved };
+      if (profile.characterCard) {
+        const card = withoutTavernScenario(profile.characterCard);
+        if (card !== profile.characterCard) {
+          profile.characterCard = card;
+          localStorage.setItem(STORAGE_KEY_PROFILE, JSON.stringify({ ...saved, characterCard: card }));
+        }
+      }
     }
   } catch {
-    // ignore
+    // A blocked migration write still leaves the loaded profile usable.
   }
-  return fallback;
+  return profile;
 }
 
 // Map Rust snake_case config → TS camelCase
@@ -88,6 +98,8 @@ export function fromRustConfig(rust: ApiProviderConfig): ApiConfig {
     planEnabled: rust.plan_enabled,
     planAccountLabel: rust.plan_account_label,
     planStatusError: rust.plan_status_error,
+    reasoning: rust.reasoning,
+    fastModeSupported: rust.fast_mode_supported,
     maxTokens: rust.max_tokens,
     temperature: rust.temperature,
   };
@@ -139,7 +151,7 @@ export function hasUnsavedApiConfig(draft: ApiConfig, active: ApiConfig): boolea
 }
 
 let apiConfigRequest = 0;
-const initialProfile = loadFromStorage(STORAGE_KEY_PROFILE, defaultProfile);
+const initialProfile = loadStoredProfile();
 
 export const useSettingsStore = create<SettingsState>((set, get) => ({
   profile: initialProfile,
@@ -150,12 +162,13 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   apiConfigLoadError: null,
 
   loadProfile: () => {
-    const profile = loadFromStorage(STORAGE_KEY_PROFILE, defaultProfile);
+    const profile = loadStoredProfile();
     set({ profile, activeProfile: profile });
   },
 
   updateProfile: (partial) => {
-    set((state) => ({ profile: { ...state.profile, ...partial } }));
+    const patch = partial.characterCard ? { ...partial, characterCard: withoutTavernScenario(partial.characterCard) } : partial;
+    set((state) => ({ profile: { ...state.profile, ...patch } }));
   },
 
   persistProfile: () => {
@@ -244,7 +257,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     // Persistence succeeded; this provisional identity is not confirmed effective
     // until readback succeeds (environment overrides may select another profile).
     const usesApiKey = apiConfig.authMode !== 'chatgpt_plan' && apiConfig.authMode !== 'none';
-    set({ activeApiConfig: { ...apiConfig, apiKey: '', hasApiKey: usesApiKey && Boolean(apiConfig.hasApiKey || apiConfig.apiKey.trim()) } });
+    set({ activeApiConfig: { ...apiConfig, reasoning: undefined, fastModeSupported: undefined, apiKey: '', hasApiKey: usesApiKey && Boolean(apiConfig.hasApiKey || apiConfig.apiKey.trim()) } });
     let effective: ApiConfig;
     try {
       effective = fromRustConfig(await loadApiConfigCmd());

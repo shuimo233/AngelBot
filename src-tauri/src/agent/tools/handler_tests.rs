@@ -758,8 +758,10 @@ mod tests {
             Path::new("."),
         );
         assert!(result.success);
-        assert!(result.content.contains("[memory:m1] 用户喜欢 Python 编程"));
-        assert!(result.content.contains("类别:preference"));
+        assert!(result
+            .content
+            .contains("[memory:m1] \"用户喜欢 Python 编程\""));
+        assert!(result.content.contains("未核实原话；保存时间"));
     }
 
     #[test]

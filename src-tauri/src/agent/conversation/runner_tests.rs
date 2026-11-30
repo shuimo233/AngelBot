@@ -275,6 +275,376 @@ mod tests {
         assert!(written.verification.as_ref().unwrap().matched);
     }
 
+    struct FileBatchProvider {
+        calls: Vec<crate::llm::ToolCall>,
+        requests: Arc<Mutex<Vec<Vec<Message>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for FileBatchProvider {
+        fn name(&self) -> &str {
+            "file-batch-fixture"
+        }
+
+        async fn chat(
+            &self,
+            messages: &[Message],
+            _tools: Option<&[ToolSchema]>,
+            _thinking: Option<&crate::llm::ThinkingSettings>,
+        ) -> Result<LlmResponse, String> {
+            let mut requests = self.requests.lock().unwrap();
+            requests.push(messages.to_vec());
+            if requests.len() > 1 {
+                return Ok(LlmResponse::Text {
+                    text: "done".into(),
+                    stop_reason: crate::llm::StopReason::EndTurn,
+                });
+            }
+            Ok(LlmResponse::WithProtocol {
+                response: Box::new(LlmResponse::ToolCalls {
+                    calls: self.calls.clone(),
+                    text: None,
+                    stop_reason: crate::llm::StopReason::ToolUse,
+                }),
+                protocol: crate::llm::ProtocolContinuation {
+                    protocol: crate::llm::ModelProtocol::OpenaiResponses,
+                    model: "file-batch-fixture".into(),
+                    credential_ref: "fixture-profile".into(),
+                    output_items: self
+                        .calls
+                        .iter()
+                        .map(|call| {
+                            serde_json::json!({
+                                "type": "function_call",
+                                "call_id": call.id,
+                                "name": call.name,
+                                "arguments": call.arguments.to_string(),
+                            })
+                        })
+                        .collect(),
+                },
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn file_batch_respects_write_and_approval_order() {
+        const REPORT: &str = "settled report 247";
+        for (permission, authorized) in [("workspace_auto", true), ("ask", false)] {
+            let directory = tempfile::tempdir().unwrap();
+            std::fs::write(directory.path().join("source.txt"), "initial evidence").unwrap();
+            let report = directory.path().join("report.txt");
+            assert!(!report.exists());
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let calls = vec![
+                crate::llm::ToolCall {
+                    id: "read-source".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": "source.txt"}),
+                },
+                crate::llm::ToolCall {
+                    id: "write-report".into(),
+                    name: "write_file".into(),
+                    arguments: serde_json::json!({"path": "report.txt", "content": REPORT}),
+                },
+                crate::llm::ToolCall {
+                    id: "read-report".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": "report.txt"}),
+                },
+            ];
+            let mut registry = crate::agent::ToolRegistry::new();
+            crate::agent::handlers::register_workspace_file_handlers(&mut registry);
+            let runner = AgentRunner::with_registry(
+                Box::new(FileBatchProvider {
+                    calls,
+                    requests: requests.clone(),
+                }),
+                AgentConfig {
+                    work_dir: Some(directory.path().into()),
+                    ..Default::default()
+                },
+                registry,
+            )
+            .with_execution_permission(permission.into());
+            let result = runner
+                .run_slice_with_private_transcript(
+                    "read the source, write and verify the report",
+                    &[],
+                    None,
+                )
+                .await;
+            let steps = match &result.outcome {
+                AgentSliceOutcome::Completed(AgentResponse::TextWithToolCalls {
+                    steps, ..
+                }) if authorized => steps,
+                AgentSliceOutcome::AwaitingConfirmation(AgentResponse::TextWithToolCalls {
+                    steps,
+                    ..
+                }) if !authorized => steps,
+                outcome => panic!("unexpected outcome for {permission}: {outcome:?}"),
+            };
+            let expected_calls = ["read-source", "write-report", "read-report"];
+            assert_eq!(
+                steps
+                    .iter()
+                    .map(|step| step.call_id.as_str())
+                    .collect::<Vec<_>>(),
+                expected_calls,
+            );
+            assert!(steps[0].success && steps[0].output.contains("initial evidence"));
+            let receipts: Vec<_> = result
+                .protocol_transcript
+                .iter()
+                .filter(|message| message.role == "tool")
+                .collect();
+            assert_eq!(
+                receipts
+                    .iter()
+                    .map(|message| message.tool_call_id.as_deref().unwrap())
+                    .collect::<Vec<_>>(),
+                expected_calls,
+            );
+            let requests = requests.lock().unwrap();
+            if authorized {
+                assert_eq!(std::fs::read_to_string(&report).unwrap(), REPORT);
+                assert!(steps[1].success && steps[1].verification.as_ref().unwrap().matched);
+                assert!(steps[2].success && steps[2].output.contains(REPORT));
+                assert!(receipts[2].content.contains(REPORT));
+                assert_eq!(requests.len(), 2);
+                assert!(requests[1].iter().any(|message| {
+                    message.tool_call_id.as_deref() == Some("read-report")
+                        && message.content.contains(REPORT)
+                }));
+            } else {
+                assert!(!report.exists());
+                assert_eq!(steps[1].confirmation_status.as_deref(), Some("pending"));
+                assert!(!steps[2].success);
+                assert!(!steps[2].confirmation_required);
+                assert!(receipts[2].content.contains("前置操作等待确认"));
+                assert_eq!(requests.len(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn file_edit_uses_the_current_permission_and_working_directory() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        let approved_path = root.join("weekly.md");
+        let outside_path = fixture.path().join("private.md");
+        std::fs::write(&outside_path, "original").unwrap();
+
+        for (permission, path, expected) in [
+            ("workspace_auto", "weekly.md", "updated"),
+            ("full_access", "weekly.md", "updated"),
+            ("ask", "weekly.md", "original"),
+            ("workspace_auto", "../private.md", "original"),
+        ] {
+            std::fs::write(&approved_path, "original").unwrap();
+            let calls = vec![crate::llm::ToolCall {
+                id: "update-report".into(),
+                name: "edit_file".into(),
+                arguments: serde_json::json!({
+                    "path": path, "old_string": "original", "new_string": "updated",
+                }),
+            }];
+            let mut registry = crate::agent::ToolRegistry::new();
+            crate::agent::handlers::register_workspace_file_handlers(&mut registry);
+            let runner = AgentRunner::with_registry(
+                Box::new(FileBatchProvider {
+                    calls,
+                    requests: Arc::new(Mutex::new(Vec::new())),
+                }),
+                AgentConfig {
+                    work_dir: Some(root.clone()),
+                    ..Default::default()
+                },
+                registry,
+            )
+            .with_execution_permission(permission.into());
+            let outcome = runner.run_slice("修订这份周报", &[]).await;
+            match outcome {
+                AgentSliceOutcome::AwaitingConfirmation(AgentResponse::TextWithToolCalls {
+                    steps,
+                    ..
+                }) => {
+                    assert_eq!(permission, "ask");
+                    assert_eq!(steps[0].confirmation_status.as_deref(), Some("pending"));
+                }
+                AgentSliceOutcome::Completed(AgentResponse::TextWithToolCalls {
+                    steps, ..
+                }) => {
+                    assert_ne!(permission, "ask");
+                    assert_eq!(path, "weekly.md");
+                    assert!(steps[0].success);
+                }
+                AgentSliceOutcome::NeedsAttention(AgentResponse::TextWithToolCalls {
+                    steps,
+                    ..
+                }) => {
+                    assert_eq!(path, "../private.md");
+                    assert!(!steps[0].success);
+                    assert!(steps[0].output.contains("escapes the work directory"));
+                }
+                other => panic!("unexpected edit outcome for {permission}/{path}: {other:?}"),
+            }
+            assert_eq!(std::fs::read_to_string(&approved_path).unwrap(), expected);
+            assert_eq!(std::fs::read_to_string(&outside_path).unwrap(), "original");
+        }
+    }
+
+    #[tokio::test]
+    async fn later_write_in_same_batch_requires_approval_after_expiry_or_downgrade() {
+        use crate::agent::lifecycle::{
+            AfterToolCallContext, AfterToolCallResult, ToolLifecycleHook,
+        };
+
+        struct ChangeGrantAfterFirstWrite {
+            db: Arc<Mutex<rusqlite::Connection>>,
+            update: &'static str,
+        }
+
+        impl ToolLifecycleHook for ChangeGrantAfterFirstWrite {
+            fn after_tool_call(&self, context: &AfterToolCallContext) -> AfterToolCallResult {
+                if context.tool_call.id.as_deref() == Some("first-write") {
+                    assert!(context.result.success);
+                    self.db.lock().unwrap().execute(self.update, []).unwrap();
+                }
+                AfterToolCallResult::default()
+            }
+        }
+
+        for update in [
+            "UPDATE agent_permission_grants SET expires_at=1 WHERE scope='global'",
+            "UPDATE agent_permission_grants SET permission='ask' WHERE scope='global'",
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let db = rusqlite::Connection::open_in_memory().unwrap();
+            crate::db::migrate(&db).unwrap();
+            db.execute(
+                "INSERT INTO agent_permission_grants(scope,permission,expires_at,updated_at)
+                 VALUES ('global','full_access',?1,1)",
+                [chrono::Utc::now().timestamp() + 3600],
+            )
+            .unwrap();
+            let db = Arc::new(Mutex::new(db));
+            let calls = [("first-write", "first.txt"), ("second-write", "second.txt")]
+                .into_iter()
+                .map(|(id, path)| crate::llm::ToolCall {
+                    id: id.into(),
+                    name: "write_file".into(),
+                    arguments: serde_json::json!({"path":path,"content":id}),
+                })
+                .collect();
+            let mut registry = crate::agent::ToolRegistry::new();
+            crate::agent::handlers::register_workspace_file_handlers(&mut registry);
+            let runner = AgentRunner::with_registry(
+                Box::new(FileBatchProvider {
+                    calls,
+                    requests: Arc::default(),
+                }),
+                AgentConfig {
+                    work_dir: Some(directory.path().into()),
+                    ..Default::default()
+                },
+                registry,
+            )
+            .with_tool_lifecycle_hook(Arc::new(ChangeGrantAfterFirstWrite {
+                db: db.clone(),
+                update,
+            }))
+            .with_execution_permission_reader(move || {
+                crate::commands::foreground_tool_surface::agent_execution_permission_from_conn(
+                    &db.lock().unwrap(),
+                )
+            });
+            let result = runner
+                .run_slice_with_private_transcript("Write both files", &[], None)
+                .await;
+            let AgentSliceOutcome::AwaitingConfirmation(AgentResponse::TextWithToolCalls {
+                steps,
+                ..
+            }) = result.outcome
+            else {
+                panic!("later write must wait for an explicit approval");
+            };
+            assert_eq!(steps.len(), 2);
+            assert!(steps[0].success && steps[0].call_id == "first-write");
+            assert!(steps[1].confirmation_required && steps[1].call_id == "second-write");
+            assert_eq!(
+                std::fs::read_to_string(directory.path().join("first.txt")).unwrap(),
+                "first-write"
+            );
+            assert!(!directory.path().join("second.txt").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn file_batch_preserves_adjacent_approvals_before_dependent_execution() {
+        for with_intervening_read in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let write = |id: &str, path: &str| crate::llm::ToolCall {
+                id: id.into(),
+                name: "write_file".into(),
+                arguments: serde_json::json!({"path": path, "content": id}),
+            };
+            let mut calls = vec![write("first", "first.txt")];
+            if with_intervening_read {
+                calls.push(crate::llm::ToolCall {
+                    id: "read-first".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": "first.txt"}),
+                });
+            }
+            calls.push(write("second", "second.txt"));
+            let mut registry = crate::agent::ToolRegistry::new();
+            crate::agent::handlers::register_workspace_file_handlers(&mut registry);
+            let runner = AgentRunner::with_registry(
+                Box::new(FileBatchProvider {
+                    calls,
+                    requests: requests.clone(),
+                }),
+                AgentConfig {
+                    work_dir: Some(directory.path().into()),
+                    ..Default::default()
+                },
+                registry,
+            );
+            let result = runner
+                .run_slice_with_private_transcript("write two reports", &[], None)
+                .await;
+            let AgentSliceOutcome::AwaitingConfirmation(AgentResponse::TextWithToolCalls {
+                steps,
+                ..
+            }) = result.outcome
+            else {
+                panic!("expected an unexecuted batch awaiting confirmation");
+            };
+            let pending: Vec<_> = steps
+                .iter()
+                .filter(|step| step.confirmation_status.as_deref() == Some("pending"))
+                .map(|step| step.call_id.as_str())
+                .collect();
+            if with_intervening_read {
+                assert_eq!(pending, ["first"]);
+                assert_eq!(steps.len(), 3);
+                assert!(steps[1..]
+                    .iter()
+                    .all(|step| step.output.contains("前置操作等待确认")));
+            } else {
+                assert_eq!(pending, ["first", "second"]);
+                assert_eq!(steps.len(), 2);
+            }
+            assert!(steps.iter().all(|step| !step.success));
+            assert!(!directory.path().join("first.txt").exists());
+            assert!(!directory.path().join("second.txt").exists());
+            assert_eq!(requests.lock().unwrap().len(), 1);
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn main_model_waits_past_45_seconds_without_replaying_a_saved_tool() {
         struct DelayedAfterWrite {
@@ -1251,7 +1621,9 @@ mod tests {
         let text = match &result {
             AgentResponse::Text(t) => t.clone(),
             AgentResponse::Error(e) => e.clone(),
-            AgentResponse::TextWithToolCalls { text, .. } => text.clone(),
+            AgentResponse::TextWithToolCalls { text, .. } | AgentResponse::Paused { text, .. } => {
+                text.clone()
+            }
         };
         assert!(
             text.contains("token 限制截断"),
@@ -1288,7 +1660,8 @@ mod tests {
         let result = agent.run("write a file", &[]).await;
 
         let steps = match &result {
-            AgentResponse::TextWithToolCalls { steps, .. } => steps.clone(),
+            AgentResponse::TextWithToolCalls { steps, .. }
+            | AgentResponse::Paused { steps, .. } => steps.clone(),
             AgentResponse::Error(_) => vec![],
             AgentResponse::Text(_) => vec![],
         };
@@ -1947,23 +2320,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runner_does_not_emit_agent_end_when_soft_guard_pauses() {
-        // Soft pause (PauseForUser) must NOT emit AgentEnd — the run stays
-        // open so the user can resume by sending a new prompt.
+    async fn soft_pause_before_model_keeps_receipts_empty() {
         let agent = AgentRunner::new(Box::new(EndTurnProvider::new()), default_config())
             .add_guard(std::sync::Arc::new(AlwaysPauseGuard));
 
-        let result = agent.run("hello", &[]).await;
-
-        match result {
-            AgentResponse::TextWithToolCalls { .. } => {
-                // No agent_loop synthetic step: this is a soft pause.
-            }
-            other => panic!(
-                "Expected TextWithToolCalls after soft pause, got {:?}",
-                other
-            ),
-        }
+        let outcome = agent
+            .run_slice_with_owned_history("hello", Vec::new(), None, None)
+            .await
+            .outcome;
+        let AgentSliceOutcome::NeedsAttention(AgentResponse::Paused { steps, .. }) = outcome else {
+            panic!("expected a resumable pause, got {outcome:?}");
+        };
+        assert!(steps.is_empty());
     }
 
     #[tokio::test]
@@ -2007,7 +2375,7 @@ mod tests {
         // The provider is called once per iteration; we expect 4 (3 tool
         // rounds + 1 where the guard fires before the LLM call).
         match result {
-            AgentResponse::TextWithToolCalls { steps, .. } => {
+            AgentResponse::Paused { steps, .. } => {
                 let writes = steps
                     .iter()
                     .filter(|s| s.tool_name == "write_file" && s.success)
@@ -2015,7 +2383,7 @@ mod tests {
                 assert_eq!(writes, 3, "Three successful write steps expected");
             }
             other => panic!(
-                "Expected TextWithToolCalls after side-effect pause, got {:?}",
+                "Expected a resumable pause after the side effects, got {:?}",
                 other
             ),
         }
@@ -2109,7 +2477,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn default_side_effect_guard_pauses_before_hard_cap() {
+    async fn default_side_effect_guard_reports_soft_pause() {
         // Outside full access, SideEffectAutoPauseGuard (threshold = 8) must
         // pause the run after ~8 side-effects. There is no longer a
         // hard `MAX_TOOL_CALLS_PER_TURN` cap — termination is governed
@@ -2130,40 +2498,18 @@ mod tests {
         );
         // Note: no `.with_default_guards_off()` — we explicitly want the defaults.
 
-        let result = agent.run("write forever", &[]).await;
-        // The default guard should pause (PauseForUser) rather than the
-        // wall-clock backstop terminating. A paused run surfaces as
-        // `TextWithToolCalls` (not `Error`) and produces a clearly-named
-        // step the UI can render as "paused by safety guard".
-        match result {
-            AgentResponse::TextWithToolCalls { text, steps } => {
-                // Either the net-progress guard or the side-effect guard
-                // must trip — both produce the "已暂停" prelude.
-                assert!(
-                    text.contains("暂停"),
-                    "Soft pause text expected, got: {}",
-                    text
-                );
-                let writes = steps
-                    .iter()
-                    .filter(|s| s.tool_name == "write_file" && s.success)
-                    .count();
-                // The side-effect guard fires at threshold = 8; allow
-                // for batched execution to land us slightly under the
-                // wall-clock budget. The contract is "well under 100".
-                assert!(
-                    writes < DEFAULT_SIDE_EFFECT_THRESHOLD + 32,
-                    "Soft guard must pause well before the wall-clock backstop (got {} writes)",
-                    writes
-                );
-            }
-            AgentResponse::Error(reason) => {
-                panic!(
-                    "Default guard should soft-pause, not hard-terminate (got error: {})",
-                    reason
-                )
-            }
-            other => panic!("Unexpected AgentResponse: {:?}", other),
-        }
+        let result = agent
+            .run_slice_with_owned_history("write forever", Vec::new(), None, None)
+            .await;
+        let outcome = result.outcome;
+        let AgentSliceOutcome::NeedsAttention(AgentResponse::Paused { text, steps }) = outcome
+        else {
+            panic!("expected a resumable pause, got {outcome:?}");
+        };
+        assert!(text.starts_with("已暂停，等待用户介入（side effect limit reached"));
+        assert_eq!(steps.len(), DEFAULT_SIDE_EFFECT_THRESHOLD);
+        assert!(steps
+            .iter()
+            .all(|step| step.tool_name == "write_file" && step.success));
     }
 }

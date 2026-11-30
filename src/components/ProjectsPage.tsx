@@ -9,7 +9,10 @@ const PROJECT_BATCH_SIZE = 20;
 const PROJECT_SEARCH_THRESHOLD = 5;
 
 /** Project selection is navigation, never a file grant or a new conversation. */
-export function ProjectsPage() {
+export function ProjectsPage({ unreadWorkspaceIds, onWorkspaceOpened }: {
+  unreadWorkspaceIds?: ReadonlySet<string>;
+  onWorkspaceOpened?: (workspaceId: string) => void;
+}) {
   const workspaces = useWorkspacesStore(state => state.workspaces);
   const loading = useWorkspacesStore(state => state.loading);
   const lastError = useWorkspacesStore(state => state.lastError);
@@ -42,7 +45,10 @@ export function ProjectsPage() {
     const navigation = useNavigationStore.getState();
     try {
       const accepted = await useWorkspacesStore.getState().openWorkspace(id);
-      if (accepted && navigation === useNavigationStore.getState()) navigation.setPage('chat');
+      if (accepted && navigation === useNavigationStore.getState()) {
+        navigation.setPage('chat');
+        onWorkspaceOpened?.(id);
+      }
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '暂时无法打开项目，请重试。');
     } finally { inFlight.current = false; setOpening(null); }
@@ -64,10 +70,12 @@ export function ProjectsPage() {
     {loading && !projects.length && <p role="status" className="projects-empty">正在读取项目…</p>}
     {!loading && !projects.length && !lastError && <p className="projects-empty">暂无项目</p>}
     {filtered.length > 0 && <section className="projects-list" aria-label="已有项目" ref={projectList}>
-      {filtered.slice(0, visibleCount).map(project => <button type="button" key={project.id} className="project-entry" disabled={opening !== null} aria-busy={opening === project.id || undefined} onClick={() => void open(project.id)}>
+      {filtered.slice(0, visibleCount).map(project => <button type="button" key={project.id} className="project-entry" disabled={opening !== null}
+        aria-busy={opening === project.id || undefined} aria-description={unreadWorkspaceIds?.has(project.id) ? '有新回复' : undefined}
+        data-unread-reply={unreadWorkspaceIds?.has(project.id) || undefined} onClick={() => void open(project.id)}>
         <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true"><path d="M3 6h6l2 2h10v12H3V6zM3 6V4h7l2 2" /></svg>
         <span className="project-entry-copy"><strong>{project.name}</strong><span title={project.rootPath}>{project.rootPath || '项目主对话'}</span></span>
-        <span className="project-entry-action">{opening === project.id ? '正在进入…' : project.directoryConfirmed === false ? '目录待确认' : '进入项目'}<span aria-hidden="true"> →</span></span>
+        <span className="project-entry-action">{opening === project.id ? '正在进入…' : project.directoryConfirmed === false ? '目录待确认' : unreadWorkspaceIds?.has(project.id) ? '查看新回复' : '进入项目'}<span aria-hidden="true"> →</span></span>
       </button>)}
       {remaining > 0 && <button type="button" className="projects-more" disabled={opening !== null} onClick={() => {
         firstAddedProject.current = visibleCount;

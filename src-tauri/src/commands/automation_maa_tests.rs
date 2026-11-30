@@ -47,6 +47,7 @@ impl Fixture {
             "maa-app".into(),
             launch_emulator,
             None,
+            None,
             &|_| Ok(()),
         )
         .unwrap()
@@ -74,6 +75,7 @@ fn result(status: &'static str) -> crate::maa_routine::MaaRunResult {
         summary: "fixture queue result, not game completion".into(),
         output: "fixture evidence".into(),
         exit_code: Some(0),
+        tasks: None,
     }
 }
 
@@ -139,6 +141,71 @@ fn maa_creation_persists_explicit_binding_without_editing_the_install() {
 }
 
 #[test]
+fn maa_page_cannot_save_a_replaced_or_revised_selection() {
+    for replace_path in [false, true] {
+        let fixture = Fixture::new();
+        let selected = ExpectedMaaApp {
+            executable_path: fixture.executable.clone(),
+            revision: 7,
+        };
+        {
+            let conn = fixture.state.db.lock().unwrap();
+            if replace_path {
+                let other_dir = fixture.directory.path().join("replacement");
+                fs::create_dir(&other_dir).unwrap();
+                let other_exe = other_dir.join("MAA.exe");
+                fs::write(&other_exe, b"different fixture executable").unwrap();
+                conn.execute(
+                    "UPDATE desktop_trusted_apps SET executable_path=?1",
+                    [other_exe.to_string_lossy().as_ref()],
+                )
+                .unwrap();
+            } else {
+                conn.execute("UPDATE desktop_trusted_apps SET updated_at=8", [])
+                    .unwrap();
+            }
+        }
+        let create = |expected_app: &ExpectedMaaApp,
+                      validate: &dyn Fn(&str) -> Result<(), String>| {
+            create_with_validation(
+                &fixture.state.db,
+                "MAA".into(),
+                "18:00".into(),
+                "maa-workspace".into(),
+                "maa-app".into(),
+                false,
+                None,
+                Some(expected_app),
+                validate,
+            )
+        };
+        assert_eq!(
+            create(&selected, &|_| panic!(
+                "a stale selection must fail before validation"
+            ))
+            .unwrap_err(),
+            "可信 MAA 已变更，请刷新并重新选择。"
+        );
+        assert!(get_automations_impl(&fixture.state).unwrap().is_empty());
+
+        let refreshed = desktop::get_trusted_desktop_app_impl(&fixture.state, "maa-app")
+            .unwrap()
+            .unwrap();
+        let reselected = ExpectedMaaApp {
+            executable_path: refreshed.executable_path,
+            revision: refreshed.updated_at,
+        };
+        let saved = create(&reselected, &|_| Ok(())).unwrap();
+        assert_eq!(saved.executor_kind, "maa");
+        let authorization: (String, i64) = fixture.state.db.lock().unwrap().query_row(
+            "SELECT trusted_app_id, app_revision FROM maa_automation_options WHERE automation_id=?1",
+            [&saved.id], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(authorization, (refreshed.id, reselected.revision));
+    }
+}
+
+#[test]
 fn maa_creation_rejects_missing_consent_or_invalid_install_without_a_definition() {
     for change in [
         "UPDATE desktop_trusted_apps SET enabled=0",
@@ -162,6 +229,7 @@ fn maa_creation_rejects_missing_consent_or_invalid_install_without_a_definition(
             "maa-app".into(),
             false,
             None,
+            None,
             &|_| Ok(()),
         );
         assert!(created.is_err(), "{change}");
@@ -176,6 +244,7 @@ fn maa_creation_rejects_missing_consent_or_invalid_install_without_a_definition(
         "maa-app".into(),
         false,
         None,
+        None,
         &|_| Err("fixture RunDirectly conflict".into()),
     );
     assert!(invalid.unwrap_err().contains("RunDirectly"));
@@ -188,6 +257,7 @@ fn maa_creation_rejects_missing_consent_or_invalid_install_without_a_definition(
             "maa-app".into(),
             false,
             Some(timeout),
+            None,
             &|_| Ok(())
         )
         .is_err());
@@ -216,6 +286,7 @@ fn maa_options_write_failure_rolls_back_the_parent_definition() {
         "maa-app".into(),
         false,
         None,
+        None,
         &|_| Ok(()),
     );
     assert!(outcome.unwrap_err().contains("fixture option failure"));
@@ -223,12 +294,73 @@ fn maa_options_write_failure_rolls_back_the_parent_definition() {
 }
 
 #[test]
+fn maa_task_receipt_migration_preserves_legacy_and_recovers_the_journal() {
+    let state = crate::tests::test_app_state();
+    {
+        let conn = state.db.lock().unwrap();
+        crate::db::migrate_through(&conn, 90).unwrap();
+        conn.execute_batch(
+            "INSERT INTO automations(id,title,prompt,trigger_kind,trigger_value,executor_kind,workspace_id,created_at,updated_at)
+             VALUES ('legacy-maa','MAA','','schedule','每天 18:00','maa','personal',1,1);
+             INSERT INTO automation_runs(id,automation_id,status,summary,output,started_at,finished_at)
+             VALUES ('legacy','legacy-maa','completed','prior MAA queue','legacy counts',1,2);",
+        )
+        .unwrap();
+        crate::db::migrate_through(&conn, 91).unwrap();
+    }
+    let runs = get_automation_runs_impl(&state, "legacy-maa").unwrap();
+    assert_eq!(runs[0].output, "legacy counts");
+    assert!(runs[0].maa_tasks.is_none());
+
+    let conn = state.db.lock().unwrap();
+    let tasks = r#"{"items":[{"taskId":1,"chain":"Fight","status":"completed"}],"omitted":0}"#;
+    conn.execute(
+        "UPDATE automation_runs SET maa_tasks=?1 WHERE id='legacy'",
+        [tasks],
+    )
+    .unwrap();
+    conn.execute("DELETE FROM migration_log WHERE version=91", [])
+        .unwrap();
+    crate::db::migrate(&conn).unwrap();
+    assert_eq!(
+        conn.query_row(
+            "SELECT maa_tasks FROM automation_runs WHERE id='legacy'",
+            [],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        tasks
+    );
+    assert!(conn
+        .query_row(
+            "SELECT status='applied' FROM migration_log WHERE version=91",
+            [],
+            |row| row.get::<_, bool>(0)
+        )
+        .unwrap());
+}
+
+#[test]
 fn maa_manual_execution_updates_its_started_receipt_and_preserves_the_future_schedule() {
+    use crate::maa_routine::{MaaTaskReceipt, MaaTaskResults, MaaTaskStatus};
+
     for terminal in ["completed", "failed"] {
         let fixture = Fixture::new();
         let automation = fixture.create(true);
         let ticket = fixture.ticket(&automation.id, 15);
         let run_id = ticket.run_id.clone();
+        let make_tasks = || MaaTaskResults {
+            items: vec![MaaTaskReceipt {
+                task_id: 1,
+                chain: Some("Fight".into()),
+                status: if terminal == "completed" {
+                    MaaTaskStatus::Completed
+                } else {
+                    MaaTaskStatus::Failed
+                },
+            }],
+            omitted: 0,
+        };
         let events = Cell::new(0);
         script_admission::execute_ticket(
             &fixture.state,
@@ -256,7 +388,11 @@ fn maa_manual_execution_updates_its_started_receipt_and_preserves_the_future_sch
                             (runs[0].id.as_str(), runs[0].status.as_str()),
                             (id, "running")
                         );
-                        result(terminal)
+                        assert!(runs[0].maa_tasks.is_none());
+                        crate::maa_routine::MaaRunResult {
+                            tasks: Some(make_tasks()),
+                            ..result(terminal)
+                        }
                     },
                 )
             },
@@ -268,6 +404,18 @@ fn maa_manual_execution_updates_its_started_receipt_and_preserves_the_future_sch
         assert_eq!(runs[0].status, terminal);
         assert_eq!(runs[0].output, "fixture evidence");
         assert_eq!(runs[0].started_at, 15);
+        assert_eq!(runs[0].maa_tasks, Some(make_tasks()));
+        let dashboard = get_automation_dashboard_impl(&fixture.state).unwrap();
+        assert_eq!(
+            dashboard.items[0].latest_run.as_ref().unwrap().maa_tasks,
+            Some(make_tasks())
+        );
+        let workspace =
+            get_workspace_automation_overview_impl(&fixture.state, "maa-workspace").unwrap();
+        assert_eq!(
+            workspace.items[0].latest_run.as_ref().unwrap().maa_tasks,
+            Some(make_tasks())
+        );
         let saved = get_automations_impl(&fixture.state).unwrap().remove(0);
         assert_eq!(saved.next_run_at, automation.next_run_at);
         assert!(saved.enabled);
@@ -497,4 +645,151 @@ fn expired_disabled_maa_receipt_is_not_replayed_and_explicit_retry_keeps_its_evi
         "manual retry must not enable scheduling"
     );
     set_automation_enabled_impl(&fixture.state, &automation.id, true).unwrap();
+}
+
+#[test]
+fn restore_automation_schedule_keeps_unknown_maa_evidence_and_waits_for_future_slot() {
+    let fixture = Fixture::new();
+    let automation = fixture.create(false);
+    let ticket = fixture.ticket(&automation.id, 10);
+    let run_id = ticket.run_id.clone();
+    finish(&fixture, ticket, "attention_required");
+    {
+        let conn = fixture.state.db.lock().unwrap();
+        conn.execute_batch(
+            "ALTER TABLE automation_runs DROP COLUMN owner_reviewed_at;
+             DELETE FROM migration_log WHERE version=88;
+             UPDATE settings SET value='87' WHERE key='schema_version';",
+        )
+        .unwrap();
+        crate::db::migrate(&conn).unwrap();
+    }
+    let before = get_automation_runs_impl(&fixture.state, &automation.id)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let dashboard = get_automation_dashboard_impl(&fixture.state).unwrap();
+    assert_eq!(
+        dashboard.items[0].schedule_recovery_run_id.as_deref(),
+        Some(run_id.as_str())
+    );
+    assert!(!dashboard.items[0].automation.enabled);
+    assert!(set_automation_enabled_impl(&fixture.state, &automation.id, true).is_err());
+
+    let now = Utc::now().timestamp();
+    restore_automation_schedule_impl(&fixture.state, &automation.id, &run_id).unwrap();
+    let dashboard = get_automation_dashboard_impl(&fixture.state).unwrap();
+    let ready = &dashboard.items[0];
+    let due = ready.automation.next_run_at.unwrap();
+    let reviewed = ready
+        .latest_run
+        .as_ref()
+        .unwrap()
+        .owner_reviewed_at
+        .unwrap();
+    assert!(reviewed >= now);
+    assert!(due > reviewed);
+    assert_eq!(
+        Some(due),
+        next_run_at("schedule", &automation.trigger_value, reviewed)
+    );
+    assert!(ready.automation.enabled);
+    assert!(ready.schedule_recovery_run_id.is_none());
+    let runs = get_automation_runs_impl(&fixture.state, &automation.id).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].id, before.id);
+    assert_eq!(runs[0].status, "attention_required");
+    assert_eq!(runs[0].summary, before.summary);
+    assert_eq!(runs[0].exit_code, before.exit_code);
+    assert_eq!(runs[0].output, before.output);
+    assert_eq!(runs[0].started_at, before.started_at);
+    assert_eq!(runs[0].owner_reviewed_at, Some(reviewed));
+    {
+        let conn = fixture.state.db.lock().unwrap();
+        conn.execute_batch(
+            "DELETE FROM migration_log WHERE version=88;
+             UPDATE settings SET value='87' WHERE key='schema_version';",
+        )
+        .unwrap();
+        crate::db::migrate(&conn).unwrap();
+    }
+    assert_eq!(
+        get_automation_runs_impl(&fixture.state, &automation.id).unwrap()[0].owner_reviewed_at,
+        Some(reviewed)
+    );
+    assert_eq!(
+        run_due_automations_impl(&fixture.state, due - 1).unwrap(),
+        0
+    );
+    assert_eq!(
+        claim_due_automations(&mut fixture.state.db.lock().unwrap(), due)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        get_automation_runs_impl(&fixture.state, &automation.id)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(restore_automation_schedule_impl(&fixture.state, &automation.id, &run_id).is_err());
+}
+
+#[test]
+fn restore_automation_schedule_rejects_wrong_live_and_superseded_receipts() {
+    let fixture = Fixture::new();
+    let automation = fixture.create(false);
+    let other = fixture.create(false);
+    let ticket = fixture.ticket(&automation.id, 10);
+    let run_id = ticket.run_id.clone();
+    assert!(restore_automation_schedule_impl(&fixture.state, &automation.id, &run_id).is_err());
+    record_uncertain_owned_dispatch(&fixture.state, &automation.id, &run_id, 11).unwrap();
+    assert!(restore_automation_schedule_impl(&fixture.state, &automation.id, &run_id).is_err());
+    drop(ticket);
+    assert!(restore_automation_schedule_impl(&fixture.state, &other.id, &run_id).is_err());
+    assert!(restore_automation_schedule_impl(&fixture.state, &automation.id, "missing").is_err());
+
+    // Abort the second write to ensure acknowledgement rolls back with scheduling.
+    fixture
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TEMP TRIGGER deny_restore BEFORE UPDATE OF enabled ON automations
+         WHEN NEW.enabled=1 BEGIN SELECT RAISE(ABORT,'fixture write failure'); END;",
+        )
+        .unwrap();
+    assert!(restore_automation_schedule_impl(&fixture.state, &automation.id, &run_id).is_err());
+    assert_eq!(
+        get_automation_runs_impl(&fixture.state, &automation.id).unwrap()[0].owner_reviewed_at,
+        None
+    );
+    fixture
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER deny_restore")
+        .unwrap();
+
+    let retry = fixture.ticket(&automation.id, 12);
+    finish(&fixture, retry, "completed");
+    assert!(restore_automation_schedule_impl(&fixture.state, &automation.id, &run_id).is_err());
+    // A delayed or legacy marker cannot supersede a later execution receipt.
+    fixture
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE automations SET schedule_claim_token=?2 WHERE id=?1",
+            params![automation.id, run_id],
+        )
+        .unwrap();
+    assert!(restore_automation_schedule_impl(&fixture.state, &automation.id, &run_id).is_err());
+    let runs = get_automation_runs_impl(&fixture.state, &automation.id).unwrap();
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().all(|run| run.owner_reviewed_at.is_none()));
 }

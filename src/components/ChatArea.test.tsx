@@ -1,7 +1,8 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { createRef } from 'react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { ChatArea, restoreRetryableLiveConfirmation } from '$components/ChatArea';
+import { ChatArea, type DelegationChatActions, restoreRetryableLiveConfirmation } from '$components/ChatArea';
 import { workspaceFilePathFromHref } from '$components/MessageMarkdown';
 import { ContentBlockRenderer } from '$components/ContentBlockRenderer';
 import { AUTOMATIONS_UPDATED_EVENT } from '$lib/automation-events';
@@ -17,6 +18,7 @@ import type { WorkspaceAutomationStatus } from '$lib/commands/automation';
 import type { ApiProviderConfig } from '$lib/commands/settings';
 import * as messageCommands from '$lib/commands/message';
 import * as agentEvents from '$lib/commands/agent-event';
+import * as queueCommands from '$lib/commands/composer-queue';
 import * as workspaceCommands from '$lib/commands/workspace';
 
 const automationFixture = vi.hoisted(() => ({ items: [] as WorkspaceAutomationStatus[] }));
@@ -110,6 +112,10 @@ describe('Main Agent file citations', () => {
 describe('ChatArea', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    vi.spyOn(queueCommands, 'composerQueue').mockImplementation(async (sessionId, action) => {
+      if (action.kind !== 'read') throw new Error('No queue mutation fixture');
+      return useMessagesStore.getState().queuedFollowUps[sessionId] ?? [];
+    });
     vi.spyOn(messageCommands, 'getMessagePage').mockImplementation(async (sessionId, cursor) =>
       fixturePage(await messageCommands.getMessages(sessionId), cursor));
     automationFixture.items = [];
@@ -136,17 +142,84 @@ describe('ChatArea', () => {
     useSettingsStore.setState({
       profile,
       activeProfile: profile,
-      activeApiConfig: { provider: 'anthropic', model: 'claude-sonnet-4-20250514', baseUrl: '', apiKey: '', hasApiKey: true, maxTokens: 4096, temperature: 0.7 },
+      activeApiConfig: { provider: 'anthropic', model: 'claude-sonnet-4-20250514', baseUrl: '', apiKey: '', hasApiKey: true, maxTokens: 4096, temperature: 0.7,
+        reasoning: { options: ['low', 'medium'], default_effort: 'medium' } },
       apiConfigLoaded: true,
       apiConfigLoadError: null,
     });
-    useThinkingEffortStore.setState({ effort: 'medium' });
+    useThinkingEffortStore.setState({ effort: 'medium', legacyEffort: false });
     usePreferencesStore.setState({
       preferences: { communication: { preferredTone: [], dislikedWords: [], petPeeves: [] }, habits: { greetingStyle: '', responseLength: 'medium', responseLanguage: 'auto' }, topics: { interests: [], avoidTopics: [] }, learnedAt: Date.now(), evolutionEnabled: true },
     });
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(JSON.stringify({ ok: true, data: [] }))
     );
+  });
+
+  it('resolves the exact workbench writeback through the conversation and rejects stale or unrelated approvals', async () => {
+    const session = makeSession('writeback-main', 'Project');
+    useSessionsStore.setState({ activeSession: session, activeSessionId: session.id, sessions: [session] });
+    const call = { id: 'apply-candidate', name: 'materialize_delegated_change', arguments: '{"delivery_id":"candidate"}' };
+    const pending = { callId: call.id, toolName: call.name, success: false, output: 'Confirmation required',
+      confirmationRequired: true, confirmationStatus: 'pending' };
+    const saved: Message = { id: 'candidate-turn', sessionId: session.id, createdAt: 1, role: 'assistant',
+      content: '等待写入', toolCalls: [call], toolResults: [pending] };
+    vi.spyOn(messageCommands, 'getMessages').mockImplementation(async () => [saved]);
+    const resolve = vi.spyOn(messageCommands, 'resolveAgentConfirmation').mockImplementation(async () => {
+      const receipt = { ...pending, success: true, output: '已写入', confirmationStatus: 'approved' };
+      saved.toolResults = [receipt];
+      return receipt;
+    });
+    const actions = createRef<DelegationChatActions>();
+    render(<ChatArea delegationActions={actions} />);
+    await expect(actions.current!.apply('other-session', saved.id, call.id)).rejects.toThrow();
+    await expect(actions.current!.apply(session.id, saved.id, 'other-call')).rejects.toThrow();
+    expect(resolve).not.toHaveBeenCalled();
+    await act(async () => { await actions.current!.apply(session.id, saved.id, call.id); });
+    expect(resolve).toHaveBeenCalledWith(expect.objectContaining({ sessionId: session.id, messageId: saved.id, callId: call.id, decision: 'approved' }));
+    await expect(actions.current!.apply(session.id, saved.id, call.id)).rejects.toThrow();
+    expect(resolve).toHaveBeenCalledTimes(1);
+  });
+
+  it('locates the saved reply named by a notification outside the latest transcript page', async () => {
+    const session = makeSession('session-1', 'Project Main');
+    useSessionsStore.setState({ sessions: [session], activeSession: session, activeSessionId: session.id });
+    const rows: Message[] = Array.from({ length: 100 }, (_, index) => ({
+      id: `saved-${index}`, sessionId: session.id, role: 'assistant', content: `已保存回复 ${index}`, createdAt: index,
+    }));
+    vi.spyOn(messageCommands, 'getMessages').mockResolvedValue(rows);
+    const target = { workspaceId: 'project', sessionId: session.id, messageId: 'saved-2' };
+    const located = vi.fn();
+    const seen = vi.fn();
+    const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+    const observe = vi.fn();
+    const viewChanged = vi.fn<(entries: Partial<IntersectionObserverEntry>[]) => void>();
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: typeof viewChanged) { viewChanged.mockImplementation(callback); }
+      observe = observe;
+      disconnect() {}
+    });
+    useWorkspacesStore.setState({ activeWorkspaceId: target.workspaceId });
+    try {
+      const { container } = render(<ChatArea replyTarget={target} unreadReply={target}
+        onReplyNavigationFinished={located} onUnreadReplyVisible={seen} />);
+
+      await waitFor(() => expect(located).toHaveBeenCalledOnce());
+      expect(located).toHaveBeenCalledWith(target);
+      expect(messageCommands.getMessagePage).toHaveBeenNthCalledWith(1, session.id, undefined);
+      expect(messageCommands.getMessagePage).toHaveBeenNthCalledWith(2, session.id, { aroundId: 'saved-2' });
+      const row = container.querySelector('[data-conversation-message-id="saved-2"]')!;
+      expect(row).toBeInTheDocument();
+      expect(observe).toHaveBeenCalledWith(row);
+      expect(seen).not.toHaveBeenCalled();
+      viewChanged([{ target: row, isIntersecting: true, intersectionRatio: 1 }]);
+      expect(seen).not.toHaveBeenCalled();
+      focus.mockReturnValue(true);
+      fireEvent.focus(window);
+      expect(seen).toHaveBeenCalledWith(target);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('keeps a locally failed live confirmation retryable instead of marking the action complete', () => {
@@ -190,17 +263,17 @@ describe('ChatArea', () => {
     expect(screen.queryByText(/0 条消息/)).not.toBeInTheDocument();
   });
 
-  it('uses saved persona notes and stops carrying them after a saved clear', async () => {
+  it('uses the saved conversation style and persona notes for each new message', async () => {
     const user = userEvent.setup();
     const session = makeSession('persona-session', '日常');
     useSessionsStore.setState({ activeSessionId: session.id, activeSession: session, sessions: [session] });
-    useSettingsStore.getState().updateProfile({ personaNotes: 'SELECTED_PERSONA_NOTES', characterCard: {
-      specVersion: '2.0', personality: '', scenario: '', mesExample: '', systemPrompt: 'RAW_SYSTEM_DO_NOT_SEND',
+    useSettingsStore.getState().updateProfile({ bio: '先说结论。', interactionHabits: '少用术语。', personaNotes: 'SELECTED_PERSONA_NOTES', characterCard: {
+      specVersion: '2.0', personality: '', mesExample: '我：好久不见。你：回来啦。', systemPrompt: 'RAW_SYSTEM_DO_NOT_SEND',
       postHistoryInstructions: '', alternateGreetings: [], creatorNotes: '', creator: '', tags: [],
-      rawData: { character_book: { entries: [{ content: 'RAW_BOOK_DO_NOT_SEND' }] } },
+      rawData: { scenario: 'RAW_SCENARIO_DO_NOT_SEND', character_book: { entries: [{ content: 'RAW_BOOK_DO_NOT_SEND' }] } },
     } });
     useSettingsStore.getState().persistProfile();
-    useSettingsStore.getState().updateProfile({ personaNotes: 'UNSAVED_PERSONA_NOTES' });
+    useSettingsStore.getState().updateProfile({ bio: '先听我说。', interactionHabits: '先接一句。', dialogueExamples: '', personaNotes: 'UNSAVED_PERSONA_NOTES' });
     const submitted: Record<string, unknown>[] = [];
     let durable: Message[] = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
@@ -218,7 +291,8 @@ describe('ChatArea', () => {
     await user.type(screen.getByRole('textbox'), '工作问题');
     await user.click(screen.getByRole('button', { name: '发送' }));
     await screen.findByText('回复 1');
-    expect(submitted[0]).toMatchObject({ personality: { supplement: 'SELECTED_PERSONA_NOTES' } });
+    expect(submitted[0]).toMatchObject({ personality: { description: '角色描述：\n先说结论。',
+      interactionHabits: '少用术语。', dialogueExamples: '我：好久不见。你：回来啦。', supplement: 'SELECTED_PERSONA_NOTES' } });
     act(() => {
       useSettingsStore.getState().updateProfile({ personaNotes: '' });
       useSettingsStore.getState().persistProfile();
@@ -226,8 +300,9 @@ describe('ChatArea', () => {
     await user.type(screen.getByRole('textbox'), '另一个问题');
     await user.click(screen.getByRole('button', { name: '发送' }));
     await screen.findByText('回复 2');
-    expect(submitted[1]).toMatchObject({ personality: { supplement: '' } });
-    expect(JSON.stringify(submitted)).not.toMatch(/RAW_BOOK_DO_NOT_SEND|RAW_SYSTEM_DO_NOT_SEND/);
+    expect(submitted[1]).toMatchObject({ personality: { description: '角色描述：\n先听我说。',
+      interactionHabits: '先接一句。', dialogueExamples: '', supplement: '' } });
+    expect(JSON.stringify(submitted)).not.toMatch(/RAW_BOOK_DO_NOT_SEND|RAW_SYSTEM_DO_NOT_SEND|RAW_SCENARIO_DO_NOT_SEND/);
   });
 
   it('sends file-only snapshots from Personal space without routing from file contents, and reloads compact history', async () => {
@@ -485,7 +560,12 @@ describe('ChatArea', () => {
     useSessionsStore.setState({ activeSessionId: session.id, activeSession: session, sessions: [session] });
     render(<ChatArea />);
     const recovery = await screen.findByRole('region', { name: '任务恢复' });
-    if (reason === 'write_file') expect(recovery).toHaveTextContent('最近成功 · 写入文件');
+    if (reason === 'write_file') {
+      expect(recovery).toHaveTextContent('最近成功 · 写入文件');
+      expect(recovery).toHaveTextContent('核对已写文件');
+    } else {
+      expect(recovery).not.toHaveTextContent('核对已写文件');
+    }
     expect(screen.queryByRole('button', { name: '用已有结果回答' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '继续任务' })).not.toBeInTheDocument();
   });
@@ -544,7 +624,7 @@ describe('ChatArea', () => {
       await screen.findByText('keep.txt');
       await user.type(screen.getByRole('textbox'), '请处理这份文本');
       await user.click(screen.getByRole('button', { name: '发送' }));
-      if (failure === 'current') {
+      if (failure === 'current' || failure === 'completed') {
         expect(await screen.findByText(quotaNotice)).toBeVisible();
         expect(screen.queryByText(`发送失败：${quotaNotice}`)).not.toBeInTheDocument();
       } else expect(await screen.findByText(`发送失败：${quotaNotice}`)).toBeVisible();
@@ -566,6 +646,67 @@ describe('ChatArea', () => {
     } finally {
       useMessagesStore.setState({ loadMessages: originalLoadMessages });
     }
+  });
+
+  it.each([
+    ['completed', '这条回复已经保存。'],
+    ['provider_unavailable', '模型连接中断，请检查模型设置。'],
+  ] as const)('reconciles a saved %s reply when the foreground response is lost, including after reopening', async (status, resultText) => {
+    const user = userEvent.setup();
+    const session = makeSession('interrupted-transport', 'Daily');
+    const other = makeSession('other-conversation', 'Other');
+    const select = (activeSession: typeof session) => useSessionsStore.setState({
+      sessions: [session, other], activeSessionId: activeSession.id, activeSession,
+    });
+    const durable: Message[] = [];
+    const otherReply: Message = { id: 'other-reply', sessionId: other.id, role: 'assistant', content: '另一个会话的回复。', createdAt: 1 };
+    const read = vi.spyOn(messageCommands, 'getMessages').mockImplementation(async id => id === session.id ? [...durable] : [otherReply]);
+    let settleFirst!: () => void;
+    const send = vi.spyOn(messageCommands, 'sendMessage').mockImplementation(async args => {
+      const first = durable.length === 0;
+      const reply: Message = {
+        id: first ? 'first-reply' : 'next-reply', sessionId: session.id, role: 'assistant', parentId: args.clientMessageId,
+        content: first ? resultText : '后续消息处理成功。', createdAt: durable.length + 2,
+      };
+      reply.taskRun = { id: reply.id, goal: args.content, status: first ? status : 'completed', plan: [],
+        confirmationState: 'none', resumable: false, stepCount: 0, completedStepCount: 0 };
+      const commit = () => durable.push({
+        id: args.clientMessageId!, sessionId: session.id, role: 'user', content: args.content, createdAt: reply.createdAt - 1,
+      }, reply);
+      if (first) return new Promise((_resolve, reject) => { settleFirst = () => { commit(); reject(new Error('前台传输断开')); }; });
+      commit();
+      return reply;
+    });
+    const submit = async (text: string) => {
+      await user.type(screen.getByRole('textbox'), text);
+      await user.click(screen.getByRole('button', { name: '发送' }));
+    };
+    select(session);
+    render(<ChatArea />);
+    await waitFor(() => expect(read).toHaveBeenCalledWith(session.id));
+    await submit('第一条日常消息');
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    act(() => useMessagesStore.getState().updateStreamingText('尚未完成的流式片段'));
+    expect(await screen.findByText('尚未完成的流式片段')).toBeVisible();
+    await act(async () => settleFirst());
+
+    expect(await screen.findByText(resultText)).toBeVisible();
+    expect(screen.queryByText('尚未完成的流式片段')).not.toBeInTheDocument();
+    expect(screen.queryByText(/发送失败.*前台传输断开/)).not.toBeInTheDocument();
+    expect(screen.getByRole('textbox')).toHaveValue('');
+    await submit('后续日常消息');
+    expect(await screen.findByText('后续消息处理成功。')).toBeVisible();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(durable.filter(row => row.role === 'user').map(row => row.content)).toEqual(['第一条日常消息', '后续日常消息']);
+
+    act(() => select(other));
+    expect(await screen.findByText(otherReply.content)).toBeVisible();
+    expect(screen.queryByText(resultText)).not.toBeInTheDocument();
+    act(() => select(session));
+    expect(await screen.findByText(resultText)).toBeVisible();
+    expect(screen.getAllByText('后续消息处理成功。')).toHaveLength(1);
+    expect(screen.queryByText(/发送失败.*前台传输断开/)).not.toBeInTheDocument();
+    expect(send).toHaveBeenCalledTimes(2);
   });
 
   it('does not clear a newer draft when delayed event subscription completes', async () => {
@@ -627,7 +768,7 @@ describe('ChatArea', () => {
     } finally { useMessagesStore.setState({ subscribeToAgentEvents: originalSubscribe }); }
   });
 
-  it.each(['daily', 'clarify', 'error'] as const)('keeps a project mention in daily or asks without dispatching (%s)', async (decision) => {
+  it.each(['daily', 'clarify', 'error'] as const)('sends a project mention in daily only after the route is known (%s)', async (decision) => {
     const user = userEvent.setup();
     const session = makeSession('daily-main', '日常');
     useWorkspacesStore.setState({ activeWorkspaceId: 'personal', workspaces: [
@@ -638,7 +779,7 @@ describe('ChatArea', () => {
     const resolve = vi.spyOn(workspaceCommands, 'resolveWorkspaceIntent');
     if (decision === 'error') resolve.mockRejectedValue(new Error('归属判断暂不可用'));
     else resolve.mockResolvedValue({ kind: decision });
-    const sent: { sessionId: string }[] = [];
+    const sent: Record<string, unknown>[] = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
       const { cmd, args } = JSON.parse(String(init?.body));
       if (cmd === 'send_message') {
@@ -649,22 +790,68 @@ describe('ChatArea', () => {
     });
     render(<ChatArea />);
     const text = '想到 Named Project 就有些紧张，先陪我聊聊';
+    await user.upload(screen.getByLabelText('选择文本附件'), new File(['daily snapshot'], 'daily.txt'));
+    await screen.findByText('daily.txt');
     await user.type(screen.getByRole('textbox'), text);
     await user.click(screen.getByRole('button', { name: '发送' }));
     await waitFor(() => expect(resolve).toHaveBeenCalledWith(session.id, text));
     if (decision !== 'daily') {
-      await screen.findByRole('button', { name: '留在日常' });
+      const daily = await screen.findByRole('button', { name: '在日常中发送' });
+      const project = screen.getByRole('button', { name: '发到 Named Project' });
       expect(sent).toHaveLength(0);
       expect(screen.getByRole('textbox')).toHaveValue(text);
-      expect(await screen.findByRole('alert')).toHaveTextContent('尚未发送');
-      expect(screen.getByRole('alert')).not.toHaveTextContent('未确认送达');
-      await user.click(screen.getByRole('button', { name: '留在日常' }));
-      await user.click(screen.getByRole('button', { name: '发送' }));
+      expect(screen.getByLabelText('待发送文本附件')).toHaveTextContent('daily.txt');
+      expect(daily.closest('[role="group"]')).toHaveTextContent('尚未发送');
+      expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+      act(() => { daily.click(); daily.click(); project.click(); });
     }
     await waitFor(() => expect(sent).toHaveLength(1));
-    expect(sent[0].sessionId).toBe(session.id);
+    expect(sent[0]).toMatchObject({ sessionId: session.id, content: text,
+      textAttachments: [{ name: 'daily.txt', text: 'daily snapshot' }] });
     expect(resolve).toHaveBeenCalledTimes(1);
     expect(useWorkspacesStore.getState().activeWorkspaceId).toBe('personal');
+  });
+
+  it.each(['return', 'text', 'attachment', 'workspace'] as const)('invalidates a pending route choice after a %s change', async (change) => {
+    const user = userEvent.setup();
+    const source = makeSession('daily-main', '日常');
+    const project = makeSession('project-main', 'Named Project');
+    useWorkspacesStore.setState({ activeWorkspaceId: 'personal', workspaces: [
+      { id: 'personal', name: '日常', kind: 'personal', activeSessionId: source.id, createdAt: 1, updatedAt: 1 },
+      { id: 'project', name: 'Named Project', kind: 'project', activeSessionId: project.id, createdAt: 1, updatedAt: 1 },
+    ] });
+    useSessionsStore.setState({ activeSession: source, activeSessionId: source.id, sessions: [source, project] });
+    vi.spyOn(workspaceCommands, 'resolveWorkspaceIntent').mockResolvedValue({ kind: 'clarify' });
+    const send = vi.spyOn(messageCommands, 'sendMessage');
+    render(<ChatArea />);
+    await user.upload(screen.getByLabelText('选择文本附件'), new File(['keep this'], 'draft.txt'));
+    await screen.findByText('draft.txt');
+    const input = screen.getByRole('textbox');
+    await user.type(input, '请看看 Named Project');
+    await user.click(screen.getByRole('button', { name: '发送' }));
+    await screen.findByRole('button', { name: '发到 Named Project' });
+
+    if (change === 'return') {
+      await user.click(screen.getByRole('button', { name: '返回编辑' }));
+      await waitFor(() => expect(input).toHaveFocus());
+      expect(input).toHaveValue('请看看 Named Project');
+      expect(screen.getByLabelText('待发送文本附件')).toHaveTextContent('draft.txt');
+    } else if (change === 'text') {
+      await user.type(input, '，改一下');
+      expect(screen.getByLabelText('待发送文本附件')).toHaveTextContent('draft.txt');
+    } else if (change === 'attachment') {
+      await user.click(screen.getByRole('button', { name: '移除附件 draft.txt' }));
+      expect(input).toHaveValue('请看看 Named Project');
+    } else {
+      act(() => {
+        useWorkspacesStore.setState({ activeWorkspaceId: 'project' });
+        useSessionsStore.setState({ activeSession: project, activeSessionId: project.id });
+      });
+      expect(useMessagesStore.getState().draftInputs[source.id]?.text).toBe('请看看 Named Project');
+    }
+
+    expect(screen.queryByRole('button', { name: '在日常中发送' })).not.toBeInTheDocument();
+    expect(send).not.toHaveBeenCalled();
   });
 
   it('discards a late ownership decision after the source draft changes', async () => {
@@ -689,8 +876,10 @@ describe('ChatArea', () => {
     expect(useWorkspacesStore.getState().activeWorkspaceId).toBe('personal');
   });
 
-  it.each([false, true])('routes prompt and files only to the exact bound project session, refusing target drift (%s)', async (drift) => {
-    vi.spyOn(workspaceCommands, 'resolveWorkspaceIntent').mockResolvedValue({ kind: 'project', projectId: 'project' });
+  it.each(['automatic', 'chosen', 'drift', 'unavailable'] as const)('routes prompt and files only to the exact bound project session (%s)', async (route) => {
+    const drift = route === 'drift';
+    const resolve = vi.spyOn(workspaceCommands, 'resolveWorkspaceIntent').mockResolvedValue(route === 'automatic'
+      ? { kind: 'project', projectId: 'project' } : { kind: 'clarify' });
     const user = userEvent.setup();
     const personalSession = makeSession('route-personal', '日常');
     const projectSession = makeSession('route-project', 'Named Project');
@@ -713,6 +902,7 @@ describe('ChatArea', () => {
       return new Response(JSON.stringify({ ok: true, data: [] }));
     });
     const open = vi.fn(async () => {
+      if (route === 'unavailable') return false;
       useSessionsStore.setState({ activeSessionId: drift ? 'wrong-session' : projectSession.id,
         activeSession: drift ? makeSession('wrong-session', 'Wrong') : projectSession });
       useWorkspacesStore.setState({ activeWorkspaceId: 'project' });
@@ -729,8 +919,20 @@ describe('ChatArea', () => {
       await screen.findByText('input.md');
       await user.type(screen.getByRole('textbox'), '请在 Named Project 检查附件');
       await user.click(screen.getByRole('button', { name: '发送' }));
-      await waitFor(() => expect(open).toHaveBeenCalledWith('project'));
-      if (drift) {
+      if (route !== 'automatic') {
+        const sendToProject = await screen.findByRole('button', { name: '发到 Named Project' });
+        expect(sent).toHaveLength(0);
+        await user.click(sendToProject);
+      }
+      await waitFor(() => expect(open).toHaveBeenCalledWith(...(route === 'automatic' ? ['project'] : ['project', projectSession.id])));
+      expect(resolve).toHaveBeenCalledTimes(1);
+      if (route === 'unavailable') {
+        expect(await screen.findByRole('alert')).toHaveTextContent('消息尚未发送');
+        expect(screen.getByRole('textbox')).toHaveValue('请在 Named Project 检查附件');
+        expect(screen.getByLabelText('待发送文本附件')).toHaveTextContent('input.md');
+        expect(sent).toHaveLength(0);
+        expect(useWorkspacesStore.getState().activeWorkspaceId).toBe('personal');
+      } else if (drift) {
         await waitFor(() => expect(screen.getByRole('button', { name: '发送' })).toBeDisabled());
         expect(sent).toEqual([]);
         expect(screen.queryByText('input.md')).not.toBeInTheDocument();
@@ -970,15 +1172,15 @@ describe('ChatArea', () => {
     }
   });
 
-  it('indexes a visible short turn across its hidden successful write without searching the hidden tool message', async () => {
+  it.each(['write_file', 'edit_file'])('delivers a successful %s from its receipt without prompting again', async (toolName) => {
     const session = makeSession('session-hidden-file-index', 'Demo');
     const common = { sessionId: session.id, createdAt: 2 };
     const taskRun = { id: 'indexed-delivery', goal: '继续', status: 'completed', plan: [], confirmationState: 'none', resumable: false, stepCount: 1, completedStepCount: 1 };
     const rows: Message[] = [
       { ...common, id: 'short-question', role: 'user', content: '继续' },
       { ...common, id: 'hidden-write', parentId: 'short-question', role: 'assistant', content: '',
-        toolCalls: [{ id: 'write', name: 'write_file', arguments: '{"path":"docs/清单.md"}' }],
-        toolResults: [{ callId: 'write', toolName: 'write_file', success: true, output: '仅回执内容' }],
+        toolCalls: [{ id: 'write', name: toolName, arguments: '{"path":"docs/清单.md"}' }],
+        toolResults: [{ callId: 'write', toolName, success: true, output: '仅回执内容' }],
         taskFacts: { goal: '继续', modifiedFiles: ['隐藏回执.txt'] } },
       { ...common, id: 'visible-result', parentId: 'hidden-write', role: 'assistant', content: '整理好了。', taskRun },
     ];
@@ -986,6 +1188,9 @@ describe('ChatArea', () => {
     useSessionsStore.setState({ activeSessionId: session.id, activeSession: session });
     const { container } = render(<ChatArea onOpenWorkbenchView={vi.fn()} />);
     const index = await screen.findByRole('button', { name: '定位第 1 条：继续 · 清单.md' });
+    const delivery = screen.getByRole('list', { name: '本次交付文件' });
+    expect(within(delivery).getByRole('button', { name: '在工作台中定位 docs/清单.md' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: /^(允许|允许一次|预览文档)$/ })).not.toBeInTheDocument();
     expect(container.querySelector('[data-conversation-message-id="hidden-write"]')).not.toBeInTheDocument();
     fireEvent.mouseEnter(index);
     expect(screen.getByRole('tooltip')).toHaveTextContent('继续 · 清单.md');
@@ -1097,15 +1302,19 @@ describe('ChatArea', () => {
     render(<ChatArea />);
 
     const olderReply = (await screen.findByText('Saved reply 0')).closest('.message-row') as HTMLElement;
-    const disclosure = within(olderReply).getByText('查看运行过程').parentElement as HTMLDetailsElement;
+    const trigger = within(olderReply).getByRole('button', { name: '查看运行过程' });
     await waitFor(() => expect(events.mock.calls.map(([, runId]) => runId))
       .toEqual(['run-8', 'run-7', 'run-6', 'run-5', 'run-4', 'run-3']));
-    disclosure.open = true;
-    fireEvent(disclosure, new Event('toggle', { bubbles: true }));
-    expect(await within(olderReply).findByText('读取文件 · 完成')).toBeVisible();
+    await userEvent.click(trigger);
+    const dialog = screen.getByRole('dialog', { name: '运行过程' });
+    expect(await within(dialog).findByText('读取文件 · 完成')).toBeVisible();
     expect(events).toHaveBeenLastCalledWith(session.id, 'run-0');
     expect(within(olderReply).getByText('Saved reply 0')).toBeVisible();
     expect(olderReply).not.toHaveTextContent(/private-argument|private-output/);
+    expect(dialog).not.toHaveTextContent(/private-argument|private-output/);
+    await userEvent.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: '运行过程' })).not.toBeInTheDocument();
+    await waitFor(() => expect(trigger).toHaveFocus());
   });
 
   it('does not render a stale message load after switching sessions', async () => {
@@ -1215,6 +1424,25 @@ describe('ChatArea', () => {
         toolResults: [{ callId: 'old-file-read', toolName: 'read_file', success: true, output: '旧文件内容' }] } : {}),
     }));
     const durable = transcriptFor(firstSession.id);
+    const pendingWrite: Message = {
+      id: 'weekly-report', sessionId: firstSession.id, role: 'assistant', content: '周报已整理好，等你确认写入。', createdAt: 2_001,
+      taskRun: { id: 'weekly-report', goal: '整理周报', status: 'awaiting_confirmation',
+        plan: [], confirmationState: 'pending', resumable: true, stepCount: 1, completedStepCount: 0 },
+      toolCalls: [{ id: 'write-weekly-report', name: 'write_file', arguments: '{"path":"docs/weekly.md","content":"本周已完成资料整理。"}' }],
+      toolResults: [{ callId: 'write-weekly-report', toolName: 'write_file', success: false,
+        output: 'Confirmation required', confirmationRequired: true, confirmationStatus: 'pending' }],
+    };
+    const completedWrite: Message = {
+      ...pendingWrite,
+      content: '周报已保存：[周报.md](angelbot-file:docs%2Fweekly.md)',
+      taskRun: { ...pendingWrite.taskRun!, status: 'completed', confirmationState: 'approved', resumable: false, completedStepCount: 1 },
+      toolResults: [{ callId: 'write-weekly-report', toolName: 'write_file', success: true,
+        output: 'Confirmation approved: file written', confirmationRequired: false, confirmationStatus: 'approved' }],
+    };
+    let finishApproval!: () => void;
+    const approvalPending = new Promise<void>((resolve) => { finishApproval = resolve; });
+    onTestFinished(() => { finishApproval(); });
+    const taskDispatches: { command: string; req: unknown }[] = [];
     let finishSecondLoad!: (messages: Message[]) => void;
     const secondLoad = new Promise<Message[]>((resolve) => { finishSecondLoad = resolve; });
     vi.mocked(messageCommands.getMessagePage).mockRestore();
@@ -1250,7 +1478,15 @@ describe('ChatArea', () => {
           payload: { type: 'ContentBlock', data: { index, iteration_id: 0,
             block: { kind, data: { call_id: 'old-file-read', tool_name: 'read_file', arguments: { path: 'docs/archive.md' }, success: true, output: 'receipt' } } } },
         }));
+      } else if (cmd === 'resolve_agent_confirmation') {
+        taskDispatches.push({ command: cmd, req: args.req });
+        await approvalPending;
+        durable[durable.indexOf(pendingWrite)] = completedWrite;
+        data = completedWrite.toolResults![0];
+      } else if (cmd === 'continue_agent_task') {
+        taskDispatches.push({ command: cmd, req: args.req });
       } else if (cmd === 'send_message') {
+        taskDispatches.push({ command: cmd, req: args.req });
         const { sessionId, clientMessageId, content } = args.req ?? args;
         data = { id: 'durable-reply', sessionId, role: 'assistant', content: '新回复已保存', createdAt: 2_003 };
         durable.push({ id: clientMessageId, sessionId, role: 'user', content, createdAt: 2_002 }, data as Message);
@@ -1262,7 +1498,7 @@ describe('ChatArea', () => {
     const scroller = container.querySelector<HTMLDivElement>('.messages')!;
     const composer = within(container.querySelector<HTMLElement>('.composer')!);
     const rows = () => container.querySelectorAll('[data-conversation-message-id]');
-    const row = (id: string) => container.querySelector(`[data-conversation-message-id="${id}"]`);
+    const row = (id: string) => container.querySelector<HTMLElement>(`[data-conversation-message-id="${id}"]`);
     const pageButton = (text: string) => within(scroller).getByText(text, { selector: 'button.conversation-page' });
     const latestButton = () => screen.getByLabelText('回到最底部', { selector: 'button' });
     await act(async () => {});
@@ -1287,33 +1523,66 @@ describe('ChatArea', () => {
     expect(row('session-1-1999')).toBeNull();
     expect(row('session-1-1')).toHaveTextContent('归档材料');
     expect(journalReads).toHaveLength(0);
-    const oldRow = within(row('session-1-1') as HTMLElement);
-    const journal = oldRow.getByText('查看运行过程').parentElement as HTMLDetailsElement;
-    fireEvent(journal, new Event('toggle'));
+    const oldRow = within(row('session-1-1')!);
+    const journal = oldRow.getByRole('button', { name: '查看运行过程' });
     await act(async () => {
-      journal.open = true;
-      fireEvent(journal, new Event('toggle'));
+      fireEvent.click(journal);
     });
-    expect(oldRow.getByRole('list', { name: '已记录的运行步骤' })).toHaveTextContent('读取文件 · 完成');
+    const journalDialog = within(screen.getByRole('dialog', { name: '运行过程' }));
+    expect(journalDialog.getByRole('list', { name: '已记录的运行步骤' })).toHaveTextContent('读取文件 · 完成');
     expect(journalReads).toEqual(['session-1-1']);
+    fireEvent.click(journalDialog.getByRole('button', { name: '关闭' }));
     expect(oldRow.getByRole('button', { name: '在工作台中定位 docs/archive.md' })).toBeVisible();
     await act(async () => { fireEvent.click(pageButton('加载较新消息')); });
     expect(rows()).toHaveLength(160);
     expect(reads.at(-1)).toEqual({ command: 'get_message_page', args: { sessionId: firstSession.id, newerId: 'session-1-79' }, count: 80 });
 
     expect(latestButton()).toBeVisible();
-    durable.push(desktopApprovalFixture().pending);
-    await act(async () => subscriptions.get(firstSession.id)?.({ type: 'MessageEnd', data: { message_id: 'desktop-turn' } }));
+    durable.push(pendingWrite);
+    await act(async () => subscriptions.get(firstSession.id)?.({ type: 'MessageEnd', data: { message_id: pendingWrite.id } }));
     const pendingApproval = composer.getByRole('button', { name: '查看待确认操作' });
     expect(reads.at(-1)).toEqual({ command: 'get_message_page', args: { sessionId: firstSession.id, afterId: 'session-1-1999' }, count: 1 });
-    expect(row('desktop-turn')).toBeNull();
+    expect(row(pendingWrite.id)).toBeNull();
     fireEvent.click(pendingApproval);
-    expect(row('desktop-turn')).toHaveTextContent('请核对输入框。');
+    const approvalRow = row(pendingWrite.id)!;
+    expect(approvalRow).toHaveTextContent('周报已整理好，等你确认写入。');
     act(() => { vi.advanceTimersToNextFrame(); });
-    expect(row('desktop-turn')).toHaveFocus();
+    expect(approvalRow).toHaveFocus();
     expect(row('session-1-1999')).toBeInTheDocument();
     expect(rows()).toHaveLength(80);
     expect(reads.filter(read => read.command === 'search_conversation_page')).toHaveLength(1);
+
+    const approval = within(approvalRow);
+    expect(approvalRow).toHaveTextContent('docs/weekly.md');
+    const previewButton = approval.getByRole('button', { name: '预览文档' });
+    fireEvent.click(previewButton);
+    const previewDialog = screen.getByRole('dialog', { name: 'docs/weekly.md' });
+    expect(approvalRow).not.toContainElement(previewDialog);
+    expect(within(previewDialog).getByRole('region', { name: '拟写入的正文' })).toHaveTextContent('本周已完成资料整理。');
+    fireEvent.click(within(previewDialog).getByRole('button', { name: '关闭预览' }));
+    expect(taskDispatches).toEqual([]);
+    expect(screen.getAllByRole('button', { name: '允许一次' })).toHaveLength(1);
+    await act(async () => { fireEvent.click(approval.getByRole('button', { name: '允许一次' })); });
+    expect(taskDispatches).toEqual([{ command: 'resolve_agent_confirmation', req: expect.objectContaining({
+      sessionId: firstSession.id, messageId: pendingWrite.id, callId: 'write-weekly-report', decision: 'approved',
+    }) }]);
+    expect(composer.getByRole('button', { name: '停止运行' })).toBeVisible();
+    await act(async () => { finishApproval(); });
+    const completedRow = within(row(completedWrite.id)!);
+    expect(completedRow.getByText('周报.md', { exact: true })).toBeVisible();
+    const deliveredFile = within(completedRow.getByRole('list', { name: '本次交付文件' }))
+      .getByRole('button', { name: '在工作台中定位 docs/weekly.md' });
+    expect(deliveredFile).toBeVisible();
+    const onLocateFile = vi.fn();
+    window.addEventListener('angelbot:locate-file', onLocateFile, { once: true });
+    onTestFinished(() => window.removeEventListener('angelbot:locate-file', onLocateFile));
+    fireEvent.click(deliveredFile);
+    expect(onLocateFile).toHaveBeenCalledTimes(1);
+    expect(onLocateFile).toHaveBeenCalledWith(expect.objectContaining({ detail: { path: 'docs/weekly.md' } }));
+    expect(screen.queryByRole('button', { name: '允许一次' })).not.toBeInTheDocument();
+    expect(composer.queryByRole('button', { name: '查看待确认操作' })).not.toBeInTheDocument();
+    expect(composer.queryByRole('button', { name: '停止运行' })).not.toBeInTheDocument();
+    expect(taskDispatches).toHaveLength(1);
 
     await findArchive();
     await act(async () => useSessionsStore.setState({ activeSessionId: secondSession.id, activeSession: secondSession }));
@@ -1346,9 +1615,7 @@ describe('ChatArea', () => {
     expect(row('new-during-browse')).toBeInTheDocument();
     expect(rows()).toHaveLength(80);
 
-    durable[durable.length - 2] = { ...durable.at(-2)!, content: '确认已结束', taskRun: undefined, toolCalls: undefined, toolResults: undefined };
-    await act(async () => subscriptions.get(firstSession.id)?.({ type: 'MessageEnd', data: { message_id: 'desktop-turn' } }));
-    expect(row('desktop-turn')).toHaveTextContent('确认已结束');
+    expect(row(completedWrite.id)).toHaveTextContent('周报已保存');
     const input = composer.getByRole('textbox', { name: '消息输入' });
     fireEvent.change(input, { target: { value: '正常发送' } });
     await act(async () => { fireEvent.keyDown(input, { key: 'Enter' }); });
@@ -1356,6 +1623,7 @@ describe('ChatArea', () => {
     expect(reads.at(-1)).toEqual({ command: 'get_message_page', args: { sessionId: firstSession.id, afterId: 'new-during-browse' }, count: 2 });
     expect(rows()).toHaveLength(80);
     expect(screen.getAllByText('正常发送')).toHaveLength(1);
+    expect(taskDispatches.map(({ command }) => command)).toEqual(['resolve_agent_confirmation', 'send_message']);
     expect(reads.filter(read => read.command === 'get_messages')).toHaveLength(0);
   }, 15_000);
 
@@ -1908,13 +2176,14 @@ describe('ChatArea', () => {
       const recovery = await screen.findByRole('region', { name: '任务恢复' });
       expect(within(recovery).getByText(/最近成功/)).toHaveTextContent('写入文件 · reports/summary.csv');
       expect(recovery).not.toHaveTextContent(/private draft|source file contents|reports\/unverified\.csv/);
+      const input = screen.getByRole('textbox', { name: '消息输入' });
+      await user.type(input, '保留这条草稿');
       await user.click(within(recovery).getByRole('button', { name: '检查模型连接' }));
-      expect(openSettings).toHaveBeenCalledWith(expect.objectContaining({ detail: 'api' }));
+      expect(openSettings).toHaveBeenCalledWith(expect.objectContaining({ detail: { page: 'api', connection: 'current' } }));
+      expect(input).toHaveValue('保留这条草稿');
       expect(invocations.some(({ cmd }) => cmd === 'send_message' || cmd === 'continue_agent_task')).toBe(false);
       await user.click(within(recovery).getByRole('button', { name: 'reports/summary.csv' }));
       expect(located).toHaveBeenCalledWith(expect.objectContaining({ detail: { path: 'reports/summary.csv' } }));
-      const input = screen.getByRole('textbox', { name: '消息输入' });
-      await user.type(input, '保留这条草稿');
       expect(within(recovery).queryByRole('button', { name: '用已有结果回答' })).not.toBeInTheDocument();
       await user.click(within(recovery).getByRole('button', { name: '继续任务' }));
       await screen.findByRole('group', { name: '运行控制' });
@@ -1983,6 +2252,153 @@ describe('ChatArea', () => {
     expect(await within(recovery).findByRole('button', { name: '检查模型连接' })).toBeEnabled();
     expect(calls.filter((cmd) => cmd === 'resolve_agent_confirmation')).toHaveLength(1);
     expect(calls).not.toContain('continue_agent_task');
+  });
+
+  it.each(['approved', 'rejected', 'unknown', 'later unknown', 'unverified', 'file edit', 'separate request'] as const)(
+    'only links the immediately approved write after a model failure (%s)', async (result) => {
+      const session = makeSession('approval-receipt', 'Recovery');
+      const request: Message = { id: 'request', sessionId: session.id, role: 'user', content: '先写清单，再核对明细。', createdAt: 1 };
+      const name = result === 'file edit' ? 'edit_file' : 'write_file';
+      const approved: Message = {
+        id: 'approved', sessionId: session.id, parentId: request.id, role: 'assistant', content: '', createdAt: 2,
+        taskRun: { id: 'approved', goal: request.content, status: 'continue_suggested', plan: [],
+          confirmationState: 'approved', resumable: true, stepCount: 1, completedStepCount: 1 },
+        toolCalls: [{ id: 'write', name, arguments: '{"path":"reports/first.csv","content":"internal content"}' }],
+        toolResults: [{ callId: 'write', toolName: name, success: result !== 'unknown',
+          output: result === 'unknown' ? 'Error: {"code":"RESULT_UNKNOWN"}' : '已写入',
+          confirmationStatus: result === 'rejected' ? 'rejected' : 'approved',
+          ...(result === 'unverified' ? { verification: { kind: 'file_exists', target: 'reports/first.csv',
+            declaredExistence: true, actualExistence: false, source: 'work_dir', matched: false } } : {}) }],
+      };
+      const failure: Message = {
+        id: 'failed', parentId: approved.id, sessionId: session.id, role: 'assistant', content: '模型请求未能完成。', createdAt: 4,
+        taskRun: { id: 'failed', goal: request.content, status: 'needs_attention', plan: [],
+          confirmationState: 'none', resumable: true, stepCount: 0, completedStepCount: 0 },
+        modelRequestFailed: true,
+        ...(result === 'later unknown' ? { toolResults: [{ callId: 'write', toolName: name, success: false,
+          output: 'Error: {"code":"RESULT_UNKNOWN"}' }] } : {}),
+      };
+      const laterRequest: Message[] = result === 'separate request'
+        ? [{ ...request, id: 'different-request', content: '改为核对别的文件。', createdAt: 3 }] : [];
+      vi.spyOn(messageCommands, 'getMessages').mockResolvedValue([request, approved, ...laterRequest, failure]);
+      useSessionsStore.setState({ activeSessionId: session.id, activeSession: session, sessions: [session] });
+      const locate = vi.fn();
+      window.addEventListener('angelbot:locate-file', locate);
+      try {
+        render(<ChatArea onToggleWorkbench={vi.fn()} />);
+        const recovery = await screen.findByRole('region', { name: '任务恢复' });
+        const label = '在工作台中定位 reports/first.csv';
+        if (result === 'approved') {
+          expect(recovery).toHaveTextContent('中断前已写入');
+          await userEvent.click(within(recovery).getByRole('button', { name: label }));
+          expect(locate).toHaveBeenCalledWith(expect.objectContaining({ detail: { path: 'reports/first.csv' } }));
+        } else {
+          expect(within(recovery).queryByRole('button', { name: label })).not.toBeInTheDocument();
+          expect(recovery).not.toHaveTextContent('reports/first.csv');
+        }
+        if (result === 'later unknown') expect(recovery).toHaveTextContent('结果待核对');
+        expect(recovery).not.toHaveTextContent('internal content');
+      } finally { window.removeEventListener('angelbot:locate-file', locate); }
+    },
+  );
+
+  it('uses the final receipt for recovery after reopening a conversation with a replayed unknown result', async () => {
+    const session = makeSession('reopened-result-recovery', 'Recovery');
+    const task: Message = {
+      id: 'interrupted-after-write', sessionId: session.id, role: 'assistant', createdAt: 1,
+      content: '模型在写入后中断。',
+      toolCalls: [{ id: 'write', name: 'write_file', arguments: '{"path":"summary.txt"}' }],
+      toolResults: [
+        { callId: 'write', toolName: 'write_file', success: false, confirmationStatus: 'approved',
+          output: 'Error: {"code":"RESULT_UNKNOWN"}' },
+        { callId: 'write', toolName: 'write_file', success: true, confirmationStatus: 'approved',
+          output: '已确认写入 summary.txt' },
+      ],
+      taskRun: { id: 'interrupted-after-write', goal: '写入清单', status: 'provider_unavailable',
+        plan: [], confirmationState: 'none', resumable: true, stepCount: 1, completedStepCount: 1 },
+    };
+    const completed: Message = {
+      id: 'recovered-result', sessionId: session.id, parentId: task.id, role: 'assistant',
+      content: '已核对清单。', createdAt: 2,
+    };
+    let saved = [task];
+    const continueTask = vi.fn();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const { cmd, args } = JSON.parse(String(init?.body));
+      if (cmd === 'continue_agent_task') {
+        continueTask(args.req);
+        saved = [task, completed];
+      }
+      const data = cmd === 'get_messages' ? saved : cmd === 'continue_agent_task' ? completed : [];
+      return new Response(JSON.stringify({ ok: true, data }));
+    });
+    useSessionsStore.setState({ sessions: [session], activeSessionId: session.id, activeSession: session });
+    const view = render(<ChatArea />);
+    await screen.findByRole('region', { name: '任务恢复' });
+    view.unmount();
+    render(<ChatArea />);
+    const recovery = await screen.findByRole('region', { name: '任务恢复' });
+    expect(recovery).toHaveTextContent('模型连接不可用');
+    expect(recovery).toHaveTextContent('最近成功 · 写入文件 · summary.txt');
+    expect(screen.queryByText('结果待核对')).not.toBeInTheDocument();
+    await userEvent.click(within(recovery).getByRole('button', { name: '继续任务' }));
+    expect(await screen.findByText(completed.content)).toBeInTheDocument();
+    expect(continueTask).toHaveBeenCalledTimes(1);
+    expect(continueTask).toHaveBeenCalledWith(expect.objectContaining({
+      sessionId: session.id, messageId: task.id,
+    }));
+    expect(screen.queryByRole('region', { name: '任务恢复' })).not.toBeInTheDocument();
+  });
+
+  it.each([false, true])('keeps the current task action reachable while reading history (result needs review: %s)', async (unknown) => {
+    const session = makeSession('recovery-navigation', 'Recovery');
+    const older = Array.from({ length: 100 }, (_, index): Message => ({
+      id: `recovery-history-${index}`, sessionId: session.id, role: 'user',
+      content: `历史消息 ${index}`, createdAt: index,
+    }));
+    const task: Message = {
+      id: 'recoverable-latest', sessionId: session.id, role: 'assistant', content: '模型暂时不可用。', createdAt: 101,
+      taskRun: { id: 'recoverable-latest', goal: '读取记录', status: 'provider_unavailable',
+        plan: [], confirmationState: 'none', resumable: true, stepCount: 2, completedStepCount: 1 },
+      ...(unknown ? {
+        toolCalls: [{ id: 'write', name: 'write_file', arguments: '{"path":"summary.txt"}' }],
+        toolResults: [{ callId: 'write', toolName: 'write_file', success: false,
+          output: 'Error: {"code":"RESULT_UNKNOWN"}' }],
+      } : {}),
+    };
+    const cardName = unknown ? '核对操作结果' : '任务恢复';
+    const openCard = unknown ? '查看待核对结果' : '查看任务恢复';
+    const onOpenWorkbenchView = vi.fn();
+    vi.spyOn(messageCommands, 'getMessages').mockResolvedValue([...older, task]);
+    const changeVisibility = vi.fn<(entries: Partial<IntersectionObserverEntry>[]) => void>();
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: typeof changeVisibility) { changeVisibility.mockImplementation(callback); }
+      observe() {}
+      disconnect() {}
+    });
+    useSessionsStore.setState({ sessions: [session], activeSessionId: session.id, activeSession: session });
+    try {
+      const view = render(<ChatArea onOpenWorkbenchView={onOpenWorkbenchView} />);
+      const recovery = await screen.findByRole('region', { name: cardName });
+      expect(screen.queryByRole('button', { name: openCard })).not.toBeInTheDocument();
+      act(() => changeVisibility([{ target: recovery, isIntersecting: false }]));
+      await userEvent.click(screen.getByRole('button', { name: openCard }));
+      expect(recovery).toHaveFocus();
+      act(() => changeVisibility([{ target: recovery, isIntersecting: true }]));
+      expect(screen.queryByRole('button', { name: openCard })).not.toBeInTheDocument();
+
+      view.rerender(<ChatArea onOpenWorkbenchView={onOpenWorkbenchView}
+        replyTarget={{ sessionId: session.id, workspaceId: 'project', messageId: older[1].id }} />);
+      await screen.findByText(older[1].content);
+      expect(screen.queryByRole('region', { name: cardName })).not.toBeInTheDocument();
+      await userEvent.click(screen.getByRole('button', { name: openCard }));
+      const restored = await screen.findByRole('region', { name: cardName });
+      expect(restored).toHaveFocus();
+      expect(within(restored).getByRole('button', { name: unknown ? '核对目标文件' : '继续任务' })).toBeEnabled();
+      expect(vi.mocked(fetch).mock.calls.some(([, init]) => /continue_agent_task|send_message/.test(String(init?.body)))).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it.each([
@@ -2059,6 +2475,15 @@ describe('ChatArea', () => {
 
   it('dispatches one queued follow-up per successful turn and preserves the rest after stopping', async () => {
     const session = makeSession('queue-session', 'Queue');
+    let saved: queueCommands.QueuedFollowUp[] = [];
+    vi.mocked(queueCommands.composerQueue).mockImplementation(async (sessionId, action) => {
+      expect(sessionId).toBe(session.id);
+      if (action.kind === 'add') saved.push({ id: action.id, text: action.text });
+      if (action.kind === 'claim') saved = saved.map((item) => item.id === action.id ? { ...item, unconfirmed: true } : item);
+      if (action.kind === 'edit') saved = saved.map((item) => item.id === action.id ? { ...item, text: action.text } : item);
+      if (action.kind === 'remove') saved = saved.filter(item => item.id !== action.id);
+      return structuredClone(saved);
+    });
     const sends: { text: string; complete: (response: Response) => void }[] = [];
     let finishInterrupt!: (response: Response) => void;
     const stopping = new Promise<Response>((resolve) => { finishInterrupt = resolve; });
@@ -2067,6 +2492,10 @@ describe('ChatArea', () => {
       const { cmd, args } = JSON.parse(String(init?.body));
       if (cmd === 'send_message') {
         expect(args.req.sessionId).toBe(session.id);
+        if (sends.length > 0) {
+          expect(saved[0]).toEqual({ id: args.req.clientMessageId, text: args.req.content, unconfirmed: true });
+          saved = saved.slice(1); // The committed user row consumes this exact ID.
+        }
         return new Promise<Response>((complete) => sends.push({ text: args.req.content, complete }));
       }
       if (cmd === 'interrupt_agent') {
@@ -2081,10 +2510,15 @@ describe('ChatArea', () => {
     const input = await screen.findByRole('textbox', { name: '消息输入' });
     await user.type(input, 'initial{Enter}');
     await screen.findByRole('group', { name: '运行控制' });
-    await user.type(input, 'first queued{Enter}second queued{Enter}retained draft');
+    await user.type(input, '配置联网搜索 tavily dummy-value{Enter}');
+    expect(await screen.findByText(/联网搜索凭据请在当前任务结束后直接发送/)).toBeInTheDocument();
+    expect(input).toHaveValue('配置联网搜索 tavily dummy-value');
+    expect(saved).toHaveLength(0);
+    await user.clear(input);
+    await user.type(input, 'first queued{Enter}second queued{Shift>}{Enter}{/Shift}keep this line{Enter}retained draft');
     const queue = screen.getByRole('region', { name: '待发送队列' });
     expect(within(queue).getByText('first queued')).toBeInTheDocument();
-    expect(within(queue).getByText('second queued')).toBeInTheDocument();
+    expect(within(queue).getByText('second queued keep this line')).toBeInTheDocument();
     expect(sends.map((item) => item.text)).toEqual(['initial']);
 
     const reply = (id: string) => new Response(JSON.stringify({
@@ -2104,17 +2538,49 @@ describe('ChatArea', () => {
     await user.type(input, '{Enter}');
     expect(sends).toHaveLength(2);
     expect(within(queue).queryByText('first queued')).not.toBeInTheDocument();
-    expect(within(queue).getByText('second queued')).toBeInTheDocument();
+    expect(within(queue).getByText('second queued keep this line')).toBeInTheDocument();
     expect(input).toHaveValue('retained draft');
     view.unmount();
+    useMessagesStore.setState({ queuedFollowUps: {} });
     render(<ChatArea />);
     expect(await screen.findByText('正在停止…')).toBeInTheDocument();
-    const restoredQueue = screen.getByRole('region', { name: '待发送队列' });
+    const restoredQueue = await screen.findByRole('region', { name: '待发送队列' });
     expect(within(restoredQueue).getByRole('button', { name: '发送下一条' })).toBeDisabled();
     await act(async () => finishInterrupt(new Response(JSON.stringify({ ok: true, data: null }))));
     expect(screen.queryByText('正在停止…')).not.toBeInTheDocument();
     expect(within(restoredQueue).getByRole('button', { name: '发送下一条' })).toBeEnabled();
     expect(screen.getByRole('textbox', { name: '消息输入' })).toHaveValue('retained draft');
+    await user.click(within(restoredQueue).getByRole('button', { name: '编辑第 1 条待发消息' }));
+    const editor = within(restoredQueue).getByRole('textbox', { name: '待发消息内容' });
+    expect(editor).toHaveValue('second queued\nkeep this line');
+    await user.type(editor, '{End} after reopen');
+    await user.click(within(restoredQueue).getByRole('button', { name: '保存' }));
+    expect(await within(restoredQueue).findByText('second queued keep this line after reopen')).toBeInTheDocument();
+    expect(saved[0].text).toBe('second queued\nkeep this line after reopen');
+    await user.click(within(restoredQueue).getByRole('button', { name: '编辑第 1 条待发消息' }));
+    const secondEdit = within(restoredQueue).getByRole('textbox', { name: '待发消息内容' });
+    await user.clear(secondEdit);
+    await user.type(secondEdit, '设置 Web Search exa dummy-value');
+    await user.click(within(restoredQueue).getByRole('button', { name: '保存' }));
+    expect(secondEdit).toHaveValue('设置 Web Search exa dummy-value');
+    expect(saved[0].text).toBe('second queued\nkeep this line after reopen');
+    await user.click(within(restoredQueue).getByRole('button', { name: '取消' }));
+    await user.click(within(restoredQueue).getByRole('button', { name: '移除第 1 条待发消息' }));
+    await waitFor(() => expect(screen.queryByRole('region', { name: '待发送队列' })).toBeNull());
+    expect(saved).toEqual([]);
+    expect(sends).toHaveLength(2);
+  });
+
+  it('restores an unconfirmed send without dispatching it again', async () => {
+    const session = makeSession('uncertain-send', 'Queue');
+    useSessionsStore.setState({ sessions: [session], activeSessionId: session.id, activeSession: session });
+    const queue = vi.mocked(queueCommands.composerQueue).mockResolvedValue([{ id: 'unsure', text: '整理账单', unconfirmed: true }]);
+    render(<ChatArea />);
+    const restored = await screen.findByRole('region', { name: '待发送队列' });
+    expect(restored).toHaveTextContent('送达待核对');
+    expect(within(restored).getByRole('button', { name: '发送下一条' })).toBeDisabled();
+    expect(queue.mock.calls.every(([,action]) => action.kind === 'read')).toBe(true);
+    expect(vi.mocked(fetch).mock.calls.some(([,init]) => JSON.parse(String(init?.body)).cmd === 'send_message')).toBe(false);
   });
 
   it('fences late pause responses across sessions and stopped foreground runs', async () => {
@@ -2337,7 +2803,7 @@ describe('ChatArea', () => {
 
   it.each([
     ['needs_attention', '有步骤失败'],
-    ['completed', '任务已完成 · 查看执行记录'],
+    ['completed', '任务已完成'],
   ] as const)('keeps the failed receipt available without misreporting task status: %s', async (status, summary) => {
     const user = userEvent.setup();
     const messages: Message[] = [{
@@ -2402,6 +2868,7 @@ describe('ChatArea', () => {
     await user.click(disclosure);
 
     expect(disclosure).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByRole('dialog', { name: '执行记录' })).toBeVisible();
     expect(screen.getByText('查询记忆')).toBeInTheDocument();
     expect(screen.getByText('写入文件')).toBeInTheDocument();
     expect(Boolean(screen.queryByText(/此操作未完成：检查工作目录/))).toBe(status === 'needs_attention');
@@ -2928,6 +3395,43 @@ describe('ChatArea', () => {
     expect(screen.queryByText('private goal must not render')).not.toBeInTheDocument();
     expect(screen.queryByText('private medical question')).not.toBeInTheDocument();
     expect(screen.queryByText('https://docs.example.com/private/path?token=secret-value')).not.toBeInTheDocument();
+  });
+
+  it('identifies a pending app launch by registered name and shows its path for duplicate names', async () => {
+    const appId = 'app-4cf38990-4f7d-4a28-baf4-2aa69cc842ba';
+    const executablePath = 'C:\\Preview\\Second\\notes.exe';
+    const launch = { id: 'launch-app', name: 'open_trusted_app', arguments: JSON.stringify({
+      app_id: appId, displayName: '模型填的名字', executablePath: 'C:/Forged/notes.exe',
+    }) };
+    const messages: Message[] = [{
+      id: 'msg-app-confirmation', sessionId: 'session-1', role: 'assistant', content: '需要确认打开应用。',
+      createdAt: Date.now(), toolCalls: [launch], toolResults: [{
+        callId: launch.id, toolName: launch.name, success: false, output: 'Confirmation required',
+        confirmationRequired: true, confirmationStatus: 'pending',
+      }],
+    }];
+    const calls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      const { cmd } = JSON.parse(String(init?.body ?? '{}'));
+      calls.push(cmd);
+      const data = cmd === 'get_desktop_trusted_apps' ? [
+        { id: 'other-notes', displayName: '便笺', executablePath: 'C:/Preview/First/notes.exe' },
+        { id: appId, displayName: '便笺', executablePath },
+      ] : messages;
+      return new Response(JSON.stringify({ ok: true, data }));
+    });
+    useSessionsStore.setState({ activeSessionId: 'session-1', activeSession: makeSession('session-1', 'Demo') });
+    useMessagesStore.setState({ messages });
+
+    const { rerender } = render(<ChatArea />);
+    const title = await screen.findByText('打开已信任应用：便笺');
+    const card = within(title.closest<HTMLElement>('.agent-run-text-confirmation')!);
+    expect(card.getByRole('region', { name: '已登记程序路径' })).toHaveTextContent(executablePath);
+    expect(card.queryByText(/模型填的名字|Forged/)).not.toBeInTheDocument();
+    const initialLookups = calls.filter((cmd) => cmd === 'get_desktop_trusted_apps').length;
+    expect(initialLookups).toBeGreaterThan(0);
+    rerender(<ChatArea />);
+    expect(calls.filter((cmd) => cmd === 'get_desktop_trusted_apps')).toHaveLength(initialLookups);
   });
 
   it('keeps task-run approvals actionable without an abstract run summary', async () => {
@@ -3728,6 +4232,7 @@ describe('ChatArea', () => {
     expect(screen.queryByText('forged-ref')).not.toBeInTheDocument();
     expect(screen.queryByText('Safe button')).not.toBeInTheDocument();
     expect(screen.queryByText(/FORGED_TARGET|RAW_IMAGE_CANARY|未命名窗口|未命名控件/)).not.toBeInTheDocument();
+    await userEvent.click(within(screen.getByRole('dialog', { name: '执行记录' })).getByRole('button', { name: '关闭' }));
     await userEvent.click(screen.getByRole('button', { name: `允许${label}一次` }));
     await waitFor(() => expect(approvedPreviewId).toBe('attested-invoke'));
   });

@@ -155,6 +155,13 @@
   white-space: nowrap;
 }
 
+.composer-queue-editor {
+  white-space: pre-wrap;
+  overflow: auto;
+  resize: vertical;
+  font: inherit;
+}
+
 .composer-steering-receipt {
   margin: 4px 0;
   padding: 4px 8px;
@@ -250,6 +257,41 @@
   font-size: var(--ui-size-caption);
   line-height: 1.5;
 }
+
+.workspace-route-choice {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--color-border-muted);
+  border-radius: var(--radius-control);
+  background: var(--ui-accent-soft);
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.workspace-route-choice__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.workspace-route-choice button {
+  min-height: 30px;
+  max-width: 100%;
+  padding: 3px 8px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background: var(--ui-surface);
+  color: var(--color-text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.workspace-route-choice button:disabled { opacity: .55; cursor: default; }
+.workspace-route-choice button:hover:not(:disabled) { border-color: var(--color-accent-border); }
+.workspace-route-choice button:focus-visible { outline: 2px solid var(--ui-focus); outline-offset: 2px; }
 
 .composer-file-chip button {
   flex-shrink: 0;
@@ -440,6 +482,25 @@
 .environment-panel-group:last-child {
   border-bottom: 0;
 }
+
+.environment-panel-heading-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ui-space-2);
+}
+
+.environment-panel-text-button {
+  border: 0;
+  padding: var(--ui-space-1);
+  background: transparent;
+  color: var(--ui-accent-text);
+  font: inherit;
+  font-size: var(--ui-size-caption);
+  cursor: pointer;
+}
+
+.environment-panel-group .environment-panel-status { padding: 0; }
 
 .environment-panel-label {
   color: var(--color-muted);

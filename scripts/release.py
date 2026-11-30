@@ -191,9 +191,39 @@ def write_updater_config(output: Path, public_key: str) -> None:
     output.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
+def link_windows_build() -> int:
+    if os.name != "nt":
+        return 0
+    release = ROOT / "src-tauri/target/release"
+    output = ROOT / "dist/windows"
+    # These links refer to the normal local release, including when the caller
+    # has built a separate target. Keep both names explicit about that distinction.
+    for name, target in (
+        ("AngelBot (default release).lnk", release / "angelbot.exe"),
+        ("Installers (default NSIS).lnk", release / "bundle/nsis"),
+    ):
+        link = output / name
+        if not target.exists():
+            link.unlink(missing_ok=True)
+            continue
+        output.mkdir(parents=True, exist_ok=True)
+        result = subprocess.run([
+            "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+            "$ErrorActionPreference = 'Stop'; "
+            "$link = (New-Object -ComObject WScript.Shell).CreateShortcut($env:BUILD_SHORTCUT); "
+            "$link.TargetPath = $env:BUILD_DESTINATION; "
+            "$link.WorkingDirectory = (Get-Location).Path; $link.Save()",
+        ], cwd=release, env={**os.environ, "BUILD_SHORTCUT": str(link), "BUILD_DESTINATION": str(target)})
+        if result.returncode:
+            return result.returncode
+        print(f"{link.relative_to(ROOT)} -> {target}")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="command", required=True)
+    subcommands.add_parser("link-windows-build", help="expose the normal local Windows release outputs in dist/windows")
 
     check_parser = subcommands.add_parser("check", help="validate release invariants")
     check_parser.add_argument("--tag", help="require this release tag to match the project version")
@@ -209,6 +239,9 @@ def main() -> int:
     )
     write_parser.add_argument("--output", type=Path, default=DEFAULT_RELEASE_CONFIG)
     args = parser.parse_args()
+
+    if args.command == "link-windows-build":
+        return link_windows_build()
 
     if args.command == "check":
         tag = current_tag() if args.current_tag else args.tag

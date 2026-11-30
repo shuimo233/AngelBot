@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -11,6 +11,7 @@ use std::time::Duration;
 
 const CONFIG_LIMIT: u64 = 4 * 1024 * 1024;
 const RECORD_LIMIT: usize = 256 * 1024;
+const TASK_RECEIPT_LIMIT: usize = 32;
 const REMOTE_KEYS: [&str; 4] = [
     "RemoteControlGetTaskEndpointUri",
     "RemoteControlReportStatusUri",
@@ -23,6 +24,29 @@ pub struct MaaRunResult {
     pub summary: String,
     pub output: String,
     pub exit_code: Option<i32>,
+    pub tasks: Option<MaaTaskResults>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaaTaskStatus {
+    Completed,
+    Failed,
+    Unconfirmed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MaaTaskReceipt {
+    pub task_id: i64,
+    pub chain: Option<String>,
+    pub status: MaaTaskStatus,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaaTaskResults {
+    pub items: Vec<MaaTaskReceipt>,
+    pub omitted: usize,
 }
 
 fn result(status: &'static str, summary: impl Into<String>) -> MaaRunResult {
@@ -31,6 +55,7 @@ fn result(status: &'static str, summary: impl Into<String>) -> MaaRunResult {
         summary: summary.into(),
         output: String::new(),
         exit_code: None,
+        tasks: None,
     }
 }
 
@@ -313,11 +338,19 @@ struct QueueEvidence {
     reported: bool,
     exited: bool,
     teardown_stop: bool,
-    starts: HashSet<i64>,
-    failed: HashSet<i64>,
+    stopped_early: bool,
+    starts: BTreeMap<i64, MaaTaskReceipt>,
     finished: Option<HashSet<i64>>,
     device: Option<String>,
     uncertain: bool,
+}
+
+fn task_chain(value: &Value) -> Option<&str> {
+    value["taskchain"].as_str().filter(|chain| {
+        !chain.is_empty()
+            && chain.len() <= 40
+            && chain.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    })
 }
 
 impl QueueEvidence {
@@ -333,13 +366,14 @@ impl QueueEvidence {
         }
         if kind == "TaskChainStopped" {
             let matching_finished = self.finished.as_ref().is_some_and(|ids| {
-                self.starts == *ids
-                    && !ids.is_empty()
+                self.matches_started(ids)
                     && value["taskid"].as_i64().is_some_and(|id| ids.contains(&id))
                     && self.device.as_deref() == value["uuid"].as_str()
             });
             if matching_finished {
                 self.teardown_stop = true;
+            } else if self.matching_task(value).is_some() {
+                self.stopped_early = true;
             } else {
                 self.uncertain = true;
             }
@@ -360,18 +394,37 @@ impl QueueEvidence {
                 .device
                 .as_deref()
                 .is_some_and(|existing| existing != device)
+                || self.starts.contains_key(&id)
             {
                 self.uncertain = true;
+                return;
             }
-            self.device = Some(device.to_string());
-            self.starts.insert(id);
+            self.device.get_or_insert_with(|| device.to_string());
+            self.starts.insert(
+                id,
+                MaaTaskReceipt {
+                    task_id: id,
+                    chain: task_chain(value).map(str::to_owned),
+                    status: MaaTaskStatus::Unconfirmed,
+                },
+            );
         }
-        if kind == "TaskChainError" {
-            if let Some(id) = value["taskid"].as_i64() {
-                self.failed.insert(id);
+        if matches!(kind, "TaskChainCompleted" | "TaskChainError") {
+            let status = if kind == "TaskChainCompleted" {
+                MaaTaskStatus::Completed
             } else {
+                MaaTaskStatus::Failed
+            };
+            let Some(id) = self.matching_task(value) else {
                 self.uncertain = true;
+                return;
+            };
+            let task = self.starts.get_mut(&id).unwrap();
+            if self.finished.is_some() || !matches!(task.status, MaaTaskStatus::Unconfirmed) {
+                self.uncertain = true;
+                return;
             }
+            task.status = status;
         }
         if kind == "AllTasksCompleted" {
             if self.finished.is_some() || self.device.as_deref() != value["uuid"].as_str() {
@@ -386,23 +439,70 @@ impl QueueEvidence {
         }
     }
 
+    fn matching_task(&self, value: &Value) -> Option<i64> {
+        let id = value["taskid"].as_i64()?;
+        let task = self.starts.get(&id)?;
+        (self.device.as_deref() == value["uuid"].as_str()
+            && task.chain.as_deref() == task_chain(value))
+        .then_some(id)
+    }
+
+    fn matches_started(&self, ids: &HashSet<i64>) -> bool {
+        !ids.is_empty()
+            && self.starts.len() == ids.len()
+            && self.starts.keys().all(|id| ids.contains(id))
+    }
+
+    fn is_uncertain(&self) -> bool {
+        self.uncertain || self.stopped_early
+    }
+
     fn complete(&self) -> bool {
-        !self.uncertain
+        !self.is_uncertain()
             && ((self.reported && !self.teardown_stop) || self.exited)
-            && !self.starts.is_empty()
-            && self.finished.as_ref().is_some_and(|finished| {
-                !finished.is_empty() && self.starts == *finished && self.failed.is_subset(finished)
-            })
+            && self
+                .finished
+                .as_ref()
+                .is_some_and(|ids| self.matches_started(ids))
+    }
+
+    fn recorded_tasks(&self) -> Option<MaaTaskResults> {
+        if self.uncertain || self.starts.is_empty() {
+            return None;
+        }
+        let items: Vec<_> = self
+            .starts
+            .values()
+            .filter(|task| task.status != MaaTaskStatus::Completed)
+            .chain(
+                self.starts
+                    .values()
+                    .filter(|task| task.status == MaaTaskStatus::Completed),
+            )
+            .take(TASK_RECEIPT_LIMIT)
+            .cloned()
+            .collect();
+        Some(MaaTaskResults {
+            omitted: self.starts.len() - items.len(),
+            items,
+        })
     }
 
     fn outcome(&self) -> MaaRunResult {
         if !self.complete() {
-            return result(
+            let mut outcome = result(
                 "attention_required",
                 "MAA 执行结果未知，已暂停自动重试；请先检查任务实际状态",
             );
+            outcome.tasks = self.recorded_tasks();
+            return outcome;
         }
-        let mut outcome = if self.failed.is_empty() {
+        let failed = self
+            .starts
+            .values()
+            .filter(|task| task.status == MaaTaskStatus::Failed)
+            .count();
+        let mut outcome = if failed == 0 {
             result(
                 "completed",
                 "MAA 当前队列已结束；这不代表所有游戏目标都已完成",
@@ -414,8 +514,9 @@ impl QueueEvidence {
             "开始 {} 个任务；队列结束 {} 个任务；失败 {} 个任务。",
             self.starts.len(),
             self.finished.as_ref().map_or(0, HashSet::len),
-            self.failed.len()
+            failed
         );
+        outcome.tasks = self.recorded_tasks();
         outcome
     }
 
@@ -425,10 +526,10 @@ impl QueueEvidence {
         cancellation_observed: bool,
         owned_started: bool,
     ) -> MaaRunResult {
-        result(
+        let mut outcome = result(
             // A started interactive MAA can have user-triggered work which
             // has not flushed to logs. Absence of callbacks proves no safety.
-            if self.delivered || self.uncertain || (cancellation_observed && owned_started) {
+            if self.delivered || self.is_uncertain() || (cancellation_observed && owned_started) {
                 "attention_required"
             } else if cancellation_observed {
                 "cancelled"
@@ -436,7 +537,9 @@ impl QueueEvidence {
                 "failed"
             },
             error,
-        )
+        );
+        outcome.tasks = self.recorded_tasks();
+        outcome
     }
 }
 
@@ -1204,7 +1307,7 @@ mod native {
                 }
                 gui.drain(&mut evidence, true)?;
                 core.drain(&mut evidence, false)?;
-                if evidence.uncertain {
+                if evidence.is_uncertain() {
                     return Err("MAA 队列被停止或证据不完整，结果需要检查".into());
                 }
                 if evidence.complete() {
@@ -1246,7 +1349,7 @@ mod native {
                     &mut |current| {
                         gui.drain(current, true)?;
                         core.drain(current, false)?;
-                        if current.uncertain {
+                        if current.is_uncertain() {
                             return Err("派发前发现手动任务或日志证据缺失，未重复派发".into());
                         }
                         if current.ready
@@ -1310,6 +1413,9 @@ mod native {
         }) {
             Ok(()) => {}
             Err(error) => outcome = result("attention_required", error),
+        }
+        if outcome.status == "attention_required" && outcome.tasks.is_none() {
+            outcome.tasks = evidence.recorded_tasks();
         }
         outcome
     }
@@ -1659,6 +1765,97 @@ mod tests {
             ..Default::default()
         };
         assert!(!report_only.complete());
+    }
+
+    #[test]
+    fn task_receipts_use_matching_core_outcomes_not_the_queue_finished_ids() {
+        let mut evidence = QueueEvidence {
+            delivered: true,
+            reported: true,
+            ..Default::default()
+        };
+        let mut parser = LogParser::default();
+        for (kind, body) in [
+            (
+                "TaskChainStart",
+                json!({"taskid":1,"taskchain":"Fight","uuid":"device"}),
+            ),
+            (
+                "SubTaskError",
+                json!({"taskid":1,"taskchain":"Fight","uuid":"device"}),
+            ),
+            (
+                "TaskChainCompleted",
+                json!({"taskid":1,"taskchain":"Fight","uuid":"device"}),
+            ),
+            (
+                "TaskChainStart",
+                json!({"taskid":2,"taskchain":"Mall","uuid":"device"}),
+            ),
+            (
+                "TaskChainError",
+                json!({"taskid":2,"taskchain":"Mall","uuid":"device"}),
+            ),
+            (
+                "TaskChainStart",
+                json!({"taskid":3,"taskchain":"Award","uuid":"device"}),
+            ),
+            (
+                "AllTasksCompleted",
+                json!({"finished_tasks":[1,2,3],"uuid":"device"}),
+            ),
+        ] {
+            parser.feed(&record(kind, body), &mut evidence, false);
+        }
+        let result = evidence.outcome();
+        assert_eq!(result.status, "failed");
+        let tasks = result.tasks.unwrap();
+        assert_eq!(tasks.omitted, 0);
+        assert_eq!(
+            tasks
+                .items
+                .iter()
+                .map(|task| (task.chain.as_deref().unwrap(), task.status))
+                .collect::<Vec<_>>(),
+            [
+                ("Mall", MaaTaskStatus::Failed),
+                ("Award", MaaTaskStatus::Unconfirmed),
+                ("Fight", MaaTaskStatus::Completed),
+            ]
+        );
+        evidence.callback(
+            "TaskChainCompleted",
+            &json!({"taskid":3,"taskchain":"Award","uuid":"different-device"}),
+        );
+        let result = evidence.outcome();
+        assert_eq!(result.status, "attention_required");
+        assert!(result.tasks.is_none());
+    }
+
+    #[test]
+    fn stopped_queue_retains_attributable_tasks_and_prioritizes_unconfirmed_items() {
+        let mut evidence = QueueEvidence {
+            delivered: true,
+            ..Default::default()
+        };
+        for id in 1..=TASK_RECEIPT_LIMIT {
+            let task = json!({"taskid":id,"taskchain":"Fight","uuid":"device"});
+            evidence.callback("TaskChainStart", &task);
+            evidence.callback("TaskChainCompleted", &task);
+        }
+        let last = json!({"taskid":TASK_RECEIPT_LIMIT + 1,"taskchain":"Infrast","uuid":"device"});
+        evidence.callback("TaskChainStart", &last);
+        evidence.callback("TaskChainStopped", &last);
+        let result = evidence.interrupted("stopped queue".into(), true, true);
+        assert_eq!(result.status, "attention_required");
+        let tasks = result.tasks.unwrap();
+        assert_eq!(tasks.items.len(), TASK_RECEIPT_LIMIT);
+        assert_eq!(tasks.omitted, 1);
+        assert_eq!(tasks.items[0].chain.as_deref(), Some("Infrast"));
+        assert_eq!(tasks.items[0].status, MaaTaskStatus::Unconfirmed);
+        assert!(tasks.items[1..]
+            .iter()
+            .all(|task| task.status == MaaTaskStatus::Completed));
     }
 
     #[test]

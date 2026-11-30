@@ -26,6 +26,8 @@ mod desktop_e2e;
 pub(crate) struct ForegroundModelRequest<'a> {
     pub session_id: &'a str,
     pub requested_thinking_effort: Option<&'a str>,
+    pub model_override: Option<&'a str>,
+    pub fast_mode: Option<bool>,
     pub now: i64,
 }
 
@@ -89,6 +91,7 @@ impl ResolvedForegroundModel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ModelResolutionError {
     InvalidConfiguration,
+    InvalidModelSelection,
     MissingCredentials,
     CredentialStoreUnavailable,
     InvalidThinkingSettings,
@@ -100,6 +103,7 @@ impl std::fmt::Display for ModelResolutionError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let message = match self {
             Self::InvalidConfiguration => "LLM provider configuration is invalid",
+            Self::InvalidModelSelection => "LLM model selection is invalid",
             Self::MissingCredentials => "LLM provider credentials are not configured",
             Self::CredentialStoreUnavailable => "LLM provider credentials are unavailable",
             Self::InvalidThinkingSettings => "LLM reasoning settings are invalid",
@@ -118,6 +122,7 @@ impl ModelResolutionError {
     pub(crate) fn provider_unavailable_message(self) -> Option<&'static str> {
         Some(match self {
             Self::InvalidConfiguration => "模型配置无法读取或不完整。请在“模型设置”中检查服务商和模型后发送新消息；不会自动重试已有操作。",
+            Self::InvalidModelSelection => "所选模型无效。请选择当前连接中的模型后重新发送。",
             Self::MissingCredentials => "尚未配置模型凭据。请在“模型设置”中填写 API Key 或连接 ChatGPT 套餐后发送新消息；不会自动重试已有操作。",
             Self::CredentialStoreUnavailable => "无法读取已保存的模型凭据。请在“模型设置”中检查连接后发送新消息；不会自动重试已有操作。",
             Self::InvalidThinkingSettings => "当前模型的思考设置不可用。请在“模型设置”中检查模型与思考设置后发送新消息；不会自动重试已有操作。",
@@ -171,7 +176,7 @@ impl<'a> ForegroundModelFactory<'a> {
             ));
         }
 
-        let config = self.resolve_config()?;
+        let config = apply_model_override(self.resolve_config()?, request.model_override)?;
         validate_provider_identity(&config)?;
 
         // Preserve the existing foreground ordering: bind the resolved model
@@ -199,12 +204,13 @@ impl<'a> ForegroundModelFactory<'a> {
                 self.app,
                 request.session_id,
                 &execution_permission,
+                request.fast_mode,
             )
         } else {
             if append {
                 invalidate_foreground_websocket_for_app(self.app, request.session_id);
             }
-            create_foreground_provider_for_app(&config, self.app)
+            create_foreground_provider_for_app(&config, self.app, request.fast_mode)
         }
         .map_err(|_| classify_provider_configuration(&config))?;
 
@@ -226,12 +232,12 @@ impl<'a> ForegroundModelFactory<'a> {
         if let Some(model) = desktop_e2e::prepare()? {
             return Ok(model.with_usage_tracking(tracker, request.session_id));
         }
-        let config = self.resolve_config()?;
+        let config = apply_model_override(self.resolve_config()?, request.model_override)?;
         validate_provider_identity(&config)?;
         let thinking_settings =
             resolve_thinking_settings(&config, request.requested_thinking_effort)
                 .map_err(|_| ModelResolutionError::InvalidThinkingSettings)?;
-        let provider = create_foreground_provider_for_app(&config, self.app)
+        let provider = create_foreground_provider_for_app(&config, self.app, request.fast_mode)
             .map_err(|_| classify_provider_configuration(&config))?;
         Ok(resolved_model(config, provider, thinking_settings)
             .with_usage_tracking(tracker, request.session_id))
@@ -240,6 +246,22 @@ impl<'a> ForegroundModelFactory<'a> {
     fn resolve_config(&self) -> Result<ProviderConfig, ModelResolutionError> {
         resolve_model_config(self.app)
     }
+}
+
+pub(crate) fn apply_model_override(
+    mut config: ProviderConfig,
+    model: Option<&str>,
+) -> Result<ProviderConfig, ModelResolutionError> {
+    if let Some(model) = model.map(str::trim) {
+        if model.is_empty()
+            || model.len() > 200
+            || model.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(ModelResolutionError::InvalidModelSelection);
+        }
+        config.model = model.to_owned();
+    }
+    Ok(config)
 }
 
 fn resolved_model(
@@ -268,15 +290,18 @@ fn model_identity(config: &ProviderConfig) -> ForegroundModelIdentity {
 pub(crate) fn resolve_model_config(
     app: Option<&AppHandle>,
 ) -> Result<ProviderConfig, ModelResolutionError> {
-    crate::commands::api_config::load_config_from_file_checked()
+    let _config_guard = crate::commands::api_config::lock_model_config()
         .map_err(|_| ModelResolutionError::InvalidConfiguration)?;
-    let file_config = crate::commands::api_config::load_api_config_internal();
-    let credentials =
-        if requires_keychain_api_credentials(&file_config, crate::manual_desktop_acceptance())? {
-            read_credentials_safely(app)
-        } else {
-            Ok(None)
-        };
+    let snapshot = crate::commands::api_config::ModelConfigSnapshot::load()
+        .map_err(|_| ModelResolutionError::InvalidConfiguration)?;
+    let file_config = snapshot.effective();
+    let use_keychain =
+        requires_keychain_api_credentials(&file_config, crate::manual_desktop_acceptance())?;
+    let credentials = if let (true, Some(config), Some(app)) = (use_keychain, &file_config, app) {
+        snapshot.credentials(config, app).map(Some).map_err(|_| ())
+    } else {
+        Ok(None)
+    };
     resolve_config_from_sources(file_config, credentials)
 }
 
@@ -293,9 +318,9 @@ fn requires_keychain_api_credentials(
     {
         return Err(ModelResolutionError::InvalidConfiguration);
     }
-    Ok(!config
-        .as_ref()
-        .is_some_and(|value| value.auth_mode != ModelAuthMode::ApiKey))
+    Ok(config.as_ref().map_or(true, |value| {
+        value.requires_api_key() && value.api_key.is_empty()
+    }))
 }
 
 /// Resolve the same source precedence used by the previous message command.
@@ -306,8 +331,10 @@ pub(crate) fn resolve_config_from_sources(
     credentials: Result<Option<ApiCredentials>, ()>,
 ) -> Result<ProviderConfig, ModelResolutionError> {
     if let Some(mut config) = file_config {
-        if config.auth_mode == ModelAuthMode::ApiKey && config.api_key.is_empty() {
-            if let Ok(Some(creds)) = credentials {
+        if config.requires_api_key() && config.api_key.is_empty() {
+            if let Some(creds) =
+                credentials.map_err(|_| ModelResolutionError::CredentialStoreUnavailable)?
+            {
                 if !creds.api_key.is_empty()
                     && (config.provider.is_empty()
                         || creds.provider.is_empty()
@@ -341,17 +368,6 @@ pub(crate) fn resolve_config_from_sources(
         Ok(Some(_)) => Err(ModelResolutionError::MissingCredentials),
         Ok(None) => Err(ModelResolutionError::MissingCredentials),
         Err(()) => Err(ModelResolutionError::CredentialStoreUnavailable),
-    }
-}
-
-fn read_credentials_safely(app: Option<&AppHandle>) -> Result<Option<ApiCredentials>, ()> {
-    let Some(app) = app else {
-        return Ok(None);
-    };
-    match crate::keychain::read_credentials(app) {
-        Ok(credentials) if !credentials.api_key.is_empty() => Ok(Some(credentials)),
-        Ok(_) => Ok(None),
-        Err(_) => Err(()),
     }
 }
 
@@ -518,6 +534,32 @@ mod tests {
     }
 
     #[test]
+    fn model_override_stays_on_the_bound_connection_and_validates_the_new_model() {
+        let mut original = config("openai", "gpt-6-luna", "synthetic");
+        original.protocol = Some(crate::llm::ModelProtocol::OpenaiResponses);
+        original.base_url = "https://api.openai.com/v1".into();
+        original.credential_ref = Some("fixture".into());
+        let selected = apply_model_override(original.clone(), Some("gpt-6.2-sol")).unwrap();
+        assert_eq!(selected.profile_identity(), original.profile_identity());
+        assert_eq!(
+            selected.credential_identity(),
+            original.credential_identity()
+        );
+        assert_eq!(selected.api_key, original.api_key);
+        assert_eq!(selected.model, "gpt-6.2-sol");
+        assert_eq!(original.model, "gpt-6-luna");
+        assert!(crate::llm::fast_mode_supported(&selected));
+        assert_eq!(
+            apply_model_override(original.clone(), None).unwrap().model,
+            original.model
+        );
+        assert!(matches!(
+            apply_model_override(original, Some("not a model id")),
+            Err(ModelResolutionError::InvalidModelSelection)
+        ));
+    }
+
+    #[test]
     fn configured_provider_wins_and_keychain_fills_empty_fields() {
         assert!(requires_keychain_api_credentials(&None, false).unwrap());
         assert!(matches!(
@@ -560,6 +602,22 @@ mod tests {
         assert_eq!(resolved.provider, "deepseek");
         assert_eq!(resolved.model, "deepseek-v4-pro");
         assert_eq!(resolved.api_key, "file-key");
+    }
+
+    #[test]
+    fn unavailable_credentials_are_distinct_from_an_empty_store_in_runtime() {
+        let selected = config("openai", "fixture", "");
+        assert!(matches!(
+            resolve_config_from_sources(Some(selected.clone()), Err(())),
+            Err(ModelResolutionError::CredentialStoreUnavailable)
+        ));
+        assert!(resolve_config_from_sources(Some(selected), Ok(None))
+            .unwrap()
+            .api_key
+            .is_empty());
+        let environment = config("openai", "fixture", "synthetic-env-key");
+        assert!(!requires_keychain_api_credentials(&Some(environment.clone()), false).unwrap());
+        assert!(resolve_config_from_sources(Some(environment), Err(())).is_ok());
     }
 
     #[test]

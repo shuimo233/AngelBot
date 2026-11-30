@@ -41,33 +41,41 @@ export function WorkspaceFileLink({ path, children }: { path: string; children: 
 }
 
 /** One rendering contract for both live segments and persisted messages. */
-export function MessageMarkdown({ content, filePreview = false, deliveredFiles }: {
-  content: string; filePreview?: boolean; deliveredFiles?: readonly { path: string }[];
+export function MessageMarkdown({ content, filePreview = false, allowWorkspaceLinks = true, deliveredFiles }: {
+  content: string; filePreview?: boolean; allowWorkspaceLinks?: boolean; deliveredFiles?: readonly { path: string }[];
 }) {
   return (
     <ReactMarkdown
       remarkPlugins={[remarkGfm]}
       urlTransform={(url) => workspaceFilePathFromHref(url) ? url : defaultUrlTransform(url)}
       components={{
-        code({ className, children, ...props }) {
-          const match = /language-(\w+)/.exec(className || '');
-          const code = String(children).replace(/\n$/, '');
-          return match && !filePreview ? (
-            <SyntaxHighlighter style={vscDarkPlus} language={match[1]} PreTag="div">{code}</SyntaxHighlighter>
-          ) : <code className={className} {...props}>{children}</code>;
+        pre({ node, children }) {
+          const code = node?.children[0];
+          if (!filePreview && code?.type === 'element' && code.tagName === 'code') {
+            const classes = code.properties.className;
+            const language = Array.isArray(classes) && classes.map(String).find(name => name.startsWith('language-'));
+            const source = code.children[0];
+            if (language && source?.type === 'text') {
+              return <SyntaxHighlighter style={vscDarkPlus} language={language.slice(9)}
+                customStyle={{ margin: undefined, fontSize: '.96em' }}>{source.value.replace(/\n$/, '')}</SyntaxHighlighter>;
+            }
+          }
+          return <pre>{children}</pre>;
+        },
+        table({ children }) {
+          return <div className={filePreview ? 'file-preview-table' : 'message-table'} role="region" aria-label="表格" tabIndex={0}>
+            <table>{children}</table>
+          </div>;
         },
         a({ href, children, ...props }) {
           const path = workspaceFilePathFromHref(href);
           if (!path) return filePreview ? <span>{children}</span> : <a href={href} {...props}>{children}</a>;
-          if (deliveredFiles?.some(file => file.path === path)) return <span>{children}</span>;
+          if (!allowWorkspaceLinks || deliveredFiles?.some(file => file.path === path)) return <span>{children}</span>;
           return <WorkspaceFileLink path={path}>{children}</WorkspaceFileLink>;
         },
         ...(filePreview && {
           // Opening a local document preview must not fetch embedded resources.
           img({ alt }) { return <span>{alt ? `图片：${alt}` : '图片'}</span>; },
-          table({ children }) {
-            return <div className="file-preview-table" role="region" aria-label="表格" tabIndex={0}><table>{children}</table></div>;
-          },
         }),
       }}
     >

@@ -65,30 +65,6 @@
   line-height: 1.4;
 }
 
-.persona-presets {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.persona-preset-btn {
-  padding: 5px 12px;
-  font-size: 12px;
-  border: 1px solid var(--color-border);
-  background: transparent;
-  border-radius: 16px;
-  cursor: pointer;
-  color: var(--color-text-secondary);
-  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
-  font-family: inherit;
-}
-
-.persona-preset-btn:hover {
-  border-color: var(--color-accent);
-  color: var(--color-accent);
-  background: var(--color-accent-subtle);
-}
-
 .persona-trait-selector {
   display: flex;
   flex-wrap: wrap;

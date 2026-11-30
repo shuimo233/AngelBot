@@ -437,7 +437,7 @@ pub(crate) fn register(
 ) {
     registry.register(
         Tool::new("list_automations",
-            "只读查询当前工作区的自动化、一次性提醒及脱敏运行回执，包括已触发、已暂停、失败和未发送的结果。可按标题字面包含筛选；最多100项，truncated=true时缩小query。maaConfig仅是已保存绑定参数，不证明当前授权或程序可用；appDisplayName为空时不得编造名称。未知结果不自动重试，running回执不证明进程存活，completed按执行方式解释，不证明通知已送达或游戏成功。",
+            "只读查询当前工作区的自动化、一次性提醒及脱敏运行回执，包括已触发、已暂停、失败和未发送的结果。可按标题字面包含筛选；最多100项，truncated=true时缩小query。maaConfig仅是已保存绑定参数，不证明当前授权或程序可用；appDisplayName为空时不得编造名称。MAA 的 latestRun.maaTasks 记录已观察到的任务链结果，若有未确认项则指出，omitted 表示超出记录上限的项数。未知结果不自动重试，running回执不证明进程存活，completed按执行方式解释，不证明通知已送达或游戏成功。",
             serde_json::json!({"type":"object","additionalProperties":false,
                 "properties":{"query":{"type":"string","maxLength":120,"description":"可选：自动化标题的字面包含查询，不是通配符"}}}),
         ).with_category(ToolCategory::Extension)

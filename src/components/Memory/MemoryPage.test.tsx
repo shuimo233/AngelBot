@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { expect, it, vi } from 'vitest';
 import { MemoryPage } from './MemoryPage';
@@ -32,12 +32,31 @@ it('does not show a first-use guide for a pending or failed read', async () => {
   expect(screen.queryByText('还没有可显示的长期记忆')).not.toBeInTheDocument();
 });
 
-it('opens the exact memory even when two entries have the same wording', async () => {
-  vi.mocked(getMemories).mockResolvedValue([base, { ...base, id: 'other-pref', scope: 'project' }]);
+it('distinguishes identical entries by scope and source and opens the exact record', async () => {
+  vi.mocked(getMemories).mockResolvedValue([base, { ...base, id: 'other-pref', scope: 'project', source: 'agent' }]);
   const user = userEvent.setup();
   render(<MemoryPage />);
-  const actions = await screen.findAllByRole('button', { name: '查看与更正' });
-  await user.click(actions[1]);
+  const [global, project] = await screen.findAllByRole('article');
+  expect(within(global).getByText('所有对话')).toBeVisible();
+  expect(within(global).getByText('用户记录')).toBeVisible();
+  expect(within(project).getByText('范围未绑定 project')).toBeVisible();
+  expect(within(project).getByText('助手记录')).toBeVisible();
+  await user.click(within(project).getByRole('button', { name: '查看与更正' }));
   expect(screen.getByText('other-pref')).toBeInTheDocument();
   expect(screen.getByRole('button', { name: '返回记忆概览' })).toHaveFocus();
+});
+
+it('preserves legacy scope and source markers and shows when either was not recorded', async () => {
+  vi.mocked(getMemories).mockResolvedValue([
+    { ...base, id: 'learned', scope: 'personal', source: 'evolution_review' },
+    { ...base, id: 'legacy', scope: '', source: 'legacy_import' },
+    { ...base, id: 'missing', source: '' },
+  ]);
+  render(<MemoryPage />);
+  const [learned, legacy, missing] = await screen.findAllByRole('article');
+  expect(within(learned).getByText('范围未绑定 personal')).toBeVisible();
+  expect(within(learned).getByText('助手学习建议')).toBeVisible();
+  expect(within(legacy).getByText('范围未记录')).toBeVisible();
+  expect(within(legacy).getByText('来源 legacy_import')).toBeVisible();
+  expect(within(missing).getByText('来源未记录')).toBeVisible();
 });

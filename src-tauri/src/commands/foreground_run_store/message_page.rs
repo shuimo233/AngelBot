@@ -3,7 +3,7 @@
 use super::{read_projected_message, session_leaf_id, Message};
 use crate::commands::foreground_history::{
     hydrate_paged_agent_steps, hydrate_task_facts_from_db, hydrate_task_runs_from_db,
-    summarize_task_run,
+    summarize_legacy_task_run,
 };
 use crate::AppState;
 use rusqlite::{params, Connection, OptionalExtension, Rows};
@@ -263,7 +263,7 @@ fn hydrate_older_goal(
         .map_err(|error| error.to_string())?;
     if let Some(goal) = goal {
         for message in leading.iter_mut().filter(|message| needs_goal(message)) {
-            message.task_run = summarize_task_run(message, goal.clone());
+            message.task_run = summarize_legacy_task_run(message, goal.clone());
         }
     }
     Ok(())

@@ -642,6 +642,8 @@ def main() -> int:
                        help="Real saved ChatGPT model + owned native window; the user handles approvals.")
     modes.add_argument("--model-recovery", action="store_true",
                        help="Isolated native conversation: model failure, next message and application reopen.")
+    modes.add_argument("--two-file-recovery", action="store_true",
+                       help="Isolated native project: two-file task interrupted by a scripted disconnection.")
     modes.add_argument("--project-restore", action="store_true",
                        help="Isolated encrypted restore; a person must choose and approve project directories.")
     parser.add_argument("--inspect", action="store_true",
@@ -658,6 +660,9 @@ def main() -> int:
         from desktop_model_recovery import run_model_recovery
         return run_model_recovery(ROOT, prepare_desktop_binary, configure_webdriver_port,
                                   skip_build, keep_data, args.inspect)
+    if args.two_file_recovery:
+        from desktop_two_file_recovery import run_two_file_recovery
+        return run_two_file_recovery(ROOT, prepare_desktop_binary, configure_webdriver_port, skip_build, keep_data)
     if args.manual_native:
         from desktop_manual_acceptance import run_manual_native
         return run_manual_native(ROOT, prepare_desktop_binary, skip_build)

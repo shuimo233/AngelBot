@@ -33,6 +33,8 @@ pub(super) fn prepare() -> Result<Option<ResolvedForegroundModel>, ModelResoluti
 enum DesktopE2eReply {
     /// Hold one owned inference until Stop drops its streaming future.
     Pending,
+    /// Fail the inference boundary until the process restarts.
+    Disconnect,
     Text {
         text: String,
         #[serde(default, rename = "finishReason")]
@@ -50,6 +52,8 @@ enum DesktopE2eReply {
         calls: Vec<crate::llm::ToolCall>,
         #[serde(default)]
         text: Option<String>,
+        #[serde(default, rename = "expectUserContentIncludes")]
+        expect_user_content_includes: Vec<String>,
     },
     /// Resolve the exact delivery identifier from the trusted structured
     /// context injected by the foreground assembler.  A static E2E fixture
@@ -224,6 +228,7 @@ impl LlmProvider for DesktopE2eProvider {
         let reply = self.replies.get(index);
         let stage = match reply {
             Some(DesktopE2eReply::Pending) => "pending",
+            Some(DesktopE2eReply::Disconnect) => return Err("Connection reset by peer".into()),
             Some(DesktopE2eReply::Text { .. }) => "text",
             Some(DesktopE2eReply::ToolCalls { .. }) => "tool_calls",
             Some(DesktopE2eReply::DeliveryReview { .. }) => "delivery_review",
@@ -261,7 +266,15 @@ impl LlmProvider for DesktopE2eProvider {
                     ),
                 })
             }
-            Some(DesktopE2eReply::ToolCalls { calls, text }) => {
+            Some(DesktopE2eReply::Disconnect) => {
+                unreachable!("handled before protocol diagnostics")
+            }
+            Some(DesktopE2eReply::ToolCalls {
+                calls,
+                text,
+                expect_user_content_includes,
+            }) => {
+                desktop_e2e_assert_request(messages, tools, expect_user_content_includes, &[])?;
                 Ok(crate::llm::LlmResponse::ToolCalls {
                     calls: calls.clone(),
                     text: text.clone(),
@@ -996,6 +1009,10 @@ fn desktop_e2e_replies() -> Result<Option<Vec<DesktopE2eReply>>, ModelResolution
         }))
 }
 
+#[cfg(all(test, debug_assertions, windows))]
+#[path = "coding_wish_codex.rs"]
+mod coding_wish_codex;
+
 #[cfg(test)]
 mod desktop_e2e_tests {
     use super::*;
@@ -1131,6 +1148,175 @@ mod desktop_e2e_tests {
             std::fs::read_to_string(project.join("summary.csv")).unwrap(),
             REPORT
         );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn rough_coding_wish_continues_after_clarification_and_reopen() {
+        const CHILD: &str = "ANGELBOT_DESKTOP_E2E_CODING_WISH_TEST_CHILD";
+        const WISH: &str = "导入清单只要一行写错就要从头来。我想让它没这么容易白忙，帮我改一下。";
+        const QUESTION: &str = "发现填错的一行时，你希望先导入正确的行并标出哪行有错，还是保留整张清单让你改完再一起导入？";
+        const ANSWER: &str = "先导入正确的行，告诉我第几行写错了。";
+        const DELIVERED: &str = "有效的行会继续导入，填错的行会显示行号。已运行导入测试。";
+        const BEFORE: &str = "module.exports = rows => {\n  for (const value of rows) {\n    if (!Number.isInteger(value)) throw new Error('Invalid count');\n  }\n  return { accepted: rows, invalid: [] };\n};\n";
+        const AFTER: &str = "module.exports = rows => {\n  const accepted = [];\n  const invalid = [];\n  for (const [index, value] of rows.entries()) {\n    if (Number.isInteger(value)) accepted.push(value);\n    else invalid.push(index + 1);\n  }\n  return { accepted, invalid };\n};\n";
+        const TEST: &str = r#"
+const { equal, deepEqual } = require('node:assert/strict');
+const test = require('node:test');
+const importCounts = require('./import.cjs');
+test('imports valid rows and reports the bad row number', () => {
+  const result = importCounts([3, 'bad', 5]);
+  deepEqual(result.accepted, [3, 5]);
+  equal(result.invalid[0], 2);
+  equal(result.invalid.length, 1);
+  deepEqual(importCounts([3, 5]), { accepted: [3, 5], invalid: [] });
+});
+"#;
+        if std::env::var_os(CHILD).is_none() {
+            // A separate process owns the scripted provider's global cursor.
+            let script = json!([
+                {"type":"tool_calls","calls":[
+                    {"id":"inspect-import","name":"read_file","arguments":{"path":"import.cjs"}}
+                ]},
+                {"type":"text","text":QUESTION,"expectUserContentIncludes":[WISH]},
+                {"type":"tool_calls","calls":[
+                    {"id":"edit-import","name":"edit_file","arguments":{"path":"import.cjs","old_string":BEFORE,"new_string":AFTER}}
+                ]},
+                {"type":"tool_calls","calls":[
+                    {"id":"test-import","name":"run_project_command","arguments":{"command":"node","args":["--test","import.test.cjs"]}}
+                ]},
+                {"type":"text","text":DELIVERED,"expectUserContentIncludes":[WISH,ANSWER]}
+            ]);
+            let module = module_path!().split_once("::").unwrap().1;
+            let name =
+                format!("{module}::rough_coding_wish_continues_after_clarification_and_reopen");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env(CHILD, "1")
+                .env("ANGELBOT_DESKTOP_E2E_MODEL_SCRIPT", script.to_string())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let source = project.join("import.cjs");
+        let test_source = project.join("import.test.cjs");
+        std::fs::write(&source, BEFORE).unwrap();
+        std::fs::write(&test_source, TEST).unwrap();
+        let database = directory.path().join("coding-wish.db");
+        let open_state = || {
+            let mut state = crate::tests::test_app_state();
+            state.db = Arc::new(Mutex::new(Connection::open(&database).unwrap()));
+            state
+        };
+        let state = open_state();
+        crate::db::migrate(&state.db.lock().unwrap()).unwrap();
+        let opened = crate::commands::workspace::create_project_workspace_impl(
+            &state,
+            project.to_string_lossy().into_owned(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let session = opened.session.id;
+        crate::commands::message::set_agent_execution_permission_impl(&state, "ask").unwrap();
+
+        let send = |state: &crate::AppState, content| {
+            let result = crate::handle_dev_command(
+                "send_message",
+                &json!({
+                    "req":{"sessionId":session,"role":"user","content":content}
+                }),
+                state,
+            );
+            assert_eq!(result["ok"], true, "{result}");
+            result["data"].clone()
+        };
+        let read_history = |state: &crate::AppState| {
+            let result =
+                crate::handle_dev_command("get_messages", &json!({"sessionId":session}), state);
+            assert_eq!(result["ok"], true, "{result}");
+            result["data"].as_array().unwrap().clone()
+        };
+        let approve = |state: &crate::AppState, message_id: &serde_json::Value, call_id| {
+            let result = crate::handle_dev_command(
+                "resolve_agent_confirmation",
+                &json!({
+                    "req":{"sessionId":session,"messageId":message_id,"callId":call_id,"decision":"approved"}
+                }),
+                state,
+            );
+            assert_eq!(result["ok"], true, "{result}");
+            assert_eq!(result["data"]["success"], true, "{result}");
+            result["data"].clone()
+        };
+
+        let question = send(&state, WISH);
+        assert_eq!(question["content"], QUESTION);
+        let research = question["toolResults"].as_array().unwrap();
+        assert_eq!(research.len(), 1, "{question}");
+        assert_eq!(research[0]["toolName"], "read_file");
+        assert_eq!(research[0]["success"], true);
+        assert!(research[0]["output"]
+            .as_str()
+            .unwrap()
+            .contains("Invalid count"));
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), BEFORE);
+        drop(state);
+
+        let state = open_state();
+        let opened =
+            crate::commands::workspace::open_workspace_impl(&state, &opened.workspace.id).unwrap();
+        assert_eq!(opened.session.id, session);
+        let edit = send(&state, ANSWER);
+        assert_eq!(edit["toolResults"][0]["callId"], "edit-import", "{edit}");
+        assert_eq!(
+            edit["toolResults"][0]["confirmationStatus"], "pending",
+            "{edit}"
+        );
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), BEFORE);
+        approve(&state, &edit["id"], "edit-import");
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), AFTER);
+
+        let history = read_history(&state);
+        let pending_test = history
+            .iter()
+            .find(|message| message["toolResults"][0]["callId"] == "test-import")
+            .unwrap();
+        assert_eq!(
+            pending_test["toolResults"][0]["confirmationStatus"],
+            "pending"
+        );
+        let test_receipt = approve(&state, &pending_test["id"], "test-import");
+        assert!(test_receipt["output"]
+            .as_str()
+            .unwrap()
+            .contains("imports valid rows and reports the bad row number"));
+        drop(state);
+
+        let history = read_history(&open_state());
+        let users: Vec<_> = history
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .map(|message| message["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(users, [WISH, ANSWER]);
+        assert!(history.iter().any(|message| message["content"] == QUESTION));
+        let delivery = history.last().unwrap();
+        assert_eq!(delivery["content"], DELIVERED, "{history:?}");
+        assert_eq!(delivery["taskRun"]["status"], "completed", "{delivery}");
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), AFTER);
+        assert_eq!(std::fs::read_to_string(test_source).unwrap(), TEST);
     }
 
     fn message(role: &str, content: &str) -> Message {

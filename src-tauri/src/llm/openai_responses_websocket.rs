@@ -670,6 +670,34 @@ mod tests {
 
     #[tokio::test]
     async fn foreground_websocket_reuses_exact_prefix_and_keeps_full_request_on_change() {
+        use crate::agent::config::AgentConfig;
+        use crate::agent::foreground_conversation_state::{
+            ForegroundConversationState, ForegroundHistory, ForegroundTurnClock,
+        };
+        use crate::agent::prompt::TurnClock;
+
+        let before = "2026-11-29T23:59:00+08:00";
+        let after = "2026-11-30T00:01:00+08:00";
+        let config = AgentConfig::default();
+        let make_turn = |text, history: &[Message], iso| {
+            let clock = TurnClock::parse(iso).unwrap();
+            let messages = ForegroundConversationState::initial_context_with_turn_clock(
+                &config,
+                &[],
+                &[],
+                text,
+                ForegroundHistory::Native(history),
+                Some(clock),
+            );
+            let model_request = ForegroundConversationState::model_request(
+                &messages,
+                ForegroundTurnClock::PlanAppend(clock),
+                "opening reference must stay off the strict append path",
+                &[],
+            );
+            assert!(matches!(model_request, std::borrow::Cow::Borrowed(_)));
+            messages
+        };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
@@ -705,21 +733,32 @@ mod tests {
                 match turn {
                     1 => {
                         assert!(event.get("previous_response_id").is_none());
-                        assert_eq!(input.len(), 1);
+                        assert_eq!(input.len(), 2);
+                        assert_eq!(input[0]["role"], "developer");
+                        assert_eq!(
+                            input[0]["content"],
+                            format!("[AngelBot host turn clock v1]\n{before}")
+                        );
+                        assert_eq!(input[1]["content"], "first");
                     }
                     2 => {
                         assert_eq!(event["previous_response_id"], "resp_1");
-                        assert_eq!(input.len(), 1);
-                        assert_eq!(input[0]["content"], "next");
+                        assert_eq!(input.len(), 2);
+                        assert_eq!(input[0]["role"], "developer");
+                        assert_eq!(
+                            input[0]["content"],
+                            format!("[AngelBot host turn clock v1]\n{after}")
+                        );
+                        assert_eq!(input[1]["content"], "next");
                     }
                     3 => {
                         assert!(event.get("previous_response_id").is_none());
-                        assert_eq!(input.len(), 3);
-                        assert_eq!(input[0]["content"], "changed");
+                        assert_eq!(input.len(), 5);
+                        assert_eq!(input[1]["content"], "changed");
                     }
                     4 => {
                         assert_eq!(event["previous_response_id"], "resp_3");
-                        assert_eq!(input.len(), 1);
+                        assert_eq!(input.len(), 2);
                         socket
                             .send(MockFrame::Text(
                                 json!({"type":"response.output_text.delta","delta":"partial"})
@@ -756,7 +795,7 @@ mod tests {
             address,
             pool.bind("session", "fixture", 1, "luna", "workspace-write"),
         );
-        let mut messages = vec![user("first")];
+        let mut messages = make_turn("first", &[], before);
         let (delta_tx, mut delta_rx) = tokio::sync::mpsc::unbounded_channel();
         let first = provider
             .chat_stream_classified(&messages, None, None, Some(delta_tx))
@@ -776,7 +815,8 @@ mod tests {
             Some("websocket_full")
         );
         drop(provider);
-        messages.extend([assistant(first), user("next")]);
+        messages.push(assistant(first));
+        messages = make_turn("next", &messages[1..], after);
         let provider = mock_provider_with_slot(
             address,
             pool.bind("session", "fixture", 1, "luna", "workspace-write"),
@@ -795,12 +835,13 @@ mod tests {
                 .as_deref(),
             Some("websocket_delta")
         );
-        messages[0] = user("changed");
+        messages[2] = user("changed");
         let changed = provider
             .chat_classified(&messages, None, None)
             .await
             .unwrap();
-        messages.extend([assistant(changed), user("cancel")]);
+        messages.push(assistant(changed));
+        messages = make_turn("cancel", &messages[1..], after);
         {
             let (delta_tx, mut delta_rx) = tokio::sync::mpsc::unbounded_channel();
             let pending = provider.chat_stream_classified(&messages, None, None, Some(delta_tx));

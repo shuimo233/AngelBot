@@ -9,7 +9,9 @@ use crate::agent::attention::record_recoverable_runtime_failure;
 use crate::agent::delegate_work::{register, ForegroundRunIdentity};
 use crate::agent::delegated_model_binding::DelegatedModelBindingRequest;
 use crate::agent::event::{AgentEvent, AgentEventEmitter};
+use crate::agent::foreground_conversation_state::ForegroundTurnClock;
 use crate::agent::foreground_lifecycle_control::ForegroundLifecycleControl;
+use crate::agent::prompt::TurnClock;
 #[cfg(test)]
 use crate::agent::AgentResponse;
 use crate::agent::AgentRunner;
@@ -23,7 +25,8 @@ use crate::commands::foreground_response_projector::{
 };
 use crate::commands::foreground_run_store::{ForegroundRun, ForegroundRunStore};
 use crate::commands::foreground_tool_surface::{
-    agent_execution_permission, ForegroundToolSurface, ESTIMATED_TOOL_COUNT,
+    agent_execution_permission, agent_execution_permission_from_conn, ForegroundToolSurface,
+    ESTIMATED_TOOL_COUNT,
 };
 use crate::AppState;
 use std::path::PathBuf;
@@ -245,7 +248,6 @@ impl<'a> ForegroundTurnCoordinator<'a> {
             ForegroundTurnToolMode::ReviewedDeliverySummary { .. } => 1,
         };
         let mut agent_config = prepared_context.agent_config;
-        let execution_permission = agent_execution_permission(self.state)?;
         let (live_compaction_threshold, live_keep_recent_tokens) =
             crate::commands::message::live_context_compaction_budget(
                 &agent_config,
@@ -284,6 +286,7 @@ impl<'a> ForegroundTurnCoordinator<'a> {
         );
         let supports_tool_images = provider.supports_tool_images();
         let context_projector = tool_surface.context_projector;
+        let permission_db = self.state.db.clone();
         let mut agent = AgentRunner::with_registry(provider, agent_config, tool_surface.registry)
             .with_emitter(emitter.clone())
             .with_tool_lifecycle_hook(emitter)
@@ -291,7 +294,10 @@ impl<'a> ForegroundTurnCoordinator<'a> {
             .with_cancellation(cancellation)
             .with_control_states(self.state.steering.control_states())
             .with_thinking_settings(thinking_settings)
-            .with_execution_permission(execution_permission)
+            .with_execution_permission_reader(move || {
+                let conn = permission_db.lock().map_err(|error| error.to_string())?;
+                agent_execution_permission_from_conn(&conn)
+            })
             .with_context_compaction_budget(live_compaction_threshold, live_keep_recent_tokens);
         if let Some(projector) = context_projector {
             agent = agent.with_tool_context_projector(projector);
@@ -311,7 +317,9 @@ impl<'a> ForegroundTurnCoordinator<'a> {
                         .as_ref()
                         .map(|host| host.service().clone()),
                 );
-                if !self.state.delegation_available {
+                if !self.state.delegation_available
+                    || !crate::agent::delegate_work::codex_cli_available()
+                {
                     agent
                         .tool_registry_mut()
                         .unregister(crate::agent::delegate_work::CODEX_TOOL);
@@ -343,19 +351,19 @@ impl<'a> ForegroundTurnCoordinator<'a> {
         } else {
             None
         };
+        let clock = TurnClock::now();
         let turn_clock = if prepared_context.append_turn_clock {
-            let clock = crate::agent::prompt::TurnClock::now();
             self.run_store.record_turn_clock(&foreground_run, clock)?;
-            Some(clock)
+            ForegroundTurnClock::PlanAppend(clock)
         } else {
-            None
+            ForegroundTurnClock::Transient(clock)
         };
         let ai_response = agent
             .run_slice_with_owned_history(
                 &prepared_context.agent_input,
                 std::mem::take(&mut prepared_context.history),
                 attention_context.as_deref(),
-                turn_clock,
+                Some(turn_clock),
             )
             .await;
         drop(steering_registration);

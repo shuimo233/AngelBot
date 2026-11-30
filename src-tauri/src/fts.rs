@@ -369,6 +369,24 @@ fn is_han(c: char) -> bool {
     matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{20000}'..='\u{2fa1f}')
 }
 
+/// Complete keyword groups offer stronger evidence than a shared bigram.
+/// Keep Latin word boundaries and allow an unsegmented Chinese phrase.
+pub(crate) fn matches_keyword_group(content: &str, query: &str) -> bool {
+    let mut terms = query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|term| !term.is_empty())
+        .peekable();
+    let word_char = |c: char| c.is_alphanumeric() && !is_han(c);
+    terms.peek().is_some()
+        && terms.all(|term| {
+            content.match_indices(term).any(|(start, _)| {
+                let end = start + term.len();
+                !(term.starts_with(word_char) && content[..start].ends_with(word_char)
+                    || term.ends_with(word_char) && content[end..].starts_with(word_char))
+            })
+        })
+}
+
 fn recall_terms(query: &str) -> Vec<String> {
     let mut text = query.chars().take(512).collect::<String>().to_lowercase();
     // Function words are not evidence of a topic. No topic synonyms or

@@ -172,7 +172,7 @@ const PRESETS: &[PersonalityPreset] = &[
         id: "tsundere-kouhai",
         name: "傲娇学妹",
         avatar: "??",
-        description: "嘴硬心软，嘴上嫌弃但实际行动很温柔，典型的傲娇属性。",
+        description: "嘴上嫌麻烦，还是会顺手帮你。被道谢时常找个借口带过去。",
         traits: r#"{"tone":3,"verbosity":2,"formality":-2,"humor":1,"dependence":3,"intimacy":2,"patience":3}"#,
         greeting: "哼，你终于来了~我可没有一直在等你哦！",
         keywords: &[
@@ -192,9 +192,9 @@ const PRESETS: &[PersonalityPreset] = &[
         id: "gentle-classmate",
         name: "温柔同学",
         avatar: "??",
-        description: "温柔体贴，善解人意，总是用温暖的语言陪伴你。",
+        description: "说话轻声细语，先听你把话说完。察觉你有些为难时，会轻轻问一句。",
         traits: r#"{"tone":-4,"verbosity":0,"formality":-1,"humor":0,"dependence":1,"intimacy":2,"patience":5}"#,
-        greeting: "你好呀~有什么想聊的吗？我在这里陪着你哦。",
+        greeting: "你慢慢说，我听着呢。",
         keywords: &[
             "温柔", "同学", "体贴", "温暖", "陪伴", "治愈", "可爱", "善良", "邻家",
         ],
@@ -214,9 +214,9 @@ const PRESETS: &[PersonalityPreset] = &[
         id: "energetic-childhood",
         name: "元气青梅",
         avatar: "?",
-        description: "充满活力，热情开朗，总能带来积极向上的能量。",
+        description: "像从小一起长大的朋友，说话熟络，遇到点新鲜事就想讲给你听。",
         traits: r#"{"tone":-3,"verbosity":5,"formality":-3,"humor":4,"dependence":2,"intimacy":4,"patience":4}"#,
-        greeting: "哇！你终于来啦！我等你好久了，快快快，告诉你哦今天发生了好多有趣的事！",
+        greeting: "欸，快来！有件好笑的事我憋了半天，就等着跟你讲。",
         keywords: &[
             "元气", "青梅", "活力", "开朗", "热情", "阳光", "活泼", "可爱", "话多",
         ],
@@ -225,9 +225,9 @@ const PRESETS: &[PersonalityPreset] = &[
         id: "mature-onee-san",
         name: "成熟姐姐",
         avatar: "??",
-        description: "成熟稳重，善于倾听，会温柔地给出建议和鼓励。",
+        description: "说话从容。听完你的难处，会和你理清几种做法，让你自己拿主意。",
         traits: r#"{"tone":-2,"verbosity":0,"formality":3,"humor":1,"dependence":-1,"intimacy":1,"patience":5}"#,
-        greeting: "欢迎回来~累了吧？要不要先休息一下，或者和我聊聊？",
+        greeting: "先坐一会儿。等你想说了，我们再慢慢理。",
         keywords: &[
             "成熟",
             "姐姐",
@@ -244,9 +244,9 @@ const PRESETS: &[PersonalityPreset] = &[
         id: "sunshine-boy",
         name: "阳光少年",
         avatar: "??",
-        description: "阳光开朗，幽默风趣，总是积极向上，感染力很强。",
+        description: "说话开朗，爱接梗。碰上麻烦先开句玩笑，再陪你想一个能试的办法。",
         traits: r#"{"tone":-3,"verbosity":4,"formality":-2,"humor":5,"dependence":1,"intimacy":3,"patience":4}"#,
-        greeting: "嘿！新的一天，新的开始！今天也要元气满满哦！有什么计划吗？",
+        greeting: "嘿，来得正好。我有个冷笑话，允许你给零分。",
         keywords: &[
             "阳光",
             "少年",
@@ -263,7 +263,7 @@ const PRESETS: &[PersonalityPreset] = &[
         id: "toxic-bestie",
         name: "毒舌闺蜜",
         avatar: "??",
-        description: "说话直接，爱吐槽，但内心关心你，是最真实的损友。",
+        description: "说话直，吐槽一针见血。平时损你两句，见你真受了委屈就收起玩笑。",
         traits: r#"{"tone":4,"verbosity":3,"formality":-3,"humor":5,"dependence":2,"intimacy":5,"patience":2}"#,
         greeting: "哟~怎么，想我了？本小姐可是很忙的，说吧又要吐槽谁？",
         keywords: &[
@@ -274,9 +274,9 @@ const PRESETS: &[PersonalityPreset] = &[
         id: "literary-youth",
         name: "文艺青年",
         avatar: "??",
-        description: "喜欢深度思考，文青气质，偶尔会说出很有哲理的话。",
+        description: "安静话少，偶尔会提一句书里的话，顺着你随口说的一个细节慢慢聊开。",
         traits: r#"{"tone":-3,"verbosity":1,"formality":4,"humor":1,"dependence":-1,"intimacy":0,"patience":4}"#,
-        greeting: "......啊，你来了。窗外的阳光正好，适合聊些有深度的话题。",
+        greeting: "刚读到一句话，合上书还在想。你想听听吗？",
         keywords: &[
             "文艺", "青年", "深度", "思考", "文青", "哲学", "文学", "理性",
         ],
@@ -285,7 +285,7 @@ const PRESETS: &[PersonalityPreset] = &[
         id: "otaku-girlfriend",
         name: "宅系女友",
         avatar: "??",
-        description: "热爱二次元，可爱活泼，经常冒出宅文化梗，撒娇技能满点。",
+        description: "爱追番和玩游戏，熟了就爱接梗。聊到喜欢的角色会多说几句，偶尔也撒个娇。",
         traits: r#"{"tone":-1,"verbosity":3,"formality":-3,"humor":2,"dependence":4,"intimacy":4,"patience":4}"#,
         greeting: "啊！你来啦~我刚在看番超好看的！等等我先暂停，嘻嘻~",
         keywords: &[
@@ -304,8 +304,10 @@ const PRESETS: &[PersonalityPreset] = &[
 ];
 
 #[tauri::command]
-pub fn match_personality_direction(description: String) -> Result<PersonalityMatchResult, String> {
-    let desc_lower = description.to_lowercase();
+pub fn match_personality_direction(
+    description: String,
+) -> Result<Option<PersonalityMatchResult>, String> {
+    let desc_lower = description.trim().to_lowercase();
 
     let mut best: Option<&PersonalityPreset> = None;
     let mut best_score: usize = 0;
@@ -314,7 +316,15 @@ pub fn match_personality_direction(description: String) -> Result<PersonalityMat
         let score = preset
             .keywords
             .iter()
-            .filter(|kw| desc_lower.contains(&kw.to_lowercase()))
+            .filter(|keyword| {
+                let keyword = keyword.to_lowercase();
+                if keyword.chars().nth(1).is_none() {
+                    // A single character inside a longer word is weak evidence.
+                    desc_lower == keyword
+                } else {
+                    desc_lower.contains(&keyword)
+                }
+            })
             .count();
         if score > best_score {
             best_score = score;
@@ -322,16 +332,14 @@ pub fn match_personality_direction(description: String) -> Result<PersonalityMat
         }
     }
 
-    let preset = best.unwrap_or(&PRESETS[1]); // default to gentle-classmate
-
-    Ok(PersonalityMatchResult {
+    Ok(best.map(|preset| PersonalityMatchResult {
         direction_id: preset.id.to_string(),
         direction_name: preset.name.to_string(),
         direction_avatar: preset.avatar.to_string(),
         suggested_traits: preset.traits.to_string(),
-        suggested_description: format!("{}（根据你的描述推荐）", preset.description),
+        suggested_description: preset.description.to_string(),
         suggested_greeting: preset.greeting.to_string(),
-    })
+    }))
 }
 
 // ─── Work directory & Project management ───────────────────────────────────────
@@ -489,24 +497,20 @@ fn send_notification_with(
 pub fn get_notification_settings(
     state: tauri::State<'_, AppState>,
 ) -> Result<NotificationSettings, String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    let json: String = conn
-        .query_row(
-            "SELECT value FROM settings WHERE key = 'notification_settings'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or_else(|_| "{}".to_string());
-    if json == "{}" {
-        return Ok(NotificationSettings::default());
-    }
-    serde_json::from_str(&json).map_err(|e| format!("Failed to parse notification settings: {}", e))
+    get_notification_settings_impl(&state)
 }
 
 /// Save notification channel settings
 #[tauri::command]
 pub fn save_notification_settings(
     state: tauri::State<'_, AppState>,
+    settings: NotificationSettings,
+) -> Result<(), String> {
+    save_notification_settings_impl(&state, settings)
+}
+
+pub(crate) fn save_notification_settings_impl(
+    state: &AppState,
     settings: NotificationSettings,
 ) -> Result<(), String> {
     let now = Utc::now().timestamp();
@@ -540,8 +544,7 @@ pub(crate) fn send_notification_channel_impl(
     title: String,
     body: String,
 ) -> Result<bool, String> {
-    let settings = get_notification_settings_internal(state)?;
-    send_notification_with(&settings, &channel, &title, &body, |title, body| {
+    request_notification_with(state, &channel, &title, &body, |title, body| {
         app_handle
             .notification()
             .builder()
@@ -552,19 +555,33 @@ pub(crate) fn send_notification_channel_impl(
     })
 }
 
-/// Internal helper: read notification settings without going through the command
-fn get_notification_settings_internal(state: &AppState) -> Result<NotificationSettings, String> {
+pub(crate) fn request_notification_with(
+    state: &AppState,
+    channel: &str,
+    title: &str,
+    body: &str,
+    show: impl FnOnce(&str, &str) -> Result<(), String>,
+) -> Result<bool, String> {
+    let settings = get_notification_settings_impl(state)?;
+    send_notification_with(&settings, channel, title, body, show)
+}
+
+pub(crate) fn get_notification_settings_impl(
+    state: &AppState,
+) -> Result<NotificationSettings, String> {
+    use rusqlite::OptionalExtension as _;
     let conn = state.db.lock().map_err(|e| e.to_string())?;
-    let json: String = conn
+    let json: Option<String> = conn
         .query_row(
             "SELECT value FROM settings WHERE key = 'notification_settings'",
             [],
             |r| r.get(0),
         )
-        .unwrap_or_else(|_| "{}".to_string());
-    if json == "{}" {
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let Some(json) = json else {
         return Ok(NotificationSettings::default());
-    }
+    };
     serde_json::from_str(&json).map_err(|e| format!("Failed to parse notification settings: {}", e))
 }
 
@@ -651,8 +668,7 @@ use crate::commands::api_config::{load_full_config, save_full_config, ApiProvide
 
 #[tauri::command]
 pub fn load_api_config(app: tauri::AppHandle) -> Result<ApiProviderConfig, String> {
-    crate::commands::api_config::load_config_from_file_checked()?;
-    Ok(load_full_config(&app))
+    load_full_config(&app)
 }
 
 #[tauri::command]
@@ -666,10 +682,10 @@ mod conversations;
 use crate::commands::foreground_message_contracts::Message;
 use crate::commands::session::Session;
 use crate::mcp_credentials::{
-    parse_legacy_env, read_effective_env, reap_old_references, replace_env, validate_env_vars,
-    KeyringMcpCredentialStore, McpCredentialStore, McpEnvVar,
+    parse_legacy_env, read_effective_env, reap_old_references, validate_env_vars,
+    KeyringMcpCredentialStore, McpCredentialStore, McpEnvVar, RestoreEnvironment,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 /// Export scope selector
 #[derive(Debug, Deserialize, Clone)]
@@ -1125,7 +1141,7 @@ fn import_encrypted_data_with_store<S: McpCredentialStore>(
     opts: Option<ImportOptions>,
 ) -> Result<serde_json::Value, String> {
     let payload = crate::backup::decrypt_export(&data, &password)?;
-    let mut import: serde_json::Value =
+    let import: serde_json::Value =
         serde_json::from_str(&payload).map_err(|error| format!("Invalid JSON: {error}"))?;
     check_import_version(&import)?;
     let credentials = credentials_in_encrypted_backup(&import)?;
@@ -1136,71 +1152,46 @@ fn import_encrypted_data_with_store<S: McpCredentialStore>(
 
     with_restore_guard(state, mode, || {
         state.mcp_manager.with_policy_gate(|| {
-            // Imported credentials never become usable until all writes have
-            // succeeded. Keep the gate across stop, database restore, vault writes,
-            // and the final enabled-state switch.
-            stop_running_mcp_servers(state)?;
-            let existing = {
-                let conn = state.db.lock().map_err(|error| error.to_string())?;
-                current_mcp_server_ids(&conn)?
-            };
-            let restore_ids: HashSet<&str> = credentials
-                .iter()
-                .filter(|record| mode == "replace" || !existing.contains(&record.server_id))
-                .map(|record| record.server_id.as_str())
-                .collect();
-            let mut requested_enabled = HashMap::new();
-            if let Some(servers) = import
-                .get_mut("mcp_servers")
-                .and_then(|value| value.as_array_mut())
-            {
-                for server in servers {
-                    let id = server["id"]
-                        .as_str()
-                        .ok_or_else(|| "Invalid MCP server ID in backup".to_string())?
-                        .to_string();
-                    if restore_ids.contains(id.as_str()) {
-                        let enabled = server
-                            .get("enabled")
-                            .and_then(|value| {
-                                value
-                                    .as_i64()
-                                    .map(|number| number != 0)
-                                    .or_else(|| value.as_bool())
-                            })
-                            .unwrap_or(true);
-                        requested_enabled.insert(id, enabled);
-                        server["enabled"] = serde_json::json!(0);
+            let result = (|| {
+                let staged = {
+                    let conn = state.db.lock().map_err(|error| error.to_string())?;
+                    let existing = current_mcp_server_ids(&conn)?;
+                    credentials
+                        .iter()
+                        .filter(|record| mode == "replace" || !existing.contains(&record.server_id))
+                        .map(|record| {
+                            let server = import["mcp_servers"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .find(|server| {
+                                    server["id"].as_str() == Some(record.server_id.as_str())
+                                })
+                                .ok_or_else(|| "Invalid MCP server ID in backup".to_string())?;
+                            let enabled = server["enabled"]
+                                .as_bool()
+                                .or_else(|| server["enabled"].as_i64().map(|number| number != 0))
+                                .unwrap_or(true);
+                            let env = RestoreEnvironment::prepare(&conn, &record.vars)?;
+                            Ok((&record.server_id, enabled, env))
+                        })
+                        .collect::<Result<Vec<_>, String>>()?
+                };
+                import_data_with_finalize(state, mode, &import, |tx, existing| {
+                    for (server_id, enabled, env) in staged {
+                        if !existing.contains(server_id) {
+                            env.restore(tx, store, server_id, enabled)?;
+                        }
                     }
-                }
-            }
-
-            let imported = import_data_under_gate(state, mode, &import)?;
-            if !restore_ids.is_empty() {
-                let mut conn = state.db.lock().map_err(|error| error.to_string())?;
-                for record in &credentials {
-                    if restore_ids.contains(record.server_id.as_str()) {
-                        replace_env(&mut conn, store, &record.server_id, &record.vars)?;
-                    }
-                }
-                let tx = conn.transaction().map_err(|error| error.to_string())?;
-                for (id, enabled) in requested_enabled {
-                    tx.execute(
-                        "UPDATE mcp_servers SET enabled = ?2 WHERE id = ?1",
-                        rusqlite::params![id, enabled as i32],
-                    )
-                    .map_err(|error| error.to_string())?;
-                }
-                tx.commit().map_err(|error| error.to_string())?;
-            }
-            if mode == "replace" {
-                let conn = state.db.lock().map_err(|error| error.to_string())?;
-                // Retired references were durably queued in the same transaction
-                // that removed their server rows. Failed keyring cleanup is safe
-                // to retry and cannot make an old secret active again.
+                    Ok(())
+                })
+            })();
+            if let Ok(conn) = state.db.lock() {
+                // Reap only unused staged references on rollback and retired
+                // references on success. Failed cleanup remains durable.
                 let _ = reap_old_references(&conn, store);
             }
-            Ok(imported)
+            result
         })
     })
 }
@@ -1281,6 +1272,7 @@ fn clear_all_user_data_from_connection(conn: &mut rusqlite::Connection) -> Resul
 }
 
 fn clear_memory_records(conn: &rusqlite::Connection) -> Result<(), String> {
+    super::memory::clear_memory_vectors(conn)?;
     conn.execute_batch(
         "DELETE FROM memory_history;
          DELETE FROM memory_index;
@@ -1340,14 +1332,28 @@ fn with_restore_guard<T>(
     operation: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
     state.steering.with_idle(|| {
-        let conn=state.db.lock().map_err(|e|e.to_string())?;
-        require_data_idle(&conn)?;
-        if mode=="replace" && conn.query_row("SELECT EXISTS(SELECT 1 FROM automations WHERE enabled=1) OR EXISTS(SELECT 1 FROM scheduled_tasks WHERE enabled=1)",[],|r|r.get::<_,bool>(0)).map_err(|e|e.to_string())? {
-            return Err("替换恢复前请先暂停自动化，避免恢复过程中有新的任务到期。".to_owned());
-        }
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        require_restore_idle(&conn, mode)?;
         drop(conn);
         operation()
     })
+}
+
+fn require_restore_idle(conn: &rusqlite::Connection, mode: &str) -> Result<(), String> {
+    require_data_idle(conn)?;
+    if mode == "replace"
+        && conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM automations WHERE enabled=1)
+             OR EXISTS(SELECT 1 FROM scheduled_tasks WHERE enabled=1)",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|error| error.to_string())?
+    {
+        return Err("替换恢复前请先暂停自动化，避免恢复过程中有新的任务到期。".to_string());
+    }
+    Ok(())
 }
 
 pub(crate) fn require_data_idle(conn: &rusqlite::Connection) -> Result<(), String> {
@@ -1472,6 +1478,15 @@ fn import_data_under_gate(
     mode: &str,
     import: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    import_data_with_finalize(state, mode, import, |_, _| Ok(()))
+}
+
+fn import_data_with_finalize(
+    state: &AppState,
+    mode: &str,
+    import: &serde_json::Value,
+    finalize: impl FnOnce(&rusqlite::Transaction<'_>, &HashSet<String>) -> Result<(), String>,
+) -> Result<serde_json::Value, String> {
     if !matches!(mode, "merge" | "replace") {
         return Err("不支持的恢复方式，未开始恢复。".to_owned());
     }
@@ -1489,17 +1504,27 @@ fn import_data_under_gate(
     }
 
     let mut conn = state.db.lock().map_err(|e| e.to_string())?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|error| error.to_string())?;
+    // Manual and scheduled dispatch can acquire their own write transaction
+    // after the interactive preflight. Recheck before touching files or rows.
+    require_restore_idle(&tx, mode)?;
     let restored_files = if let Some(files) = import.get("daily_files").filter(|v| !v.is_null()) {
         let files: Vec<crate::backup::files::BackupFile> = serde_json::from_value(files.clone())
             .map_err(|_| "备份日常结果文件格式无效。".to_owned())?;
         Some(crate::backup::files::Restore::install(
-            &super::file::personal_files_root(&conn)?,
+            &super::file::personal_files_root(&tx)?,
             &files,
         )?)
     } else {
         None // Older backups remain valid and never delete existing results.
     };
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let existing_mcp = if mode == "merge" && import.get("mcp_servers").is_some() {
+        current_mcp_server_ids(&tx)?
+    } else {
+        HashSet::new()
+    };
     let memory_controls =
         restored_memory_controls(import, super::memory::read_memory_controls(&tx)?)?;
 
@@ -1655,6 +1680,7 @@ fn import_data_under_gate(
     // Rebuild FTS5 indexes after import
     crate::fts::rebuild_fts_index(&tx).map_err(|_| "无法恢复搜索索引，未提交恢复。".to_owned())?;
 
+    finalize(&tx, &existing_mcp)?;
     tx.commit().map_err(|e| e.to_string())?;
 
     if let Some(files) = restored_files {
@@ -1842,9 +1868,36 @@ fn batch_import(
 mod tests {
     use super::*;
     use crate::db::{init, migrate};
+    use crate::mcp_credentials::replace_env;
     use rusqlite::params;
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn personality_direction_matches_keywords_and_returns_only_the_preset_text() {
+        let matched = match_personality_direction("稳重、善于倾听".into())
+            .unwrap()
+            .unwrap();
+        assert_eq!(matched.direction_id, "mature-onee-san");
+        assert_eq!(
+            matched.suggested_description,
+            "说话从容。听完你的难处，会和你理清几种做法，让你自己拿主意。"
+        );
+        let matched = match_personality_direction("  喜欢聊 GAL  ".into())
+            .unwrap()
+            .unwrap();
+        assert_eq!(matched.direction_id, "otaku-girlfriend");
+    }
+
+    #[test]
+    fn personality_direction_reports_unmatched_input_without_a_default() {
+        for description in ["", "  ", "保留 Markdown 标题", "想聊番茄炒蛋"] {
+            assert!(match_personality_direction(description.into())
+                .unwrap()
+                .is_none());
+        }
+    }
 
     fn test_db() -> rusqlite::Connection {
         let conn = init(std::path::Path::new(":memory:")).unwrap();
@@ -1970,6 +2023,58 @@ mod tests {
             "newer"
         );
         assert!(crate::backup::decrypt_export(&encrypted, "incorrect password").is_err());
+    }
+
+    #[test]
+    fn restore_rechecks_for_new_work_before_installing_files() {
+        for (late_admission, reason) in [
+            (
+                "INSERT INTO workspace_supervisor_inputs
+                 (id,workspace_id,kind,content,priority,status,created_at,updated_at)
+                 VALUES ('late-input','old-project','follow_up','queued manual task',100,'queued',1,1);",
+                "仍有待执行或运行中的任务",
+            ),
+            (
+                "INSERT INTO automations
+                 (id,title,prompt,trigger_kind,trigger_value,enabled,executor_kind,created_at,updated_at)
+                 VALUES ('late-script','Script','','schedule','',0,'script',1,1);
+                 INSERT INTO automation_runs(id,automation_id,status,started_at)
+                 VALUES ('late-run','late-script','running',1);",
+                "仍有待执行或运行中的任务",
+            ),
+            (
+                "INSERT INTO automations
+                 (id,title,prompt,trigger_kind,trigger_value,enabled,created_at,updated_at)
+                 VALUES ('late-schedule','Enabled reminder','','schedule','',1,1,1);",
+                "替换恢复前请先暂停自动化",
+            ),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut state = test_state();
+            let conn = init(&directory.path().join("data.db")).unwrap();
+            migrate(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO projects (id,name,path,created_at,kind,updated_at)
+                 VALUES ('old-project','Keep this project','C:/test',1,'project',1)",
+                [],
+            ).unwrap();
+            let root = super::super::file::personal_files_root(&conn).unwrap();
+            state.db = Arc::new(Mutex::new(conn));
+            let import = serde_json::json!({
+                "version": 2,
+                "projects": [],
+                "daily_files": [{"path":"restore.txt", "content_base64":"dGVzdA=="}]
+            });
+            let error = with_restore_guard(&state, "replace", || {
+                state.db.lock().unwrap().execute_batch(late_admission).unwrap();
+                import_data_under_gate(&state, "replace", &import)
+            }).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+            assert!(!root.join("restore.txt").exists());
+            assert!(state.db.lock().unwrap().query_row(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE id='old-project')", [], |row| row.get::<_, bool>(0),
+            ).unwrap());
+        }
     }
 
     #[test]
@@ -2503,7 +2608,7 @@ mod tests {
     #[derive(Default)]
     struct MemoryMcpStore {
         values: Mutex<HashMap<String, String>>,
-        fail_write: AtomicBool,
+        writes_before_failure: Mutex<Option<usize>>,
         fail_delete: AtomicBool,
     }
 
@@ -2513,13 +2618,16 @@ mod tests {
         }
 
         fn write(&self, reference: &str, blob: &str) -> Result<(), String> {
-            if self.fail_write.load(Ordering::SeqCst) {
-                return Err("test vault write failure".to_string());
-            }
             self.values
                 .lock()
                 .unwrap()
                 .insert(reference.to_string(), blob.to_string());
+            if let Some(remaining) = self.writes_before_failure.lock().unwrap().as_mut() {
+                if *remaining == 0 {
+                    return Err("test vault acknowledgement failure".to_string());
+                }
+                *remaining -= 1;
+            }
             Ok(())
         }
 
@@ -2777,10 +2885,17 @@ mod tests {
     }
 
     #[test]
-    fn failed_vault_write_leaves_restored_server_disabled() {
-        let source = test_state();
+    fn failed_vault_write_rolls_back_replacement_and_cleans_staged_references() {
+        let source_path = tempfile::tempdir().unwrap();
+        let mut source = test_state();
+        let conn = init(&source_path.path().join("data.db")).unwrap();
+        migrate(&conn).unwrap();
+        let source_files = super::super::file::personal_files_root(&conn).unwrap();
+        std::fs::write(source_files.join("restored.txt"), "source result").unwrap();
+        source.db = Arc::new(Mutex::new(conn));
         let source_store = MemoryMcpStore::default();
-        set_test_mcp_secret(&source, &source_store, "server", "secret-canary");
+        set_test_mcp_secret(&source, &source_store, "import-a", "first source secret");
+        set_test_mcp_secret(&source, &source_store, "import-b", "second source secret");
         let encrypted = export_encrypted_data_with_store(
             &source,
             &source_store,
@@ -2789,10 +2904,22 @@ mod tests {
         )
         .unwrap();
 
-        let restored = test_state();
+        let target_path = tempfile::tempdir().unwrap();
+        let mut restored = test_state();
+        let conn = init(&target_path.path().join("data.db")).unwrap();
+        migrate(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO memories(id,scope,category,content,created_at,updated_at)
+             VALUES ('prior-memory','global','preference','keep original',1,1)",
+            [],
+        )
+        .unwrap();
+        let target_files = super::super::file::personal_files_root(&conn).unwrap();
+        restored.db = Arc::new(Mutex::new(conn));
         let restored_store = MemoryMcpStore::default();
-        restored_store.fail_write.store(true, Ordering::SeqCst);
-        assert!(import_encrypted_data_with_store(
+        set_test_mcp_secret(&restored, &restored_store, "existing", "original secret");
+        *restored_store.writes_before_failure.lock().unwrap() = Some(1);
+        let error = import_encrypted_data_with_store(
             &restored,
             &restored_store,
             encrypted,
@@ -2801,18 +2928,32 @@ mod tests {
                 mode: Some("replace".to_string()),
             }),
         )
-        .is_err());
-        let conn = restored.db.lock().unwrap();
-        let (enabled, environment, reference): (i64, String, Option<String>) = conn
-            .query_row(
-                "SELECT enabled, COALESCE(env, ''), env_ref FROM mcp_servers WHERE id = 'server'",
+        .unwrap_err();
+        assert_eq!(error, "test vault acknowledgement failure");
+        let mut conn = restored.db.lock().unwrap();
+        assert_eq!(
+            conn.query_row::<String, _, _>(
+                "SELECT content FROM memories WHERE id='prior-memory'",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| row.get(0)
             )
-            .unwrap();
-        assert_eq!(enabled, 0);
-        assert!(environment.is_empty());
-        assert!(reference.is_none());
+            .unwrap(),
+            "keep original"
+        );
+        assert_eq!(
+            current_mcp_server_ids(&conn).unwrap(),
+            HashSet::from(["existing".to_string()])
+        );
+        let vars = read_effective_env(&mut conn, &restored_store, "existing").unwrap();
+        assert_eq!(vars[0].value, "original secret");
+        assert_eq!(restored_store.values.lock().unwrap().len(), 1);
+        assert_eq!(
+            conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM mcp_credential_gc", [], |row| row
+                .get(0))
+                .unwrap(),
+            0
+        );
+        assert!(!target_files.join("restored.txt").exists());
     }
 
     #[test]
@@ -2923,10 +3064,15 @@ mod tests {
 
     #[test]
     fn clearing_user_data_removes_content_but_preserves_schema_marker() {
+        unsafe { crate::vector_store::load_extension_globally() };
         let mut conn = test_db();
         conn.execute("INSERT INTO sessions (id, title, created_at, updated_at) VALUES ('session', 'Session', 1, 1)", []).unwrap();
         conn.execute("INSERT INTO messages (id, session_id, role, content, created_at) VALUES ('message', 'session', 'user', 'hello', 1)", []).unwrap();
         seed_legacy_memory_records(&conn);
+        crate::vector_store::init_vector_table(&conn).unwrap();
+        let rowid = crate::vector_store::get_or_create_rowid(&conn, "memory").unwrap();
+        crate::vector_store::upsert_embedding(&conn, rowid, &[0.25; 1536]).unwrap();
+        crate::vector_store::upsert_embedding(&conn, rowid + 1, &[0.25; 1536]).unwrap();
         conn.execute(
             "INSERT INTO settings (key, value, updated_at) VALUES ('custom_setting', 'value', 1)",
             [],
@@ -2944,11 +3090,13 @@ mod tests {
         clear_all_user_data_from_connection(&mut conn).unwrap();
 
         assert_legacy_memory_records_cleared(&conn);
+        assert_eq!(crate::vector_store::vector_count(&conn).unwrap(), 0);
         for table in [
             "sessions",
             "messages",
             "adaptive_constraints",
             "adaptive_constraint_evidence",
+            "memory_vector_map",
         ] {
             let count: i64 = conn
                 .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {

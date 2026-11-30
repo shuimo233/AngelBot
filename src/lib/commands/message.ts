@@ -2,7 +2,9 @@
  * Message commands - typed wrappers around Tauri IPC
  */
 import { invoke, isTauriRuntime } from '../invoke';
+import { announceDevChatRepliesUpdate } from '../chat-reply-notification';
 import type { DesktopConfirmationOperation } from './desktop';
+import type { ThinkingEffort } from '$stores/thinkingEffort';
 import type {
   Message,
   PendingConfirmationFact,
@@ -193,7 +195,9 @@ export interface FlatPreferences {
 export interface ForegroundInteractionPayload {
   personality?: PersonalityPayload;
   preferences?: FlatPreferences | null;
-  thinkingEffort?: 'low' | 'medium' | 'high';
+  thinkingEffort?: ThinkingEffort;
+  modelOverride?: string;
+  fastMode?: boolean;
 }
 
 export interface SendMessageArgs extends ForegroundInteractionPayload {
@@ -252,6 +256,8 @@ export function searchConversationPage(args: { sessionId: string; query: string;
 /** Foreground persona projection, shared by send and edit/resend. */
 export type PersonalityPayload = Partial<Pick<PersonalityTemplate, 'id' | 'name' | 'description' | 'greeting' | 'traits'>> & {
   supplement?: string;
+  interactionHabits?: string;
+  dialogueExamples?: string;
 };
 
 export async function sendMessage(args: SendMessageArgs): Promise<Message> {
@@ -265,9 +271,11 @@ export async function sendMessage(args: SendMessageArgs): Promise<Message> {
       personality: args.personality ?? null,
       preferences: args.preferences ?? null,
       thinkingEffort: args.thinkingEffort ?? null,
+      modelOverride: args.modelOverride ?? null,
+      fastMode: args.fastMode ?? null,
       webSearchSetup: args.webSearchSetup ?? null,
     },
-  }));
+  }).finally(announceDevChatRepliesUpdate));
 }
 
 export async function resolveAgentConfirmation(args: {
@@ -281,7 +289,7 @@ export async function resolveAgentConfirmation(args: {
 }): Promise<ToolResult> {
   // The Tauri command receives a single `req` payload. Keep the production
   // IPC shape aligned with the dev HTTP command gateway.
-  return invoke<ToolResult>('resolve_agent_confirmation', { req: args });
+  return invoke<ToolResult>('resolve_agent_confirmation', { req: args }).finally(announceDevChatRepliesUpdate);
 }
 
 /** One-use, short-lived server-attested target for a pending desktop action. */
@@ -327,7 +335,7 @@ export async function continueAgentTask(args: {
   /** Ask for a fresh reply from saved receipts, without running tools again. */
   resultsOnly?: boolean;
 }): Promise<Message> {
-  return normalizeMessageContract(await invoke<Message>('continue_agent_task', { req: args }));
+  return normalizeMessageContract(await invoke<Message>('continue_agent_task', { req: args }).finally(announceDevChatRepliesUpdate));
 }
 
 export async function cancelAgentTask(args: {
@@ -338,7 +346,7 @@ export async function cancelAgentTask(args: {
 }
 
 export async function deleteMessage(messageId: string): Promise<void> {
-  return invoke<void>('delete_message', { messageId });
+  return invoke<void>('delete_message', { messageId }).finally(announceDevChatRepliesUpdate);
 }
 
 export async function updateMessageContent(messageId: string, content: string): Promise<void> {
@@ -359,6 +367,8 @@ export async function editAndResendMessage(args: ForegroundInteractionPayload & 
       personality: args.personality ?? null,
       preferences: args.preferences ?? null,
       thinkingEffort: args.thinkingEffort ?? null,
+      modelOverride: args.modelOverride ?? null,
+      fastMode: args.fastMode ?? null,
     },
-  }));
+  }).finally(announceDevChatRepliesUpdate));
 }

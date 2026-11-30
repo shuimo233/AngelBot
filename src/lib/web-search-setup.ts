@@ -21,7 +21,7 @@ export function extractSecureWebSearchSetup(text: string): {
 } {
   const prefix = text.trimStart().match(secureSetupPrefix)?.[0];
   const match = prefix && text.trimStart().slice(prefix.length).trimEnd().match(
-    /^\s*[:：]?\s*(tavily|brave(?:_search)?|exa|searx(?:ng)?)\s+([^\s]+)$/i,
+    /^\s*[:：]?\s*(tavily|deepseek|brave(?:_search)?|exa|searx(?:ng)?)\s+([^\s]+)$/i,
   );
   if (!match) return { displayContent: text, setup: null };
   const provider = match[1].toLowerCase().replace('_search', '');

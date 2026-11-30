@@ -8,20 +8,13 @@
 
 use super::{
     transport, LlmFailure, LlmProvider, LlmResponse, Message, ProviderUsage, StopReason,
-    ThinkingEffort, ThinkingProtocol, ThinkingSettings, ToolCall, ToolSchema,
+    ThinkingProtocol, ThinkingSettings, ToolCall, ToolSchema,
 };
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
-fn anthropic_effort(effort: ThinkingEffort) -> &'static str {
-    match effort {
-        ThinkingEffort::Low => "low",
-        ThinkingEffort::Medium => "medium",
-        ThinkingEffort::High => "high",
-    }
-}
-
 pub struct AnthropicProvider {
+    client: Result<reqwest::Client, &'static str>,
     /// Arc<Mutex<...>> allows `refresh_api_key` and `set_model` without &mut self.
     api_key: Arc<Mutex<String>>,
     model: Arc<Mutex<String>>,
@@ -35,6 +28,8 @@ pub struct AnthropicProvider {
 impl AnthropicProvider {
     pub fn new(api_key: String, model: String, max_tokens: u32, temperature: f64) -> Self {
         Self {
+            client: transport::model_http_client(std::time::Duration::from_secs(600))
+                .map_err(|_| "Cannot initialize Anthropic-compatible connection"),
             api_key: Arc::new(Mutex::new(api_key)),
             model: Arc::new(Mutex::new(model)),
             max_tokens,
@@ -99,13 +94,10 @@ impl LlmProvider for AnthropicProvider {
         let body = self.build_request_body(messages, tools, thinking);
 
         let api_key = self.api_key.lock().unwrap().clone();
-        let mut request = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(std::time::Duration::from_secs(30))
-            .timeout(std::time::Duration::from_secs(600))
-            .build()
-            .map_err(|_| "Cannot initialize Anthropic-compatible connection")?
+        let mut request = self
+            .client
+            .as_ref()
+            .map_err(|error| *error)?
             .post(&self.endpoint)
             .header("anthropic-version", "2023-06-01")
             .header("Content-Type", "application/json")
@@ -190,15 +182,17 @@ impl AnthropicProvider {
                 ThinkingProtocol::AnthropicAdaptive => {
                     body["thinking"] = serde_json::json!({ "type": "adaptive" });
                     body["output_config"] = serde_json::json!({
-                        "effort": anthropic_effort(thinking.effort),
+                        "effort": thinking.effort.as_str(),
                     });
                 }
                 ThinkingProtocol::AnthropicEffortOnly => {
                     body["output_config"] = serde_json::json!({
-                        "effort": anthropic_effort(thinking.effort),
+                        "effort": thinking.effort.as_str(),
                     });
                 }
-                ThinkingProtocol::DeepSeek | ThinkingProtocol::OpenAiResponses => {}
+                ThinkingProtocol::DeepSeek
+                | ThinkingProtocol::OpenAiChatCompletions
+                | ThinkingProtocol::OpenAiResponses => {}
             }
         }
 

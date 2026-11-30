@@ -8,6 +8,16 @@ use std::{error::Error, io, time::Duration};
 
 const MAX_ERROR_BYTES: usize = 256 * 1024;
 
+pub(super) fn model_http_client(timeout: Duration) -> Result<reqwest::Client, reqwest::Error> {
+    // Keep platform proxy discovery, with credentials scoped to individual requests.
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(timeout)
+        .build()
+}
+
 pub(super) fn request_failure(error: reqwest::Error, protocol: &str) -> LlmFailure {
     use LlmFailureKind::*;
     let (kind, stage) = if error.is_builder() {
@@ -130,7 +140,7 @@ pub(super) async fn send_model_request(
     result
 }
 
-fn reconnectable_failure(error: &reqwest::Error) -> bool {
+pub(super) fn reconnectable_failure(error: &reqwest::Error) -> bool {
     // A request/stream timeout may follow delivery. Never infer safe replay from
     // an EOF/reset alone: reqwest must identify the connection-establishment phase.
     if !error.is_connect() || error.is_timeout() {
@@ -179,6 +189,102 @@ mod tests {
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn model_clients_reuse_configured_proxy_connections() {
+        use crate::llm::{
+            create_provider_with_credentials, Message, ModelAuthMode, ModelProtocol, ProviderConfig,
+        };
+
+        const TEST: &str =
+            "llm::transport::tests::model_clients_reuse_configured_proxy_connections";
+        const ORIGIN: &str = "ANGELBOT_PRIVATE_MODEL_PROXY_ORIGIN";
+        let cases = [
+            (ModelProtocol::OpenaiResponses, "/v1/responses"),
+            (ModelProtocol::OpenaiChatCompletions, "/v1/chat/completions"),
+            (ModelProtocol::AnthropicMessages, "/v1/messages"),
+        ];
+        if let Ok(origin) = std::env::var(ORIGIN) {
+            let input = [Message {
+                role: "user".into(),
+                content: "fixture".into(),
+                tool_calls: None,
+                tool_call_id: None,
+                tool_images: vec![],
+                protocol_state: None,
+            }];
+            for (protocol, _) in cases {
+                let provider = create_provider_with_credentials(
+                    &ProviderConfig {
+                        provider: "custom".into(),
+                        api_key: String::new(),
+                        model: "fixture".into(),
+                        base_url: format!("{origin}/v1"),
+                        max_tokens: 128,
+                        temperature: 0.4,
+                        protocol: Some(protocol),
+                        auth_mode: ModelAuthMode::None,
+                        credential_ref: None,
+                    },
+                    None,
+                )
+                .unwrap();
+                for _ in 0..2 {
+                    let failure = provider
+                        .chat_classified(&input, None, None)
+                        .await
+                        .unwrap_err();
+                    assert_eq!(failure.kind, LlmFailureKind::ServiceUnavailable);
+                }
+            }
+            return;
+        }
+        let unserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", unserved.local_addr().unwrap());
+        // If the proxy is bypassed, the local origin refuses immediately.
+        drop(unserved);
+        let proxy = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let proxy_url = format!("http://{}", proxy.server_addr());
+        let fixture_origin = origin.clone();
+        let fixture = std::thread::spawn(move || {
+            cases.map(|(_, route)| {
+                let mut addresses = [None; 2];
+                for address in &mut addresses {
+                    let request = proxy.recv_timeout(Duration::from_secs(8)).unwrap().unwrap();
+                    assert_eq!(request.url(), format!("{fixture_origin}{route}"));
+                    *address = request.remote_addr().copied();
+                    request
+                        .respond(tiny_http::Response::from_string("{}").with_status_code(503))
+                        .unwrap();
+                }
+                (
+                    route,
+                    addresses[0].is_some() && addresses[0] == addresses[1],
+                )
+            })
+        });
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([TEST, "--exact", "--nocapture"])
+            .env(ORIGIN, origin)
+            .env("HTTP_PROXY", proxy_url)
+            .env_remove("REQUEST_METHOD")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("ALL_PROXY")
+            .env("NO_PROXY", "")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let reused = fixture.join().unwrap();
+        assert!(
+            reused.iter().all(|(_, same_connection)| *same_connection),
+            "socket reuse through the configured proxy: {reused:?}"
+        );
+    }
 
     #[tokio::test]
     async fn model_adapters_report_the_same_classified_http_failures() {
@@ -267,6 +373,7 @@ mod tests {
         CloseTls,
         InvalidTls,
         CloseAfterRequest,
+        WaitAfterRequest,
         Unavailable,
         Available,
     }
@@ -293,6 +400,7 @@ mod tests {
         let observed = count.clone();
         let notify = accepted.clone();
         let task = tokio::spawn(async move {
+            let mut waiting = Vec::new();
             while let Ok((mut socket, _)) = listener.accept().await {
                 observed.fetch_add(1, Ordering::SeqCst);
                 notify.notify_one();
@@ -309,7 +417,10 @@ mod tests {
                         // which would test transient I/O rather than bad TLS.
                         while socket.read(&mut hello).await.unwrap_or(0) != 0 {}
                     }
-                    Reply::CloseAfterRequest | Reply::Unavailable | Reply::Available => {
+                    Reply::CloseAfterRequest
+                    | Reply::WaitAfterRequest
+                    | Reply::Unavailable
+                    | Reply::Available => {
                         let mut bytes = Vec::new();
                         let mut chunk = [0; 1024];
                         while bytes.len() < 8192 {
@@ -332,6 +443,8 @@ mod tests {
                             let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                         } else if matches!(reply, Reply::Unavailable) {
                             let _ = socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                        } else if matches!(reply, Reply::WaitAfterRequest) {
+                            waiting.push(socket);
                         }
                     }
                 }
@@ -363,7 +476,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transient_connect_failures_reconnect_only_twice() {
+    async fn transient_connect_failures_use_only_two_reconnects() {
         let target = fixture(Reply::CloseTls).await;
         let error = send_model_request(request(&target.url)).await.unwrap_err();
         assert!(
@@ -388,6 +501,56 @@ mod tests {
         let result = send_model_request(request(&format!("http://{address}/model"))).await;
         let target = startup.await.unwrap();
         assert_eq!(result.unwrap().status(), reqwest::StatusCode::OK);
+        assert_eq!(target.count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn second_reconnect_delivers_the_original_request_once() {
+        use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+        use std::net::SocketAddr;
+
+        struct Resolver {
+            attempts: AtomicUsize,
+            unavailable: SocketAddr,
+            available: SocketAddr,
+        }
+
+        impl Resolve for Resolver {
+            fn resolve(&self, _name: Name) -> Resolving {
+                let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+                let address = if attempt < 2 {
+                    self.unavailable
+                } else {
+                    self.available
+                };
+                Box::pin(async move { Ok(Box::new(std::iter::once(address)) as Addrs) })
+            }
+        }
+
+        // Reserve a TCP port without listening. Both initial attempts receive a
+        // real connection refusal, and the next resolves to the listening server.
+        let unavailable = tokio::net::TcpSocket::new_v4().unwrap();
+        unavailable.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let resolver = Arc::new(Resolver {
+            attempts: AtomicUsize::new(0),
+            unavailable: unavailable.local_addr().unwrap(),
+            available: listener.local_addr().unwrap(),
+        });
+        let target = fixture_on(listener, Reply::Available);
+        let request = reqwest::Client::builder()
+            .no_proxy()
+            .retry(reqwest::retry::never())
+            .dns_resolver(resolver.clone())
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap()
+            .post("http://reconnect.test/model")
+            .body("payload");
+
+        let response = send_model_request(request).await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(resolver.attempts.load(Ordering::SeqCst), 3);
         assert_eq!(target.count.load(Ordering::SeqCst), 1);
     }
 
@@ -420,6 +583,15 @@ mod tests {
                 "{reply:?}: {diagnostic}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn response_timeout_never_replays_a_delivered_model_request() {
+        let target = fixture(Reply::WaitAfterRequest).await;
+        let prepared = request(&target.url).timeout(Duration::from_millis(500));
+        let error = send_model_request(prepared).await.unwrap_err();
+        assert!(error.is_timeout() && !error.is_connect());
+        assert_eq!(target.count.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

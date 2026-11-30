@@ -1,27 +1,5 @@
-.workspace-reminders {
-  box-sizing: border-box;
-  width: min(100%, 560px);
-  margin: 12px auto;
-  border-top: 1px solid var(--color-border-muted);
-  color: var(--color-text);
-  text-align: left;
-}
+.workspace-reminders { margin-top: var(--ui-space-4); }
 
-.workspace-reminders-summary {
-  padding: 10px 0;
-  cursor: pointer;
-  color: var(--color-text-secondary);
-  font-size: var(--ui-size-caption);
-  line-height: 1.6;
-}
-
-.workspace-reminders-summary:focus-visible {
-  outline: 2px solid var(--color-accent-border);
-  outline-offset: 3px;
-  border-radius: var(--ui-radius-control);
-}
-
-.workspace-reminders-title { font-weight: 600; }
 .workspace-automation-indicator {
   padding: 6px 8px; border: 0; border-radius: var(--ui-radius-control);
   background: transparent; color: var(--color-text-secondary); font: inherit;
@@ -29,50 +7,25 @@
 }
 .workspace-automation-indicator:hover { background: var(--ui-hover); color: var(--color-text); }
 .workspace-automation-indicator:focus-visible { outline: 2px solid var(--color-accent-border); outline-offset: 2px; }
-.right-panel .workspace-reminders { width: auto; margin: 12px 0; }
-.right-panel .workspace-reminders-content { max-height: none; }
-.right-panel .workspace-reminders-counts { display: block; margin-left: 16px; }
-.right-panel .workspace-reminders-results li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 10px; }
-.right-panel .workspace-reminders-results .messages-empty-item-name { grid-column: 1 / -1; max-width: none; }
-.right-panel .workspace-reminders-result-detail { grid-column: 1; }
-.right-panel .workspace-reminders-results li > button { grid-column: 2; grid-row: 2; align-self: start; }
-.workspace-reminders-counts { margin-left: 10px; color: var(--color-muted); }
-.workspace-reminders-content {
+.workspace-automation-notice { display: inline-flex; align-items: center; min-width: 0; }
+.workspace-automation-receipt { display: inline-flex; gap: 3px; align-items: baseline; }
+.workspace-automation-receipt > span { overflow: hidden; text-overflow: ellipsis; }
+.workspace-automation-dismiss { flex: none; font-size: 16px; }
+.chat-header-right:has(.workspace-automation-notice) { max-width: calc(100% - 44px); min-width: 0; }
+
+.workspace-reminders-content { display: grid; gap: var(--ui-space-3); }
+.workspace-reminders-section h4 { margin: 0 0 var(--ui-space-2); font-size: var(--ui-size-sm); font-weight: 600; }
+.workspace-reminders-note { margin: var(--ui-space-1) 0 0; color: var(--color-muted); font-size: var(--ui-size-caption); line-height: 1.6; }
+.workspace-reminders-list li { flex-wrap: wrap; gap: var(--ui-space-1) var(--ui-space-2); }
+.workspace-reminders-list .messages-empty-item-name { min-width: 0; max-width: 100%; }
+.workspace-reminders-list .messages-empty-item-meta { flex-shrink: 1; }
+.workspace-reminders-results li {
   display: grid;
-  gap: 12px;
-  padding: 0 0 10px;
-  max-height: min(200px, 18vh);
-  overflow-y: auto;
-  overscroll-behavior: contain;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  padding: var(--ui-space-2) 0;
+  border-top: 1px solid var(--color-border-muted);
 }
-.workspace-reminders-section .messages-empty-section-title { margin-top: 0; font-weight: 500; }
-.workspace-reminders-note { margin: 6px 0 0; color: var(--color-muted); font-size: var(--ui-size-caption); line-height: 1.6; }
-.workspace-reminders-list .messages-empty-item-name { min-width: 0; }
-.workspace-reminders-results li { align-items: flex-start; }
-.workspace-reminders-result-detail { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.workspace-reminders-results .messages-empty-item-name { grid-column: 1 / -1; }
+.workspace-reminders-result-detail { min-width: 0; }
 .workspace-reminders-attention { color: var(--color-text); font-size: var(--ui-size-caption); font-weight: 600; }
-.workspace-reminders-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.workspace-reminders-actions button,
-.workspace-reminders-results li > button {
-  border: 1px solid var(--color-border-muted);
-  border-radius: var(--ui-radius-control);
-  padding: 4px 8px;
-  background: transparent;
-  color: var(--color-text-secondary);
-  font-size: var(--ui-size-caption);
-  cursor: pointer;
-}
-.workspace-reminders-actions button:focus-visible,
-.workspace-reminders-results li > button:focus-visible { outline: 2px solid var(--color-accent-border); outline-offset: 2px; }
-.workspace-reminders-results li > button { flex-shrink: 0; }
-
-@media (max-height: 600px) {
-  .workspace-reminders { margin-top: 6px; margin-bottom: 6px; }
-  .workspace-reminders-content { max-height: 12vh; }
-}
-
-@media (max-width: 600px) {
-  .workspace-reminders-counts { display: block; margin-left: 16px; }
-  .workspace-reminders-list li { align-items: flex-start; flex-direction: column; gap: 2px; }
-  .workspace-reminders-list .messages-empty-item-name { max-width: 100%; }
-}

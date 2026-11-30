@@ -1,3 +1,5 @@
+import type { ThinkingCapability } from '$stores/thinkingEffort';
+
 export type Session = {
   id: string;
   title: string;
@@ -176,6 +178,9 @@ export type Persona = {
   name: string;
   avatar: string;
   bio: string;
+  /** Absent on older local profiles, where bio held the whole communication style. */
+  interactionHabits?: string;
+  dialogueExamples?: string;
   languageStyle: LanguageStyle;
   tone: Tone;
   responseFormats: ResponseFormat[];
@@ -194,7 +199,6 @@ export type Persona = {
 export type TavernCharacterCard = {
   specVersion: string;
   personality: string;
-  scenario: string;
   mesExample: string;
   systemPrompt: string;
   postHistoryInstructions: string;
@@ -226,6 +230,8 @@ export type ApiConfig = {
   deployment?: string;
   maxTokens: number;
   temperature: number;
+  reasoning?: ThinkingCapability;
+  fastModeSupported?: boolean;
   /** 配置来源（只读，由系统设置） */
   source?: ConfigSource;
 };

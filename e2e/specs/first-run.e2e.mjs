@@ -59,10 +59,12 @@ async function openAutomationRecall() {
   await browser.$('.workbench-tabs').$('button=任务').click();
   const recall = await browser.$('.right-panel .workspace-reminders');
   await recall.waitForDisplayed({ timeout: 5_000 });
-  if (await recall.getAttribute('open') === null) await recall.$('summary').click();
+  await recall.$('button=查看事项').click();
+  const dialog = await browser.$('.workbench-record-dialog[role="dialog"]');
+  await dialog.waitForDisplayed({ timeout: 5_000 });
   assert.equal(await browser.$$('.chat-area > .workspace-reminders').length, 0,
     'historical automation recall must not reserve a conversation strip');
-  return recall;
+  return dialog;
 }
 
 function readImageJourneyMessages() {
@@ -124,21 +126,22 @@ describe('first-run desktop experience', () => {
     const composer = await browser.$('textarea[placeholder="给 AngelBot 发消息…"]');
     await composer.waitForDisplayed({ timeout: 20_000 });
 
-    const personalStarter = await browser.$('//button[contains(., "整理今天的安排")]');
-    await personalStarter.waitForDisplayed({ timeout: 20_000 });
-    await personalStarter.click();
-    assert.equal(
-      await composer.getValue(),
-      '帮我把今天要处理的事情整理成按优先级排序的行动清单。先问我缺少的关键信息。',
-    );
-    assert.equal((await browser.$$('.message-row.user')).length, 0, 'starter must only prepare a draft');
-    await personalStarter.waitForDisplayed({ reverse: true, timeout: 5_000 });
-    assert.equal(await personalStarter.isEnabled(), false);
-    await composer.clearValue();
-    await personalStarter.waitForDisplayed({ timeout: 5_000 });
-    assert.equal(await personalStarter.isEnabled(), true);
+    const modelNotice = await browser.$('.model-config-notice');
+    await modelNotice.waitForDisplayed({ timeout: 20_000 });
+    assert.match(await modelNotice.getText(), /尚未连接模型/);
+    const connect = await modelNotice.$('button=连接模型');
+    assert.ok(await connect.isDisplayed() && await connect.isEnabled());
+    assert.equal(await browser.$('//button[contains(., "整理今天的安排")]').isExisting(), false);
 
     const sendButton = await browser.$('button[title="发送"]');
+    const draft = '帮我整理今天的安排，我先把材料放在这里。';
+    await composer.setValue(draft);
+    assert.equal(await composer.getValue(), draft);
+    await sendButton.waitForEnabled({ timeout: 5_000 });
+    assert.equal((await browser.$$('.message-row.user')).length, 0, 'preparing a draft must not send it');
+    await composer.clearValue();
+    await sendButton.waitForEnabled({ reverse: true, timeout: 5_000 });
+
     // Real Tauri IPC extraction, not a browser/model mock. A rejected batch
     // must leave no chip, draft snapshot or phantom user turn.
     for (const [name, encoded, expected] of [
@@ -190,14 +193,18 @@ describe('first-run desktop experience', () => {
     }, process.env.ANGELBOT_DESKTOP_E2E_DOCX_BASE64, process.env.ANGELBOT_DESKTOP_E2E_XLSX_BASE64, process.env.ANGELBOT_DESKTOP_E2E_UTF16_BASE64);
     assert.deepEqual(dropAccepted, { over: true, drop: true });
     await browser.$('.composer-file-chip').waitForDisplayed({ timeout: 5_000 });
-    assert.match(await browser.$('.composer-attachment-note').getText(), /DOCX 只读取正文和表格文字/);
-    assert.match(await browser.$('.composer-attachment-note').getText(), /XLSX 读取保存的原始单元格值/);
+    assert.match(await browser.$('.composer-attachment-note').getText(), /普通附件的文字随消息发给模型/);
     assert.equal((await browser.$$('.composer-file-chip')).length, 3);
     assert.equal((await browser.$$('.composer-attachment-error')).length, 0);
     await browser.saveScreenshot(join(screenshotDir, 'docx-draft.png'));
+    const draftDocument = await browser.$('.composer-file-chip:nth-child(1) details');
+    await draftDocument.$('summary').click();
+    assert.match(await draftDocument.$('.text-attachment-details__note').getText(), /DOCX 只读取正文和表格文字/);
+    await draftDocument.$('summary').click();
     const draftSheet = await browser.$('.composer-file-chip:nth-child(2) details');
     await draftSheet.$('summary').click();
     await draftSheet.$('pre').waitForDisplayed({ timeout: 5_000 });
+    assert.match(await draftSheet.$('.text-attachment-details__note').getText(), /XLSX 读取保存的原始单元格值/);
     assert.equal(await browser.execute(() => document.activeElement.tagName), 'SUMMARY');
     await draftSheet.$('summary').click();
     await browser.waitUntil(async () => !(await draftSheet.$('pre').isDisplayed()), { timeout: 5_000 });
@@ -290,7 +297,8 @@ describe('first-run desktop experience', () => {
     const composer = await browser.$('textarea[placeholder="给 AngelBot 发消息…"]');
     const reminderRecall = await openAutomationRecall();
     assert.match(await reminderRecall.getText(), /核对今天的安排/);
-    assert.match(await reminderRecall.getText(), /待执行 1 · 今日已触发 0/);
+    const reminderSummary = await browser.$('.right-panel .workspace-reminders .workbench-record__meta');
+    assert.match(await reminderSummary.getText(), /待执行 1 · 今日已触发 0/);
     const reminder = (await browser.tauri.execute(({ core }) => core.invoke('get_automations')))
       .find((item) => item.executorKind === 'notification');
     assert.ok(reminder);
@@ -306,10 +314,12 @@ describe('first-run desktop experience', () => {
       await core.invoke('run_automation_now', { id: window.__angelbotE2eReminderId });
     });
     await browser.execute(() => window.dispatchEvent(new Event('focus')));
-    await browser.waitUntil(async () => /待执行 0 · 今日已触发 1/.test(await reminderRecall.getText()), {
+    await browser.waitUntil(async () => /待执行 0 · 今日已触发 1/.test(await reminderSummary.getText()), {
       timeout: 5_000, timeoutMsg: 'local reminder receipt did not return to the existing Main conversation',
     });
-    assert.match(await reminderRecall.getText(), /不代表任务已完成或系统通知已送达/);
+    const recallText = await reminderRecall.getText();
+    assert.match(recallText, /请在运行结果核对本次状态/);
+    assert.match(recallText, /本次未发送/);
     const reminderRuns = await browser.tauri.execute(({ core }) => core.invoke('get_automation_runs', {
       automationId: window.__angelbotE2eReminderId,
     }));
@@ -322,8 +332,7 @@ describe('first-run desktop experience', () => {
       settings: window.__angelbotE2eNotificationSettings,
     }));
     await browser.saveScreenshot(join(screenshotDir, 'daily-reminder-recall.png'));
-    // An expanded recall must leave a usable conversation and composer on
-    // small laptops, even when both sections contain several items.
+    // A long list has its own scrolling dialog on small laptops.
     await browser.tauri.execute(async ({ core }) => {
       window.__angelbotE2eLayoutReminderIds = [];
       for (let index = 0; index < 6; index++) {
@@ -338,17 +347,18 @@ describe('first-run desktop experience', () => {
       }
     });
     await browser.execute(() => window.dispatchEvent(new Event('focus')));
-    await browser.waitUntil(async () => /待执行 3 · 今日已触发 4/.test(await reminderRecall.getText()), { timeout: 5_000 });
+    await browser.waitUntil(async () => /待执行 3 · 今日已触发 4/.test(await reminderSummary.getText()), { timeout: 5_000 });
     await browser.setWindowSize(1200, 800);
+    await browser.saveScreenshot(join(screenshotDir, 'compact-reminder-recall.png'));
+    await reminderRecall.$('button=关闭').click();
+    await reminderRecall.waitForDisplayed({ reverse: true, timeout: 5_000 });
     const reminderLayout = await browser.execute(() => ({
       messagesHeight: document.querySelector('.messages')?.getBoundingClientRect().height,
       composerBottom: document.querySelector('.composer')?.getBoundingClientRect().bottom,
       viewportHeight: window.innerHeight,
     }));
-    assert.ok(reminderLayout.messagesHeight >= 120, `expanded recall must leave reading space: ${JSON.stringify(reminderLayout)}`);
+    assert.ok(reminderLayout.messagesHeight >= 120, `workbench summary must leave reading space: ${JSON.stringify(reminderLayout)}`);
     assert.ok(reminderLayout.composerBottom <= reminderLayout.viewportHeight + 1, `composer is clipped: ${JSON.stringify(reminderLayout)}`);
-    await browser.saveScreenshot(join(screenshotDir, 'compact-reminder-recall.png'));
-    await browser.setWindowSize(1200, 800);
     await browser.tauri.execute(async ({ core }) => {
       for (const id of window.__angelbotE2eLayoutReminderIds) await core.invoke('delete_automation', { id });
     });
@@ -512,10 +522,13 @@ describe('first-run desktop experience', () => {
     assert.equal('output' in recalledAutomation.latestRun, false, 'recall must not expose raw process output');
     await browser.tauri.execute(() => window.dispatchEvent(new Event('focus')));
     const automationResultRecall = await openAutomationRecall();
-    await browser.waitUntil(async () => /主 Agent 已结束/.test(await automationResultRecall.getText()), {
+    const recalledDailyResult = await automationResultRecall.$('.//ul[contains(@class,"workspace-reminders-results")]/li[.//span[text()="每日邮件行动清单"]]');
+    await recalledDailyResult.waitForDisplayed({ timeout: 5_000 });
+    await browser.waitUntil(async () => /^已完成 ·/.test(await recalledDailyResult.$('.workspace-reminders-result-detail').getText()), {
       timeout: 5_000, timeoutMsg: 'automation result did not reach the existing Main conversation recall',
     });
     await browser.saveScreenshot(join(screenshotDir, 'daily-automation-result.png'));
+    await automationResultRecall.$('button=关闭').click();
     assert.equal(
       completedAutomation.messages.length,
       beforeAutomationTimeline.length + 1,
@@ -534,10 +547,17 @@ describe('first-run desktop experience', () => {
     await navigatePrimary('自动化');
     const dailyAutomationCard = await browser.$('//article[contains(@class,"automation-card")][.//h3[text()="每日邮件行动清单"]]');
     await dailyAutomationCard.waitForDisplayed({ timeout: 10_000 });
-    assert.match(await dailyAutomationCard.$('.automation-status').getText(), /已完成/);
-    assert.match(await dailyAutomationCard.getText(), /下次执行/);
-    assert.doesNotMatch(await dailyAutomationCard.getText(), /已暂停/);
-    await dailyAutomationCard.$('button*=查看结果').click();
+    assert.doesNotMatch(await dailyAutomationCard.getText(), /已暂停|已完成/);
+    assert.equal(await dailyAutomationCard.$('[role="switch"]').getAttribute('aria-checked'), 'true');
+    await dailyAutomationCard.$('button=详情').click();
+    const dailyHistory = await browser.$('.automation-history-dialog[role="dialog"]');
+    await dailyHistory.waitForDisplayed({ timeout: 5_000 });
+    assert.match(await dailyHistory.getText(), /每日邮件行动清单 · 任务详情/);
+    assert.match(await dailyHistory.$('.automation-status').getText(), /已完成/);
+    await dailyHistory.$('[aria-label="运行记录"]').waitForDisplayed();
+    const viewDailyResult = await dailyHistory.$('button=查看结果');
+    await viewDailyResult.waitForDisplayed({ timeout: 5_000 });
+    await viewDailyResult.click();
     await browser.$('.chat-area').waitForDisplayed({ timeout: 10_000 });
     await browser.waitUntil(async () =>
       (await browser.$('.messages').getText()).includes('自动化已执行：已整理今日待处理邮件，未发送任何邮件。'), {
@@ -632,11 +652,15 @@ describe('first-run desktop experience', () => {
     await settingsDialog.$('button=模型与 API').click();
     await browser.waitUntil(async () => (await settingsDialog.$('.settings-page-title').getText()) === '模型与 API', { timeout: 5_000 });
     assert.equal(await settingsDialog.$('button=模型与 API').getAttribute('aria-current'), 'page');
-    await settingsDialog.$('.model-provider-grid select').waitForDisplayed({ timeout: 5_000 });
-    await settingsDialog.$('#model-api-key').waitForDisplayed({ timeout: 5_000 });
-    await settingsDialog.$('button=高级选项').click();
-    await settingsDialog.$('h3=默认模型').waitForDisplayed({ timeout: 5_000 });
-    await settingsDialog.$('input[aria-label="模型标识"]').waitForDisplayed({ timeout: 5_000 });
+    assert.equal(await settingsDialog.$('input[aria-label="模型标识"]').isExisting(), false);
+    await settingsDialog.$('button=配置当前连接').click();
+    const modelDialog = await browser.$('.model-connection-dialog[role="dialog"]');
+    await modelDialog.waitForDisplayed({ timeout: 5_000 });
+    // The isolated default is Anthropic, which has a fixed API-key method.
+    assert.equal(await modelDialog.$('label=认证方式').isExisting(), false);
+    await modelDialog.$('#model-api-key').waitForDisplayed({ timeout: 5_000 });
+    await modelDialog.$('h3=默认模型').waitForDisplayed({ timeout: 5_000 });
+    await modelDialog.$('input[aria-label="模型标识"]').waitForDisplayed({ timeout: 5_000 });
     await browser.execute(() => document.documentElement.classList.remove('dark'));
     await browser.pause(200);
     await browser.saveScreenshot(join(screenshotDir, 'model-settings.png'));
@@ -644,6 +668,32 @@ describe('first-run desktop experience', () => {
     await browser.pause(200);
     await browser.saveScreenshot(join(screenshotDir, 'model-settings-dark.png'));
     await browser.execute((restoreDark) => document.documentElement.classList.toggle('dark', restoreDark), preferredDark);
+    await modelDialog.$('button=返回').click();
+    await modelDialog.waitForExist({ reverse: true, timeout: 5_000 });
+    const customProvider = await settingsDialog.$('button=自定义 API');
+    await customProvider.click();
+    const customEditor = await browser.$('.model-connection-dialog[role="dialog"]');
+    await customEditor.waitForDisplayed({ timeout: 5_000 });
+    const authLabel = await customEditor.$('label=认证方式');
+    const authId = await authLabel.getAttribute('for');
+    assert.ok(authId, 'authentication label must identify the method selector');
+    const authMode = await customEditor.$(`select[id="${authId}"]`);
+    assert.equal(await authMode.getValue(), 'api_key');
+    // WebView2's embedded driver does not emit a change when clicking an option.
+    await browser.execute((id) => {
+      const select = document.getElementById(id);
+      if (!(select instanceof HTMLSelectElement)) throw new Error('authentication method control is missing');
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(select, 'none');
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    }, authId);
+    await customEditor.$('#model-api-key').waitForExist({ reverse: true, timeout: 5_000 });
+    assert.equal(await authMode.getValue(), 'none');
+    await customEditor.$('button=返回').click();
+    await browser.$('button=放弃修改').click();
+    await customEditor.waitForExist({ reverse: true, timeout: 5_000 });
+    await browser.waitUntil(() => customProvider.isFocused(), {
+      timeout: 5_000, timeoutMsg: 'discarding the connection draft must return focus to its provider',
+    });
 
     // The real local stdio child exercises settings, Tauri lifecycle commands,
     // and fresh tool discovery without a network service or model credential.
@@ -873,7 +923,11 @@ describe('first-run desktop experience', () => {
       async () => (await browser.$('.session-item-select.active .session-item-title').getText()) === 'Desktop E2E Project',
       { timeout: 10_000, timeoutMsg: 'project workspace did not become active after quick switch' },
     );
-    await browser.$('.workspace-reminders').waitForExist({ reverse: true, timeout: 5_000 });
+    const projectRecall = await openAutomationRecall();
+    assert.doesNotMatch(await projectRecall.getText(), /核对今天的安排|每日邮件行动清单/,
+      'project records must not include personal reminders or automation results');
+    await projectRecall.$('button=关闭').click();
+    await browser.$('[aria-label="关闭工作侧栏"]').click();
     await browser.execute((id) => {
       window.__angelbotE2eProjectSessionId = id;
     }, createdProject.session.id);
@@ -1064,21 +1118,25 @@ describe('first-run desktop experience', () => {
     });
     const approvedFileLocator = await browser.$(approvedFileSelector);
     await approvedFileLocator.click();
-    const approvedFileEntry = await browser.$('//button[contains(@class,"file-item")][contains(.,"approved-by-e2e.txt")]');
-    await approvedFileEntry.waitForDisplayed({ timeout: 20_000 });
-    await browser.waitUntil(
-      async () => (await approvedFileEntry.getAttribute('aria-current')) === 'true',
-      { timeout: 10_000, timeoutMsg: 'file locator did not select the approved project file' },
-    );
     const approvedPreview = await browser.$('.file-preview');
     await approvedPreview.waitForDisplayed({ timeout: 10_000 });
     assert.match(await approvedPreview.getText(), /approved desktop E2E file content/);
-    assert.equal(await browser.$$('//button[contains(@class,"file-item")][contains(.,"rejected-by-e2e.txt")]').length, 0);
-    // In the wide workbench the file list stays beside the preview.
-    await approvedPreview.$('button=关闭').click();
+    assert.equal(await approvedPreview.$('h3').getAttribute('aria-label'), 'approved-by-e2e.txt');
+    // The compact workbench shows the preview by itself. Closing it must
+    // reveal the selected file in the tree at either window size.
+    const returnToFiles = await browser.$('.right-panel-back');
+    if (await returnToFiles.isDisplayed()) {
+      await returnToFiles.click();
+    } else {
+      await approvedPreview.$('button=关闭').click();
+    }
     await approvedPreview.waitForExist({ reverse: true, timeout: 5_000 });
+    const approvedFileEntry = await browser.$('button[aria-label="打开 approved-by-e2e.txt"]');
     await approvedFileEntry.waitForDisplayed({ timeout: 5_000 });
     assert.equal(await approvedFileEntry.getAttribute('aria-current'), 'true');
+    assert.equal(await browser.$$('button[aria-label="打开 rejected-by-e2e.txt"]').length, 0);
+    await browser.$('[aria-label="关闭工作侧栏"]').click();
+    await browser.$('.right-panel').waitForExist({ reverse: true, timeout: 5_000 });
 
     // Exercise the visible permission-management path against the real IPC and
     // SQLite manager. The fixture is feature-gated inside the desktop E2E build;
@@ -1221,17 +1279,18 @@ describe('first-run desktop experience', () => {
     await browser.waitUntil(() => existsSync(ownedStopStarted), {
       timeout: 10_000, interval: 100, timeoutMsg: 'owned stop fixture did not actually start',
     });
-    await automationPage.$('button=刷新').click();
+    await automationPage.$('button[aria-label="刷新"]').click();
     const ownedStopCard = await browser.$('//article[contains(@class,"automation-card")][.//h3[text()="停止本次执行检查"]]');
     await ownedStopCard.waitForDisplayed({ timeout: 10_000 });
-    const ownedStopDetails = await ownedStopCard.$('details.automation-card-details');
-    if (await ownedStopDetails.getAttribute('open') === null) await ownedStopDetails.$('summary').click();
-    const stopButton = await ownedStopCard.$('button=停止本次执行');
+    await ownedStopCard.$('button=详情').click();
+    const stopDetails = await browser.$('.automation-history-dialog[role="dialog"]');
+    const stopButton = await stopDetails.$('button=停止本次执行');
     await stopButton.waitForDisplayed({ timeout: 10_000 });
     await stopButton.waitForEnabled({ timeout: 10_000 });
     const ownedStopPid = Number(readFileSync(ownedStopStarted, 'utf8'));
     assert.ok(Number.isInteger(ownedStopPid) && ownedStopPid > 0);
     process.kill(ownedStopPid, 0);
+    await stopDetails.$('button=关闭').click();
     await returnToProjectConversation();
     await browser.$('.chat-area').waitForDisplayed({ timeout: 10_000 });
     for (const decision of ['rejected', 'approved']) {
@@ -1301,10 +1360,11 @@ describe('first-run desktop experience', () => {
     }, { timeout: 10_000, timeoutMsg: 'owned stop did not finalize after process cleanup' });
     assert.throws(() => process.kill(ownedStopPid, 0), 'owned process must have exited before final receipt');
     const recall = await openAutomationRecall();
-    await browser.waitUntil(async () => (await recall.getText()).includes('本次已停止'), {
+    const stoppedRecall = await recall.$('.//ul[contains(@class,"workspace-reminders-results")]/li[.//span[text()="停止本次执行检查"]]');
+    await stoppedRecall.waitForDisplayed({ timeout: 5_000 });
+    await browser.waitUntil(async () => /^已停止 ·/.test(await stoppedRecall.$('.workspace-reminders-result-detail').getText()), {
       timeout: 5_000, timeoutMsg: 'Main conversation did not recall the final stop result',
     });
-    const stoppedRecall = await recall.$('.//ul[contains(@class,"workspace-reminders-results")]/li[.//span[text()="停止本次执行检查"]]');
     assert.doesNotMatch(await stoppedRecall.getText(), /退出码/, 'an intentional stop must not look like a failed exit');
     await browser.waitUntil(async () => (await browser.$('.messages')).getText().then(text => text.includes('停止请求已接受')), {
       timeout: 10_000, timeoutMsg: 'Main did not explain the accepted stop request',
@@ -1330,11 +1390,18 @@ describe('first-run desktop experience', () => {
     assert.ok(!Object.hasOwn(stopOutput, 'status'));
     assert.equal((await browser.$$('vite-error-overlay')).length, 0);
     await browser.saveScreenshot(join(mainStopEvidenceDir, 'main-automation-stop-result.png'));
+    await recall.$('button=关闭').click();
     await browser.$('[aria-label="关闭工作侧栏"]').click();
     await navigatePrimary('自动化');
     await browser.$('.automation-page').waitForDisplayed({ timeout: 10_000 });
-    await browser.waitUntil(async () => (await browser.$('//article[contains(@class,"automation-card")][.//h3[text()="停止本次执行检查"]]').getText()).includes('已停止'), { timeout: 5_000 });
+    const stoppedTask = await browser.$('article[aria-label="停止本次执行检查"]');
+    await stoppedTask.waitForDisplayed();
+    assert.doesNotMatch(await stoppedTask.getText(), /已停止/);
+    await stoppedTask.$('button=详情').click();
+    const stoppedDetails = await browser.$('.automation-history-dialog[role="dialog"]');
+    await browser.waitUntil(async () => (await stoppedDetails.getText()).includes('已停止'), { timeout: 5_000 });
     await browser.saveScreenshot(join(screenshotDir, 'automation-owned-stop.png'));
+    await stoppedDetails.$('button=关闭').click();
     await browser.tauri.execute(async ({ core }) => {
       await core.invoke('delete_automation', { id: window.__angelbotE2eOwnedStopId });
       await core.invoke('set_work_directory', { path: window.__angelbotE2ePreviousScriptRoot });
@@ -1370,7 +1437,7 @@ describe('first-run desktop experience', () => {
     await activityTab.click();
     assert.equal(await activityTab.getAttribute('aria-pressed'), 'true');
     await browser.$('.workspace-activity-panel').waitForDisplayed({ timeout: 20_000 });
-    const completedDelegation = await browser.$('//ol[contains(@class,"workspace-activity-panel__list")]/li[contains(@class,"is-completed")][.//strong[contains(.,"AngelBot 的公开测试资料")]]');
+    const completedDelegation = await browser.$('//li[contains(@class,"is-completed")]/button[@data-delegation-id][contains(.,"AngelBot 的公开测试资料")]');
     await completedDelegation.waitForDisplayed({ timeout: 10_000 });
     assert.match(await completedDelegation.getText(), /AngelBot 的公开测试资料/);
     assert.match(await completedDelegation.getText(), /已完成/);
@@ -1574,7 +1641,7 @@ describe('first-run desktop experience', () => {
     // Revoke the isolated fixture before approval so no real app can launch.
     await browser.$('textarea[placeholder="给 AngelBot 发消息…"]').setValue('打开测试记事本。');
     await browser.$('button[title="发送"]').click();
-    await waitForVisible(browser, '//*[contains(text(), "打开已信任应用：notepad")]', { timeout: 20_000 });
+    await waitForVisible(browser, '//*[contains(text(), "打开已信任应用：Windows Notepad")]', { timeout: 20_000 });
     await browser.tauri.execute(async ({ core }) => {
       const apps = await core.invoke('get_desktop_trusted_apps');
       const app = apps.find((item) => item.id === 'notepad');

@@ -8,6 +8,32 @@ vi.mock('@tauri-apps/plugin-process', () => ({ relaunch: vi.fn() }));
 vi.mock('$lib/commands/runtime-health', () => ({ getRuntimeHealth: vi.fn() }));
 
 describe('RuntimeHealthPanel', () => {
+  it('puts optional capability status in the chat header and returns keyboard focus when closed', async () => {
+    const check = vi.mocked(getRuntimeHealth).mockResolvedValueOnce({
+      status: 'degraded', delegationAvailable: false,
+      issues: [{ code: 'delegation_unavailable', severity: 'warning', title: '子代理暂不可用',
+        detail: '主对话仍可使用。', recoveryAction: 'restart' }],
+    });
+    vi.stubEnv('MODE', 'development');
+    const notice = render(<RuntimeHealthNotice renderHeader={(status) => <header>{status}</header>} />);
+    try {
+      const summary = await screen.findByLabelText('运行状态，子代理暂不可用');
+      expect(summary.closest('header')).toBeInTheDocument();
+      expect(summary.parentElement).not.toHaveAttribute('open');
+      fireEvent.click(summary);
+      const restart = screen.getByRole('button', { name: '重新启动 AngelBot' });
+      restart.focus();
+      fireEvent.keyDown(restart, { key: 'Escape' });
+      expect(summary.parentElement).not.toHaveAttribute('open');
+      expect(summary).toHaveFocus();
+      expect(check).toHaveBeenCalledTimes(1);
+    } finally {
+      notice.unmount();
+      check.mockClear();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('定时调度未启动时显示手动恢复，不提供会沿用登录参数的重启按钮', () => {
     render(<RuntimeHealthPanel health={{
       status: 'degraded', delegationAvailable: true,

@@ -192,15 +192,23 @@ pub(crate) fn resolve_reply_memory_controls(
 #[tauri::command]
 pub fn get_learned_preferences(
     state: State<AppState>,
+    query: Option<String>,
 ) -> Result<Vec<crate::agent::adaptive_constraints::LearnedPreference>, String> {
-    get_learned_preferences_impl(&state)
+    get_learned_preferences_impl(&state, query.as_deref())
 }
 
 pub(crate) fn get_learned_preferences_impl(
     state: &AppState,
+    query: Option<&str>,
 ) -> Result<Vec<crate::agent::adaptive_constraints::LearnedPreference>, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
-    crate::agent::adaptive_constraints::learned_preferences(&conn)
+    match query.map(str::trim).filter(|query| !query.is_empty()) {
+        Some(query) => {
+            crate::agent::adaptive_constraints::find_preferences(&conn, query, 50, true, false)
+                .map(|result| result.records)
+        }
+        None => crate::agent::adaptive_constraints::learned_preferences(&conn),
+    }
 }
 
 #[tauri::command]
@@ -260,6 +268,7 @@ pub struct MemoryInput {
     pub content: String,
     pub importance: i32,
     pub source: String,
+    #[serde(rename = "isPermanent", alias = "is_permanent")]
     pub is_permanent: Option<bool>,
     /// Direct writes are only accepted after a user explicitly confirms the
     /// addition in the knowledge UI. Background learning and agent tools use
@@ -380,67 +389,15 @@ fn list_memories(
         .map_err(|e| e.to_string())
 }
 
-/// Internal version for use from handle_dev_command (accepts &AppState).
-pub fn get_memory_stats_impl(state: &AppState) -> Result<serde_json::Value, String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    let total: i64 = conn
-        .query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
-        .unwrap_or(0);
-    let active: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM memories WHERE forget_stage = 'active'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    let summarized: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM memories WHERE forget_stage = 'summarized'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    let archived: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM memories WHERE forget_stage = 'archived'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    let deleted: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM memories WHERE forget_stage = 'deleted'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    let permanent: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM memories WHERE is_permanent = 1",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    let with_embeddings: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM memories WHERE embedding IS NOT NULL",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    Ok(serde_json::json!({
-        "total": total,
-        "active": active,
-        "summarized": summarized,
-        "archived": archived,
-        "deleted": deleted,
-        "permanent": permanent,
-        "withEmbeddings": with_embeddings,
-    }))
-}
-
 #[tauri::command]
 pub fn save_memory(state: State<AppState>, memory: MemoryInput) -> Result<String, String> {
+    save_memory_for_state(&state, memory)
+}
+
+pub(crate) fn save_memory_for_state(
+    state: &AppState,
+    memory: MemoryInput,
+) -> Result<String, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     save_memory_impl(&conn, memory)
 }
@@ -619,6 +576,7 @@ fn delete_memory_in_conn(conn: &Connection, id: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM memory_index WHERE memory_id = ?1", [id])
         .map_err(|e| e.to_string())?;
+    purge_memory_embedding(&tx, id)?;
     tx.execute("DELETE FROM memories WHERE id = ?1", [id])
         .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())
@@ -701,23 +659,7 @@ fn update_memory_record(
     }
 
     if existing.2 != content {
-        let has_vector_table: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='memory_vectors' AND type='table')",
-            [], |row| row.get(0),
-        ).map_err(|e| e.to_string())?;
-        if has_vector_table {
-            let rowid = conn
-                .query_row(
-                    "SELECT rowid FROM memory_vector_map WHERE memory_id=?1",
-                    [id],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?;
-            if let Some(rowid) = rowid {
-                crate::vector_store::delete_embedding(conn, rowid)?;
-            }
-        }
+        invalidate_memory_vector(conn, id)?;
     }
     let changed = conn
         .execute(
@@ -758,8 +700,58 @@ fn update_memory_record(
     transaction.commit().map_err(|e| e.to_string())
 }
 
+fn has_memory_vector_table(conn: &Connection) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='memory_vectors' AND type='table')",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn invalidate_memory_vector(conn: &Connection, id: &str) -> Result<(), String> {
+    if has_memory_vector_table(conn)? {
+        let rowid = conn
+            .query_row(
+                "SELECT rowid FROM memory_vector_map WHERE memory_id = ?1",
+                [id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(rowid) = rowid {
+            crate::vector_store::delete_embedding(conn, rowid)?;
+        }
+    }
+    Ok(())
+}
+
+fn purge_memory_embedding(conn: &Connection, id: &str) -> Result<(), String> {
+    invalidate_memory_vector(conn, id)?;
+    conn.execute("DELETE FROM memory_vector_map WHERE memory_id = ?1", [id])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub(super) fn clear_memory_vectors(conn: &Connection) -> Result<(), String> {
+    if has_memory_vector_table(conn)? {
+        conn.execute("DELETE FROM memory_vectors", [])
+            .map_err(|e| e.to_string())?;
+    }
+    conn.execute("DELETE FROM memory_vector_map", [])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[tauri::command]
 pub fn update_memory(state: State<AppState>, req: UpdateMemoryRequest) -> Result<(), String> {
+    update_memory_for_state(&state, req)
+}
+
+pub(crate) fn update_memory_for_state(
+    state: &AppState,
+    req: UpdateMemoryRequest,
+) -> Result<(), String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     update_memory_impl(&conn, req)
 }
@@ -913,12 +905,25 @@ pub fn set_memory_permanent(
     id: String,
     permanent: bool,
 ) -> Result<(), String> {
+    set_memory_permanent_impl(&state, &id, permanent)
+}
+
+pub(crate) fn set_memory_permanent_impl(
+    state: &AppState,
+    id: &str,
+    permanent: bool,
+) -> Result<(), String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
-    conn.execute(
-        "UPDATE memories SET is_permanent = ?1, updated_at = ?2 WHERE id = ?3",
-        params![permanent as i32, Utc::now().timestamp(), id],
-    )
-    .map_err(|e| e.to_string())?;
+    let changed = conn
+        .execute(
+            "UPDATE memories SET is_permanent = ?1, updated_at = ?2
+             WHERE id = ?3 AND superseded_by IS NULL AND forget_stage != 'deleted'",
+            params![permanent, Utc::now().timestamp(), id],
+        )
+        .map_err(|e| e.to_string())?;
+    if changed == 0 {
+        return Err("找不到可修改的记忆。".into());
+    }
     Ok(())
 }
 
@@ -1010,12 +1015,18 @@ pub(crate) fn forget_memory_in_conn(conn: &Connection, id: &str) -> Result<(), S
 #[tauri::command]
 pub fn permanently_delete_memory(state: State<AppState>, id: String) -> Result<(), String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    mark_memory_deleted(&tx, &id, Utc::now().timestamp())?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
+fn mark_memory_deleted(conn: &Connection, id: &str, now: i64) -> Result<(), String> {
     conn.execute(
-        "UPDATE memories SET forget_stage = 'deleted', updated_at = ?1 WHERE id = ?2",
-        params![Utc::now().timestamp(), id],
+        "UPDATE memories SET forget_stage = 'deleted', embedding = NULL, updated_at = ?1 WHERE id = ?2",
+        params![now, id],
     )
     .map_err(|e| e.to_string())?;
-    Ok(())
+    purge_memory_embedding(conn, id)
 }
 
 #[tauri::command]
@@ -1024,16 +1035,36 @@ pub fn cleanup_archived_memories(
     older_than_days: i32,
 ) -> Result<i32, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
-    let cutoff = Utc::now().timestamp() - (older_than_days as i64 * 86400);
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let deleted =
+        mark_expired_archived_memories_deleted(&tx, Utc::now().timestamp(), older_than_days)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(deleted)
+}
 
-    let deleted = conn
-        .execute(
-            "UPDATE memories SET forget_stage = 'deleted', updated_at = ?1 WHERE forget_stage = 'archived' AND superseded_by IS NULL AND updated_at < ?1",
-            params![Utc::now().timestamp(), cutoff],
+fn mark_expired_archived_memories_deleted(
+    conn: &Connection,
+    now: i64,
+    days: i32,
+) -> Result<i32, String> {
+    let cutoff = now - i64::from(days) * 86400;
+    let mut stmt = conn
+        .prepare(
+            "UPDATE memories SET forget_stage = 'deleted', embedding = NULL, updated_at = ?1
+             WHERE forget_stage = 'archived' AND is_permanent = 0
+                   AND superseded_by IS NULL AND updated_at < ?2
+             RETURNING id",
         )
         .map_err(|e| e.to_string())?;
-
-    Ok(deleted as i32)
+    let deleted = stmt
+        .query_map(params![now, cutoff], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    for id in &deleted {
+        purge_memory_embedding(conn, id)?;
+    }
+    Ok(deleted.len() as i32)
 }
 
 // ============================================
@@ -1186,11 +1217,14 @@ pub fn update_memory_embedding(
     let embedding_bytes = bincode::serialize(&embedding).map_err(|e| e.to_string())?;
 
     let conn = state.db.lock().map_err(|e| e.to_string())?;
-    conn.execute(
-        "UPDATE memories SET embedding = ?1, updated_at = ?2 WHERE id = ?3",
+    let changed = conn.execute(
+        "UPDATE memories SET embedding = ?1, updated_at = ?2 WHERE id = ?3 AND forget_stage != 'deleted'",
         params![embedding_bytes, Utc::now().timestamp(), memory_id],
     )
     .map_err(|e| e.to_string())?;
+    if changed == 0 {
+        return Err("找不到可生成向量的记忆。".into());
+    }
 
     // Also sync to vector store for KNN search
     let f32_emb: Vec<f32> = embedding.iter().map(|&x| x as f32).collect();
@@ -1212,7 +1246,7 @@ pub fn batch_update_embeddings(state: State<AppState>) -> Result<i32, String> {
 
     // Get all memories without embeddings
     let mut stmt = conn
-        .prepare("SELECT id, content FROM memories WHERE embedding IS NULL")
+        .prepare("SELECT id, content FROM memories WHERE embedding IS NULL AND forget_stage != 'deleted'")
         .map_err(|e| e.to_string())?;
 
     let memories: Vec<(String, String)> = stmt
@@ -1389,9 +1423,10 @@ pub fn truncate_memory_content(
     keep_ratio: Option<f64>,
 ) -> Result<ForgetAction, String> {
     let ratio = keep_ratio.unwrap_or(0.5); // Default: keep 50%
-    let char_limit = (current_content.len() as f64 * ratio) as usize;
+    let char_count = current_content.chars().count();
+    let char_limit = (char_count as f64 * ratio) as usize;
 
-    let truncated = if current_content.len() <= char_limit {
+    let truncated = if char_count <= char_limit {
         current_content.clone()
     } else {
         // Find a good truncation point (end of sentence or word)
@@ -1417,6 +1452,39 @@ pub fn truncate_memory_content(
     })
 }
 
+fn truncate_for_forgetting(content: &str) -> String {
+    if content.len() <= 100 {
+        return content.to_owned();
+    }
+    let half = content.chars().count() / 2;
+    let mut truncated: String = content.chars().take(half).collect();
+    truncated.push_str("...");
+    truncated
+}
+
+fn summarize_for_forgetting(
+    conn: &Connection,
+    id: &str,
+    content: String,
+    now: i64,
+    decay_factor: Option<f64>,
+) -> Result<String, String> {
+    let truncated = truncate_for_forgetting(&content);
+    conn.execute(
+        "UPDATE memories SET content = ?1, forget_stage = 'summarized',
+                             decay_factor = COALESCE(?2, decay_factor), updated_at = ?3,
+                             embedding = CASE WHEN content <> ?1 THEN NULL ELSE embedding END,
+                             content_hash = CASE WHEN content <> ?1 THEN NULL ELSE content_hash END
+         WHERE id = ?4",
+        params![truncated, decay_factor, now, id],
+    )
+    .map_err(|e| e.to_string())?;
+    if truncated != content {
+        invalidate_memory_vector(conn, id)?;
+    }
+    Ok(truncated)
+}
+
 #[tauri::command]
 pub fn process_forgetting_stage(
     state: State<AppState>,
@@ -1425,73 +1493,58 @@ pub fn process_forgetting_stage(
     _use_llm: Option<bool>,
 ) -> Result<ForgetAction, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
 
     // Get current memory
-    let (current_content, _current_stage): (String, String) = conn
+    let current_content: String = tx
         .query_row(
-            "SELECT content, forget_stage FROM memories WHERE id = ?1 AND superseded_by IS NULL AND forget_stage NOT IN ('paused', 'deleted')",
+            "SELECT content FROM memories WHERE id = ?1 AND superseded_by IS NULL AND forget_stage NOT IN ('paused', 'deleted')",
             params![memory_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
 
     let now = Utc::now().timestamp();
 
-    match target_stage.as_str() {
+    let action = match target_stage.as_str() {
         "summarized" => {
             // Stage 1: Truncate to 50%
-            let truncated = if current_content.len() > 100 {
-                let half = current_content.len() / 2;
-                format!("{}...", &current_content[..half])
-            } else {
-                current_content.clone()
-            };
-
-            conn.execute(
-                "UPDATE memories SET content = ?1, forget_stage = 'summarized', updated_at = ?2 WHERE id = ?3",
-                params![truncated, now, memory_id],
-            )
-            .map_err(|e| e.to_string())?;
-
-            Ok(ForgetAction {
+            let truncated = summarize_for_forgetting(&tx, &memory_id, current_content, now, None)?;
+            ForgetAction {
                 memory_id,
                 stage: "summarized".to_string(),
                 action: "truncated".to_string(),
                 new_content: Some(truncated),
-            })
+            }
         }
         "archived" => {
             // Stage 2: Archive the memory
-            conn.execute(
+            tx.execute(
                 "UPDATE memories SET forget_stage = 'archived', updated_at = ?1 WHERE id = ?2",
                 params![now, memory_id],
             )
             .map_err(|e| e.to_string())?;
-
-            Ok(ForgetAction {
+            ForgetAction {
                 memory_id,
                 stage: "archived".to_string(),
                 action: "archived".to_string(),
                 new_content: None,
-            })
+            }
         }
         "deleted" => {
             // Stage 3: Mark as deleted (soft delete)
-            conn.execute(
-                "UPDATE memories SET forget_stage = 'deleted', updated_at = ?1 WHERE id = ?2",
-                params![now, memory_id],
-            )
-            .map_err(|e| e.to_string())?;
-
-            Ok(ForgetAction {
+            mark_memory_deleted(&tx, &memory_id, now)?;
+            ForgetAction {
                 memory_id,
                 stage: "deleted".to_string(),
                 action: "deleted".to_string(),
                 new_content: None,
-            })
+            }
         }
-        _ => Err(format!("Unknown target stage: {}", target_stage)),
-    }
+        _ => return Err(format!("Unknown target stage: {}", target_stage)),
+    };
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(action)
 }
 
 // ============================================
@@ -1562,6 +1615,8 @@ fn run_batch_forgetting_in_conn(
     archive_threshold: Option<i32>,
     delete_threshold: Option<i32>,
 ) -> Result<BatchForgetResult, String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let conn = &tx;
     let now = Utc::now().timestamp();
     let archive_days = archive_threshold.unwrap_or(30); // Archive after 30 days
     let delete_days = delete_threshold.unwrap_or(90); // Delete after 90 days
@@ -1599,7 +1654,7 @@ fn run_batch_forgetting_in_conn(
 
     let seconds_per_day = 86400.0;
 
-    for (id, frequency, last_mentioned, current_decay, _content) in memories {
+    for (id, frequency, last_mentioned, current_decay, content) in memories {
         if let Some(last_ts) = last_mentioned {
             let days_elapsed = (now - last_ts) as f64 / seconds_per_day;
             let new_decay = current_decay * 0.9_f64.powf(days_elapsed);
@@ -1607,34 +1662,8 @@ fn run_batch_forgetting_in_conn(
             // Calculate score
             let score = frequency as f64 * new_decay;
 
-            // Determine new stage
-            let (new_stage, _should_truncate) = if score < 0.5 {
-                ("summarized", true)
-            } else {
-                ("active", false)
-            };
-
-            if new_stage == "summarized" {
-                // Truncate content
-                let current_content = conn
-                    .query_row(
-                        "SELECT content FROM memories WHERE id = ?1",
-                        params![id],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .unwrap_or_default();
-
-                let truncated = if current_content.len() > 100 {
-                    format!("{}...", &current_content[..current_content.len() / 2])
-                } else {
-                    current_content
-                };
-
-                conn.execute(
-                    "UPDATE memories SET decay_factor = ?1, forget_stage = ?2, content = ?3, updated_at = ?4 WHERE id = ?5",
-                    params![new_decay, new_stage, truncated, now, id],
-                )
-                .map_err(|e| e.to_string())?;
+            if score < 0.5 {
+                summarize_for_forgetting(conn, &id, content, now, Some(new_decay))?;
                 result.summarized += 1;
             } else {
                 conn.execute(
@@ -1652,91 +1681,63 @@ fn run_batch_forgetting_in_conn(
     let archived_count = conn
         .execute(
             "UPDATE memories SET forget_stage = 'archived', updated_at = ?1
-             WHERE forget_stage = 'summarized' AND superseded_by IS NULL AND updated_at < ?2",
+             WHERE forget_stage = 'summarized' AND is_permanent = 0
+                   AND superseded_by IS NULL AND updated_at < ?2",
             params![now, archive_cutoff],
         )
         .map_err(|e| e.to_string())?;
     result.archived = archived_count as i32;
 
     // Step 3: Delete old archived memories
-    let delete_cutoff = now - (delete_days as i64 * 86400);
-    let deleted_count = conn
-        .execute(
-            "UPDATE memories SET forget_stage = 'deleted', updated_at = ?1
-             WHERE forget_stage = 'archived' AND superseded_by IS NULL AND updated_at < ?2",
-            params![now, delete_cutoff],
-        )
-        .map_err(|e| e.to_string())?;
-    result.deleted = deleted_count as i32;
+    result.deleted = mark_expired_archived_memories_deleted(conn, now, delete_days)?;
 
+    drop(stmt);
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(result)
 }
 
 #[tauri::command]
-pub fn get_memory_stats(state: State<AppState>) -> Result<serde_json::Value, String> {
+pub fn get_memory_stats(state: State<AppState>) -> Result<MemoryStats, String> {
+    get_memory_stats_impl(&state)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryStats {
+    total: i64,
+    active: i64,
+    summarized: i64,
+    archived: i64,
+    deleted: i64,
+    permanent: i64,
+    with_embeddings: i64,
+}
+
+pub(crate) fn get_memory_stats_impl(state: &AppState) -> Result<MemoryStats, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
-
-    let total: i64 = conn
-        .query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
-        .unwrap_or(0);
-
-    let active: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM memories WHERE forget_stage = 'active'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-
-    let summarized: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM memories WHERE forget_stage = 'summarized'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-
-    let archived: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM memories WHERE forget_stage = 'archived'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-
-    let deleted: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM memories WHERE forget_stage = 'deleted'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-
-    let permanent: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM memories WHERE is_permanent = 1",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-
-    let with_embeddings: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM memories WHERE embedding IS NOT NULL",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-
-    Ok(serde_json::json!({
-        "total": total,
-        "active": active,
-        "summarized": summarized,
-        "archived": archived,
-        "deleted": deleted,
-        "permanent": permanent,
-        "withEmbeddings": with_embeddings,
-    }))
+    conn.query_row(
+        "SELECT COUNT(*),
+                COUNT(*) FILTER (WHERE forget_stage = 'active'),
+                COUNT(*) FILTER (WHERE forget_stage = 'summarized'),
+                COUNT(*) FILTER (WHERE forget_stage = 'archived'),
+                COUNT(*) FILTER (WHERE forget_stage = 'deleted'),
+                COUNT(*) FILTER (WHERE is_permanent = 1),
+                COUNT(embedding)
+         FROM memories",
+        [],
+        |row| {
+            Ok(MemoryStats {
+                total: row.get(0)?,
+                active: row.get(1)?,
+                summarized: row.get(2)?,
+                archived: row.get(3)?,
+                deleted: row.get(4)?,
+                permanent: row.get(5)?,
+                with_embeddings: row.get(6)?,
+            })
+        },
+    )
+    .map_err(|e| e.to_string())
 }
 
 // ============================================
@@ -2409,43 +2410,35 @@ pub fn get_evolution_proposals(
     state: State<AppState>,
     status: Option<String>,
 ) -> Result<Vec<EvolutionProposal>, String> {
+    get_evolution_proposals_impl(&state, status.as_deref())
+}
+
+pub(crate) fn get_evolution_proposals_impl(
+    state: &AppState,
+    status: Option<&str>,
+) -> Result<Vec<EvolutionProposal>, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
-    let status_filter = status.unwrap_or_else(|| "pending".to_string());
+    let status_filter = status.unwrap_or("pending");
 
-    let mut stmt = if status_filter == "all" {
-        conn.prepare(
+    let mut stmt = conn
+        .prepare(
             "SELECT id, proposal_type, session_id, category, content, importance,
                     preferences_json, summary, source, status, created_at, reviewed_at
-             FROM evolution_proposals ORDER BY created_at DESC",
+             FROM evolution_proposals WHERE ?1 = 'all' OR status = ?1 ORDER BY created_at DESC",
         )
-    } else {
-        conn.prepare(
-            "SELECT id, proposal_type, session_id, category, content, importance,
-                    preferences_json, summary, source, status, created_at, reviewed_at
-             FROM evolution_proposals WHERE status = ?1 ORDER BY created_at DESC",
-        )
-    }
-    .map_err(|e| e.to_string())?;
-
-    let rows = if status_filter == "all" {
-        stmt.query_map([], map_evolution_proposal_row)
-            .map_err(|e| e.to_string())?
-            .filter_map(|r| r.ok())
-            .collect()
-    } else {
-        stmt.query_map(params![status_filter], map_evolution_proposal_row)
-            .map_err(|e| e.to_string())?
-            .filter_map(|r| r.ok())
-            .collect()
-    };
-    Ok(rows)
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([status_filter], map_evolution_proposal_row)
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
 }
 
 fn accept_evolution_proposal_impl(
     conn: &rusqlite::Connection,
     req: ReviewEvolutionProposalRequest,
 ) -> Result<EvolutionProposal, String> {
-    let proposal = get_evolution_proposal_impl(conn, &req.id)?;
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let proposal = get_evolution_proposal_impl(&tx, &req.id)?;
     if proposal.status != "pending" {
         return Err(format!("Proposal is already {}", proposal.status));
     }
@@ -2472,7 +2465,7 @@ fn accept_evolution_proposal_impl(
                 .unwrap_or(5)
                 .clamp(1, 10);
             let memory_id = uuid::Uuid::new_v4().to_string();
-            conn.execute(
+            tx.execute(
                 r#"INSERT INTO memories (id, scope, category, content, importance, source,
                                         frequency, last_mentioned, is_permanent, decay_factor,
                                         forget_stage, created_at, updated_at)
@@ -2482,7 +2475,7 @@ fn accept_evolution_proposal_impl(
             .map_err(|e| e.to_string())?;
 
             let history_id = uuid::Uuid::new_v4().to_string();
-            conn.execute(
+            tx.execute(
                 "INSERT INTO memory_history (id, memory_id, operation, new_content, details, created_at)
                  VALUES (?1, ?2, 'evolution_accept', ?3, ?4, ?5)",
                 params![
@@ -2500,7 +2493,7 @@ fn accept_evolution_proposal_impl(
                 .preferences_json
                 .clone()
                 .ok_or_else(|| "Missing preferences JSON".to_string())?;
-            conn.execute(
+            tx.execute(
                 "INSERT INTO profile (id, name, preferences, habits, background, updated_at)
                  VALUES (1, '', ?1, '', '', ?2)
                  ON CONFLICT(id) DO UPDATE SET preferences = excluded.preferences, updated_at = excluded.updated_at",
@@ -2511,18 +2504,27 @@ fn accept_evolution_proposal_impl(
         other => return Err(format!("Unknown proposal type: {}", other)),
     }
 
-    conn.execute(
+    tx.execute(
         "UPDATE evolution_proposals SET status = 'accepted', reviewed_at = ?1 WHERE id = ?2",
         params![now, req.id],
     )
     .map_err(|e| e.to_string())?;
 
-    get_evolution_proposal_impl(conn, &proposal.id)
+    let accepted = get_evolution_proposal_impl(&tx, &proposal.id)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(accepted)
 }
 
 #[tauri::command]
 pub fn accept_evolution_proposal(
     state: State<AppState>,
+    req: ReviewEvolutionProposalRequest,
+) -> Result<EvolutionProposal, String> {
+    accept_evolution_proposal_for_state(&state, req)
+}
+
+pub(crate) fn accept_evolution_proposal_for_state(
+    state: &AppState,
     req: ReviewEvolutionProposalRequest,
 ) -> Result<EvolutionProposal, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
@@ -2551,8 +2553,15 @@ pub fn reject_evolution_proposal(
     state: State<AppState>,
     id: String,
 ) -> Result<EvolutionProposal, String> {
+    reject_evolution_proposal_for_state(&state, &id)
+}
+
+pub(crate) fn reject_evolution_proposal_for_state(
+    state: &AppState,
+    id: &str,
+) -> Result<EvolutionProposal, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
-    reject_evolution_proposal_impl(&conn, &id)
+    reject_evolution_proposal_impl(&conn, id)
 }
 
 #[tauri::command]
@@ -2989,6 +2998,58 @@ mod tests {
     }
 
     #[test]
+    fn legacy_memory_forgetting_preserves_utf8_and_archived_retention() {
+        unsafe { crate::vector_store::load_extension_globally() };
+        let (_tmp, conn) = setup_db();
+        crate::vector_store::init_vector_table(&conn).unwrap();
+        let now = Utc::now().timestamp();
+        let content = "日".repeat(35);
+        let preview =
+            truncate_memory_content("unicode".into(), content.clone(), Some(0.5)).unwrap();
+        let expected = format!("{}...", "日".repeat(17));
+        assert_eq!(preview.new_content.as_deref(), Some(expected.as_str()));
+        conn.execute(
+            "INSERT INTO memories (id, scope, category, content, importance, last_mentioned, created_at, updated_at)
+             VALUES ('unicode', 'global', 'fact', ?1, 3, ?2, ?2, ?2)",
+            params![content, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memories (id, scope, category, content, importance, forget_stage, is_permanent, created_at, updated_at)
+             VALUES ('expired', 'global', 'fact', 'expired', 3, 'archived', 0, ?1, ?1),
+                    ('retained', 'global', 'fact', 'retained', 3, 'archived', 1, ?1, ?1),
+                    ('recent', 'global', 'fact', 'recent', 3, 'archived', 0, ?2, ?2)",
+            params![now - 100 * 86400, now],
+        )
+        .unwrap();
+        for id in ["unicode", "expired", "retained", "recent"] {
+            let rowid = crate::vector_store::get_or_create_rowid(&conn, id).unwrap();
+            crate::vector_store::upsert_embedding(&conn, rowid, &[0.25; 1536]).unwrap();
+        }
+        assert_eq!(
+            mark_expired_archived_memories_deleted(&conn, now, 120).unwrap(),
+            0
+        );
+        assert_eq!(
+            mark_expired_archived_memories_deleted(&conn, now, 90).unwrap(),
+            1
+        );
+
+        let result = run_batch_forgetting_in_conn(&conn, Some(1), Some(1)).unwrap();
+        assert_eq!(result.summarized, 1);
+        assert_eq!(result.deleted, 0);
+        let summarized: String = conn
+            .query_row(
+                "SELECT content FROM memories WHERE id = 'unicode' AND forget_stage = 'summarized'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(summarized, expected);
+        assert_eq!(crate::vector_store::vector_count(&conn).unwrap(), 2);
+    }
+
+    #[test]
     fn memory_review_pauses_recall_and_replaces_only_matching_records() {
         use crate::fts::{recall_active_memories, MemoryRecallMode};
 
@@ -3107,6 +3168,7 @@ mod tests {
 
     #[test]
     fn deleting_replacement_removes_its_history_and_keeps_predecessors_paused() {
+        unsafe { crate::vector_store::load_extension_globally() };
         let (_tmp, conn) = setup_db();
         conn.execute_batch(
             "INSERT INTO memories (id, scope, category, content, created_at, updated_at)
@@ -3122,8 +3184,14 @@ mod tests {
                     ('sensitive', 'target', 'create', 'synthetic private history', 2);",
         )
         .unwrap();
+        crate::vector_store::init_vector_table(&conn).unwrap();
+        for id in ["old", "target"] {
+            let rowid = crate::vector_store::get_or_create_rowid(&conn, id).unwrap();
+            crate::vector_store::upsert_embedding(&conn, rowid, &[0.25; 1536]).unwrap();
+        }
         delete_memory_in_conn(&conn, "target").unwrap();
         delete_memory_in_conn(&conn, "target").unwrap();
+        assert_eq!(crate::vector_store::vector_count(&conn).unwrap(), 1);
 
         let rows = list_memories(&conn, true).unwrap();
         assert_eq!(rows.len(), 2);
@@ -3518,13 +3586,21 @@ mod tests {
         }
         let base = project_for_session(&conn, "task-a").unwrap();
         assert!(!base.records.iter().any(|r| r.value == quote));
+        assert!(base
+            .records
+            .iter()
+            .any(|r| r.source_created_at == Some(115)));
+        assert!(base
+            .records
+            .iter()
+            .any(|r| r.key == "own-rule" && r.source_created_at.is_none()));
         let view = project_for_task(&conn, "task-a", "衬衫颜色").unwrap();
         assert_eq!(view.task_matches, 1);
         assert_eq!((view.records.len(), view.omitted), (12, 7));
-        assert!(view
-            .records
-            .iter()
-            .any(|r| r.value == quote && r.explicit && r.scope == "global"));
+        assert!(view.records.iter().any(|r| r.value == quote
+            && r.explicit
+            && r.scope == "global"
+            && r.source_created_at == Some(10)));
         for (i, r) in base
             .records
             .iter()
@@ -3584,9 +3660,14 @@ mod tests {
             assert_eq!(excluded.task_matches, 0);
             outer.rollback().unwrap();
         }
-        let inspected =
-            crate::agent::adaptive_constraints::find_preferences(&conn, "衬衣色泽", 50, false)
-                .unwrap();
+        let inspected = crate::agent::adaptive_constraints::find_preferences(
+            &conn,
+            "衬衣色泽",
+            50,
+            false,
+            true,
+        )
+        .unwrap();
         assert!(inspected.partial, "Keep the explicit inspection fallback");
         assert!(inspected.records.iter().any(|r| r.content == quote));
         for query in ["", "xylophone-unmatched", "衬衣色泽"] {
@@ -4286,6 +4367,206 @@ mod tests {
     }
 
     #[test]
+    fn explicit_feedback_preserves_the_scope_of_one_off_and_enduring_requests() {
+        use crate::agent::adaptive_constraints::{learned_preferences, record_explicit_preference};
+        let (_tmp, conn) = setup_db();
+        conn.execute_batch(
+            "INSERT INTO sessions(id,title,created_at,updated_at) VALUES('s','Main',1,1);",
+        )
+        .unwrap();
+        let durable = "以后我吐槽工作时先听我说，等我问了再给建议";
+        let mixed = format!("这次先听听就好。{durable}。");
+        let comma_joined = format!("今天先听我说，{durable}");
+        let aside = format!("顺便说一下，{durable}。");
+        let separate_clause = format!("今天写详细一点；{durable}。");
+        let conditional = format!("今天先听我说。只有我主动聊起同事时，{durable}。");
+        let private = format!("今天就让我吐槽。{durable}。不要保存。");
+        for (index, (source, quote, allowed)) in [
+            ("今天就让我吐槽", "今天就让我吐槽", false),
+            ("今天只想聊聊，先别提方案。", "先别提方案", false),
+            ("今天我想吐槽，你先听我说。", "你先听我说", false),
+            ("我今天想让你先听我说。", "你先听我说", false),
+            (mixed.as_str(), durable, true),
+            (mixed.as_str(), "以后我吐槽工作时先听我说", false),
+            (comma_joined.as_str(), durable, true),
+            (comma_joined.as_str(), "以后我吐槽工作时先听我说", false),
+            (aside.as_str(), durable, true),
+            (separate_clause.as_str(), durable, true),
+            (conditional.as_str(), durable, false),
+            (private.as_str(), durable, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("u{index}");
+            conn.execute(
+                "INSERT INTO messages(id,session_id,role,content,created_at) VALUES(?1,'s','user',?2,7)",
+                params![id, source],
+            )
+            .unwrap();
+            assert_eq!(
+                record_explicit_preference(&conn, "s", &id, quote, quote).unwrap(),
+                allowed,
+                "{source} → {quote}"
+            );
+        }
+        let learned = learned_preferences(&conn).unwrap();
+        assert_eq!(learned.len(), 1);
+        assert_eq!(learned[0].content, durable);
+        assert_eq!(learned[0].source_created_at, Some(7));
+    }
+
+    #[test]
+    fn preference_keeps_an_adjacent_limiting_sentence() {
+        use crate::agent::adaptive_constraints::record_explicit_preference;
+        let (_file, conn) = setup_db();
+        conn.execute(
+            "INSERT INTO sessions(id,title,created_at,updated_at) VALUES('daily','Main',1,1)",
+            [],
+        )
+        .unwrap();
+        for (at, (source, quote, saved)) in [
+            (
+                "以后先说明背景。仅限给新人讲解的时候。",
+                "以后先说明背景。",
+                false,
+            ),
+            (
+                "以后先说明背景。仅限给新人讲解的时候。",
+                "以后先说明背景。仅限给新人讲解的时候。",
+                true,
+            ),
+            (
+                "Lead with background. Only when teaching beginners.",
+                "Lead with background.",
+                false,
+            ),
+            (
+                "Lead with background. Only when teaching beginners.",
+                "Lead with background. Only when teaching beginners.",
+                true,
+            ),
+            ("以后先说明背景。只在晚上喝牛奶。", "以后先说明背景。", true),
+            (
+                "Lead with background. Keep paragraphs short.",
+                "Lead with background.",
+                true,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("scope-{at}");
+            conn.execute(
+                "INSERT INTO messages(id,session_id,role,content,created_at) VALUES(?1,'daily','user',?2,?3)",
+                params![id, source, at],
+            )
+            .unwrap();
+            assert_eq!(
+                record_explicit_preference(&conn, "daily", &id, quote, quote).unwrap(),
+                saved,
+                "{source} → {quote}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn contextual_preferences_keep_conditions_and_reopen_after_a_plain_language_revision() {
+        const REVIEW: &str = r#"{
+          "memories": [
+            {"category":"preference","content":"先说卡在哪一步"},
+            {"category":"preference","content":"今天写详细一点"}
+          ],
+          "explicit_preferences": [
+            {"memory_index":0,"source_index":0,"quote":"以后聊工作进度时，别先给结论了，先说卡在哪一步"},
+            {"memory_index":1,"source_index":1,"quote":"今天写详细一点"}
+          ],
+          "summary":"更正工作进度的回应方式"
+        }"#;
+        use crate::agent::adaptive_constraints::{project_for_task, record_explicit_preference};
+
+        const OLD: &str = "以后聊工作进度时，先给结论再讲原因";
+        const TEACHING: &str = "以后教我新概念时，先说背景再讲结论";
+        const CHANGED: &str = "以后聊工作进度时，别先给结论了，先说卡在哪一步";
+        const TODAY: &str = "今天写详细一点";
+        let (file, conn) = setup_db();
+        conn.execute_batch(
+            "INSERT INTO sessions(id,title,created_at,updated_at) VALUES('daily','Main',1,1),('project','Project',1,1);",
+        )
+        .unwrap();
+        for (id, parent, content, at) in [
+            ("initial", None, OLD, 1),
+            ("teaching", Some("initial"), TEACHING, 2),
+            ("changed", Some("teaching"), CHANGED, 3),
+            ("today", Some("changed"), TODAY, 4),
+        ] {
+            conn.execute(
+                "INSERT INTO messages(id,session_id,parent_id,role,content,created_at)
+                 VALUES(?1,'daily',?2,'user',?3,?4)",
+                params![id, parent, content, at],
+            )
+            .unwrap();
+        }
+        assert!(record_explicit_preference(&conn, "daily", "initial", OLD, OLD).unwrap());
+        assert!(
+            record_explicit_preference(&conn, "daily", "teaching", TEACHING, TEACHING).unwrap()
+        );
+        let clipped = "先说背景再讲结论";
+        assert!(!record_explicit_preference(&conn, "daily", "teaching", clipped, clipped).unwrap());
+        conn.execute(
+            "UPDATE sessions SET leaf_message_id='today',
+               metadata=json_object('automaticEvolution',json_object(
+                 'through_created_at',2,'through_message_id','teaching','last_attempt_at',?1
+               )) WHERE id='daily'",
+            [Utc::now().timestamp()],
+        )
+        .unwrap();
+        assert!(automatic_evolution_due(&conn, "daily"));
+        let db = Arc::new(Mutex::new(conn));
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        run_evolution_review_impl(
+            db.clone(),
+            "daily",
+            Box::new(StaticProvider(prompts.clone(), ReviewReply::Text(REVIEW))),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(prompts.lock().unwrap().len(), 1);
+        drop(db);
+        let conn = crate::db::init(file.path()).unwrap();
+        for (session, request) in [
+            ("daily", "这项工作进度怎么样"),
+            ("project", "教我一个新概念"),
+        ] {
+            let projection = project_for_task(&conn, session, request).unwrap();
+            assert_eq!(
+                projection
+                    .records
+                    .iter()
+                    .map(|record| record.value.as_str())
+                    .collect::<Vec<_>>(),
+                [CHANGED, TEACHING, OLD]
+            );
+            let config = crate::agent::config::AgentConfig {
+                adaptive_constraints: projection.records,
+                ..Default::default()
+            };
+            let prompt = crate::agent::prompt::build_agent_system_prompt(&config, &[], &vec![]);
+            assert!(prompt.contains("以最新且已经生效的约定为准"));
+            for quote in [OLD, TEACHING, CHANGED, TODAY] {
+                assert!(!prompt.contains(quote));
+            }
+            let opening = crate::agent::adaptive_constraints::render_opening_preference_timeline(
+                &config.adaptive_constraints,
+            );
+            assert!(opening.find(OLD).unwrap() < opening.find(TEACHING).unwrap());
+            assert!(opening.find(TEACHING).unwrap() < opening.find(CHANGED).unwrap());
+            assert!(!opening.contains(TODAY));
+        }
+    }
+
+    #[test]
     fn delayed_preference_reviews_preserve_original_statement_order_after_reopen() {
         use crate::agent::adaptive_constraints::*;
         let (file, conn) = setup_db();
@@ -4915,16 +5196,33 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        let accepted = accept_evolution_proposal_impl(
-            &conn,
-            ReviewEvolutionProposalRequest {
-                id: proposal_id,
-                content_override: Some("用户偏好非常简短的回答".to_string()),
-                importance: Some(8),
-                permanent: Some(true),
-            },
+        let request = || ReviewEvolutionProposalRequest {
+            id: proposal_id.clone(),
+            content_override: Some("用户偏好非常简短的回答".to_string()),
+            importance: Some(8),
+            permanent: Some(true),
+        };
+        conn.execute_batch(
+            "CREATE TRIGGER reject_proposal_history BEFORE INSERT ON memory_history BEGIN
+               SELECT RAISE(ABORT, 'history unavailable');
+             END;",
         )
         .unwrap();
+        assert!(accept_evolution_proposal_impl(&conn, request()).is_err());
+        let memory_count: i32 = conn
+            .query_row("SELECT COUNT(*) FROM memories", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(memory_count, 0);
+        assert_eq!(
+            get_evolution_proposal_impl(&conn, &proposal_id)
+                .unwrap()
+                .status,
+            "pending"
+        );
+        conn.execute_batch("DROP TRIGGER reject_proposal_history")
+            .unwrap();
+
+        let accepted = accept_evolution_proposal_impl(&conn, request()).unwrap();
         assert_eq!(accepted.status, "accepted");
 
         let (content, importance, is_permanent): (String, i32, i32) = conn

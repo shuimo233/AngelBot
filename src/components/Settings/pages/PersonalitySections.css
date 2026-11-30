@@ -1,0 +1,248 @@
+.personality-settings .personality-current-card {
+  gap: var(--ui-space-5);
+  padding: clamp(16px, 3.5cqi, 28px);
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-panel);
+  background: color-mix(in srgb, var(--ui-accent-soft) 32%, var(--ui-surface));
+}
+.personality-current-card .settings-section-content { gap: var(--ui-space-5); }
+.personality-card-cover {
+  display: grid;
+  grid-template-columns: clamp(84px, 17cqi, 128px) minmax(0, 1fr);
+  align-items: start;
+  gap: clamp(16px, 3cqi, 28px);
+}
+.personality-card-cover > .assistant-avatar {
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1;
+  align-self: start;
+  border-radius: var(--ui-radius-panel);
+}
+.personality-card-body { display: grid; min-width: 0; gap: var(--ui-space-3); }
+.personality-card-body .personality-name input {
+  padding-block: 1px 3px;
+  font-size: clamp(var(--ui-size-title), 4cqi, 30px);
+  line-height: 1.25;
+}
+.personality-editor-identity {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: clamp(10px, 2.5cqi, 20px);
+  padding: clamp(12px, 2.5cqi, 20px);
+  border-radius: var(--ui-radius-panel);
+  background: color-mix(in srgb, var(--ui-accent-soft) 23%, var(--ui-surface));
+}
+.persona-file-actions {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: stretch;
+  gap: var(--ui-space-2);
+  padding-block-start: var(--ui-space-2);
+  border-block-start: 1px solid var(--ui-border);
+}
+.persona-file-actions .ui-button {
+  min-height: 36px;
+  gap: var(--ui-space-1);
+}
+.personality-settings .persona-trial-link {
+  justify-self: start;
+  min-height: 36px;
+  color: var(--ui-accent-text);
+}
+.persona-learning-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: var(--ui-space-2);
+  padding: var(--ui-space-3) var(--ui-space-2);
+  border: 0;
+  border-block-end: 1px solid var(--ui-border);
+  background: transparent;
+  color: var(--ui-text);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.persona-learning-row > :not(:first-child) { color: var(--ui-text-secondary); }
+.persona-learning-row > :last-child { font-size: 1.4em; line-height: 1; }
+.persona-learning-row:hover { background-color: var(--ui-surface); }
+.persona-learning-row:focus-visible { outline: 2px solid var(--ui-focus); outline-offset: 1px; }
+@container (max-width: 480px) {
+  .persona-file-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; }
+  .persona-file-actions .ui-button {
+    flex-direction: column;
+    min-inline-size: 0;
+    padding: var(--ui-space-2) 1px;
+    white-space: normal;
+    line-height: 1.25;
+  }
+}
+.personality-editor-identity > .assistant-avatar {
+  width: clamp(52px, 10cqi, 76px);
+  height: auto;
+  aspect-ratio: 1;
+  border-radius: var(--ui-radius-panel);
+}
+.personality-editor-intro {
+  display: grid;
+  min-width: 0;
+  gap: var(--ui-space-1);
+}
+.personality-editor-intro strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ui-text);
+  font-size: clamp(var(--ui-size-title), 3.3cqi, 25px);
+}
+.personality-editor-intro p {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  margin: 0;
+  color: var(--ui-text-secondary);
+  line-height: 1.5;
+}
+.personality-tab-panel[data-tab="card"] > .settings-section + .settings-section {
+  padding-block-start: var(--ui-space-5);
+  border-block-start: 1px solid var(--color-border-muted);
+}
+@container (max-width: 510px) {
+  .personality-card-cover { grid-template-columns: 60px minmax(0, 1fr); gap: var(--ui-space-3); }
+  .personality-card-body { display: contents; }
+  .personality-card-body .personality-name { align-self: center; }
+}
+
+.personality-dialog.ui-dialog {
+  display: grid;
+  box-sizing: border-box;
+  width: min(100%, 660px);
+  gap: var(--ui-space-4);
+}
+.personality-dialog > :is(.ui-dialog-title, .personality-note) { margin: 0; }
+.personality-dialog .personality-note { color: var(--ui-text-secondary); font-size: var(--ui-size-sm); }
+.personality-dialog-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: var(--ui-space-2);
+}
+.personality-dialog-form > :first-child { min-width: 0; }
+.personality-dialog-form > button { justify-self: start; }
+.personality-trial-form { border-block-start: 1px solid var(--ui-border); padding-block-start: var(--ui-space-3); }
+.personality-chat-log {
+  display: grid;
+  gap: var(--ui-space-3);
+  min-width: 0;
+  max-block-size: min(25vh, 210px);
+  overflow-y: auto;
+  padding: var(--ui-space-3);
+  border-radius: var(--ui-radius-panel);
+  background: var(--ui-canvas);
+}
+.personality-chat-log p,
+.personality-proposal-row > span { display: grid; gap: var(--ui-space-1); margin: 0; }
+.personality-chat-log :is(strong, span),
+.personality-proposal-row span,
+.personality-trial-result p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.personality-proposal {
+  display: grid;
+  gap: var(--ui-space-2);
+  min-width: 0;
+  margin: 0;
+  padding: var(--ui-space-2) var(--ui-space-3) var(--ui-space-3);
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-panel);
+}
+.personality-proposal legend { padding-inline: var(--ui-space-1); font-weight: var(--ui-weight-title); }
+.personality-proposal-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: var(--ui-space-2);
+  cursor: pointer;
+}
+.personality-proposal-row input { margin-block-start: .3em; accent-color: var(--ui-accent-text); }
+.personality-proposal .personality-note { margin-block-end: 0; }
+.personality-trial-result {
+  padding: var(--ui-space-3);
+  border-radius: var(--ui-radius-panel);
+  background: var(--ui-accent-soft);
+}
+.personality-trial-result p { margin: var(--ui-space-1) 0 0; }
+.personality-dialog-error { margin: 0; color: var(--color-danger); overflow-wrap: anywhere; }
+.personality-card-review > h4 { margin: 0; font-size: var(--ui-size-base); }
+.personality-settings .personality-expression-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  row-gap: var(--ui-space-4);
+}
+.personality-expression-grid > .field { min-width: 0; }
+
+.personality-card-fields,
+.personality-learning-overview,
+.personality-learning-topics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: var(--ui-space-4) var(--ui-space-6);
+  min-width: 0;
+}
+.personality-section-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ui-space-2);
+}
+.personality-card-review {
+  border-block-start: 1px solid var(--color-border-muted);
+  padding-block-start: var(--ui-space-3);
+  min-width: 0;
+}
+.personality-card-review { display: grid; gap: var(--ui-space-3); }
+.personality-card-review > h4 { overflow-wrap: anywhere; }
+.personality-card-fields > * { min-width: 0; }
+
+.personality-learning-toggle { display: grid; gap: var(--ui-space-2); }
+.personality-learning-toggle > p { margin: 0; }
+.personality-learning-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--ui-space-3); }
+.personality-learning-details { display: grid; gap: var(--ui-space-5); min-width: 0; }
+.personality-learning-overview,
+.personality-learning-details > .evolution-proposals,
+.personality-learning-topics { border-block-start: 1px solid var(--color-border-muted); padding-block-start: var(--ui-space-3); }
+.personality-learning-details .evolution-proposals {
+  background: transparent;
+  border-inline: 0;
+  border-block-end: 0;
+  border-radius: 0;
+  padding-inline: 0;
+  padding-block-end: 0;
+  min-width: 0;
+}
+.personality-learning-overview > :only-child { grid-column: 1 / -1; }
+.personality-learning-overview > .evolution-proposals { border-block-start: 0; padding-block-start: 0; }
+.personality-learning-overview .evolution-summary pre { overflow-wrap: anywhere; }
+.personality-learning-topics .topic-group,
+.personality-learning-topics .topic-input-row input,
+.personality-learning-topics .tag-text { min-width: 0; }
+.personality-learning-topics .topic-input-row button { white-space: nowrap; }
+.personality-learning-topics .tag-text { overflow-wrap: anywhere; }
+
+@container (max-width: 540px) {
+  .personality-settings .personality-expression-grid,
+  .personality-card-fields,
+  .personality-learning-overview,
+  .personality-learning-topics { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (max-width: 560px) {
+  .personality-dialog .personality-card-fields,
+  .personality-dialog-form { grid-template-columns: minmax(0, 1fr); }
+}

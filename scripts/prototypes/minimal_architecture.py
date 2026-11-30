@@ -512,8 +512,26 @@ def stability_proof(prefixes, case):
 
 def initial_preference_evidence(row, proof):
     quote = proof.get('quote')
-    return bool(quote and quote in row.get('visible',[]) and row.get('providerInputs') and any(
-        m.get('role')=='system' and quote in m.get('content','') for m in row['providerInputs'][0].get('messages',[])))
+    if not (quote and quote in row.get('visible', []) and row.get('providerInputs')):
+        return False
+    for message in row['providerInputs'][0].get('messages', []):
+        if message.get('role') != 'system':
+            continue
+        content = message.get('content', '')
+        evidence = _PREFERENCE_EVIDENCE.search(content)
+        if evidence:
+            if any(record['source'] == 'user_statement' and record['text'] == quote
+                   for record in json.loads(evidence[2])):
+                return True
+        elif quote in content:  # Earlier captured frames use the line format.
+            return True
+    return False
+
+
+_EXPLICIT_PREFERENCE_METADATA = (
+    r' \([^\r\n]* scope(?:, confidence \d+%|; source time (?:unknown|[-+0-9TZ:]+))\)'
+)
+_PREFERENCE_EVIDENCE = re.compile(r'^(### Preference evidence\n)(\[[^\r\n]*\])$', re.M)
 
 
 def without_preference_frame(frame):
@@ -521,9 +539,16 @@ def without_preference_frame(frame):
     normalized = deepcopy(frame)
     def mask_values(section):
         # Only stored explicit values vary. Keep instructions, record labels,
-        # scope, confidence, counts and all other content in the comparison.
-        return re.sub(r'^(- user-stated preference: )"(?:[^"\\\r\n]|\\.)*"(?= \([^\r\n]* scope, confidence \d+%\)$)',
-                      r'\1"<stored value>"', section.group(0), flags=re.M)
+        # scope, source times, counts and all other content in the comparison.
+        def mask_evidence(match):
+            records = json.loads(match[2])
+            for record in records:
+                if record['source'] == 'user_statement':
+                    record['text'] = '<stored value>'
+            return match[1] + json.dumps(records, ensure_ascii=False, separators=(',', ':'))
+        evidence = _PREFERENCE_EVIDENCE.sub(mask_evidence, section[0])
+        return re.sub(r'^(- user-stated preference: )"(?:[^"\\\r\n]|\\.)*"' + fr'(?={_EXPLICIT_PREFERENCE_METADATA}$)',
+                      r'\1"<stored value>"', evidence, flags=re.M)
     for message in normalized.get('messages',[]):
         if message.get('role')=='system':
             message['content']=re.sub(r'## Learned interaction defaults\n.*?(?=\n\n## |\Z)',
@@ -541,11 +566,23 @@ def narrow_preference_frame(frame, visible, omitted):
     header = f'Working view: 12 shown; {omitted} additional eligible records omitted.'
     if text.count(header) != 1:
         return None
-    for value in visible[2:]:
-        pattern = r'^- user-stated preference: '+re.escape(json.dumps(value,ensure_ascii=False))+r' \([^\r\n]* scope, confidence \d+%\)\n?'
-        text, count = re.subn(pattern,'',text,flags=re.M)
-        if count != 1:
-            return None
+    evidence = _PREFERENCE_EVIDENCE.search(text)
+    if evidence:
+        records = json.loads(evidence[2])
+        for value in visible[2:]:
+            matches = [record for record in records
+                       if record['source'] == 'user_statement' and record['text'] == value]
+            if len(matches) != 1:
+                return None
+            records.remove(matches[0])
+        text = (text[:evidence.start(2)] +
+                json.dumps(records, ensure_ascii=False, separators=(',', ':')) + text[evidence.end(2):])
+    else:
+        for value in visible[2:]:
+            pattern = r'^- user-stated preference: ' + re.escape(json.dumps(value,ensure_ascii=False)) + _EXPLICIT_PREFERENCE_METADATA + r'\n?'
+            text, count = re.subn(pattern,'',text,flags=re.M)
+            if count != 1:
+                return None
     systems[0]['content'] = text.replace(header,f'Working view: 2 shown; {omitted+10} additional eligible records omitted.')
     return normalized
 

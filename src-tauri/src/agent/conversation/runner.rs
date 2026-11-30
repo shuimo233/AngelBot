@@ -20,9 +20,11 @@ use crate::agent::event::{AgentEvent, ContentBlockData};
 use crate::agent::execution_kernel::{ExecutionKernel, KernelModelTurnError};
 pub(crate) use crate::agent::foreground_conversation_state::task_facts_from_steps;
 use crate::agent::foreground_conversation_state::{
-    ForegroundContextDecision, ForegroundConversationState, ForegroundHistory,
+    ForegroundContextDecision, ForegroundConversationState, ForegroundHistory, ForegroundTurnClock,
 };
-use crate::agent::foreground_tool_batch_host::ForegroundToolBatchHost;
+use crate::agent::foreground_tool_batch_host::{
+    ForegroundToolBatchHost, ForegroundToolCallDisposition,
+};
 use crate::agent::guards::{NetProgressGuard, SideEffectAutoPauseGuard, WallClockGuard};
 use crate::agent::lifecycle::{
     AfterToolCallContext, AgentLifecycleHook, DefaultApiKeyProvider, DefaultLifecycleHook,
@@ -34,9 +36,12 @@ use crate::agent::registry::{
     requires_argument_confirmation, requires_immediate_confirmation, ToolRegistry,
 };
 use crate::agent::steering::AgentControlState;
-use crate::agent::task_facts::{derive_task_phase, DerivedTaskPhase};
+use crate::agent::task_facts::{
+    derive_task_phase, DerivedTaskPhase, TaskFacts, TaskTerminalReason,
+};
 use crate::agent::tool::{
     ToolCall as AgentToolCall, ToolCancellation, ToolExecutionContext, ToolExecutionMode,
+    ToolResult,
 };
 use crate::agent::tool_context::MAX_TOOL_RESULT_CONTEXT_CHARS;
 use crate::llm::{
@@ -44,7 +49,7 @@ use crate::llm::{
     ToolSchema,
 };
 use chrono::Utc;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -642,9 +647,8 @@ mod signal_tests {
                 );
             }
             AgentResponse::TextWithToolCalls { steps, .. } => {
-                // If we choose a soft-pause response, no real LLM step
-                // should have been recorded — but a synthetic terminal
-                // step may appear to keep the response auditable.
+                // A synthetic terminal step can keep the cancellation
+                // auditable before any real step is executed.
                 assert!(
                     steps.iter().all(|s| s.tool_name == "agent_loop"),
                     "Cancelled pre-flight must not produce real LLM steps, got: {:?}",
@@ -657,6 +661,7 @@ mod signal_tests {
                     text
                 );
             }
+            AgentResponse::Paused { .. } => panic!("expected cancellation"),
         }
     }
 
@@ -825,7 +830,10 @@ mod signal_tests {
         let _ = agent.run("original request", &[]).await;
 
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert_eq!(*last_seen_tail.lock().unwrap(), ["late correction"]);
+        let tail = last_seen_tail.lock().unwrap();
+        assert_eq!(tail.len(), 1);
+        let (steering, _) = tail[0].split_once("\n\n").unwrap();
+        assert_eq!(steering, "late correction");
     }
 
     impl ToolHandler for ReadFileProbeForPending {
@@ -1120,7 +1128,26 @@ pub enum AgentResponse {
         text: String,
         steps: Vec<AgentStep>,
     },
+    /// The host yielded to the user. Only actions actually attempted have receipts.
+    Paused {
+        text: String,
+        steps: Vec<AgentStep>,
+    },
     Error(String),
+}
+
+impl AgentResponse {
+    pub(crate) fn task_facts(&self, goal: &str) -> Option<TaskFacts> {
+        let steps = match self {
+            Self::TextWithToolCalls { steps, .. } | Self::Paused { steps, .. } => steps,
+            Self::Text(_) | Self::Error(_) => return None,
+        };
+        let mut facts = task_facts_from_steps(goal, steps);
+        if matches!(self, Self::Paused { .. }) && facts.pending_confirmation.is_none() {
+            facts.terminal_reason = Some(TaskTerminalReason::NeedsAttention);
+        }
+        Some(facts)
+    }
 }
 
 pub(crate) const STOPPED_RUN_NOTICE: &str =
@@ -1332,6 +1359,7 @@ mod private_protocol_tests {
         );
         (runner, requests, executions)
     }
+
     #[tokio::test]
     async fn private_transcript_preserves_tool_round_and_final_phase_without_event_payload() {
         let (mut runner, requests, executions) = runner(false, 0);
@@ -2171,6 +2199,7 @@ pub struct AgentRunner {
     thinking_settings: Option<ThinkingSettings>,
     tools_enabled: bool,
     execution_permission: String,
+    execution_permission_reader: Option<Box<dyn Fn() -> Result<String, String> + Send + Sync>>,
     control_states: Option<Arc<Mutex<HashMap<String, AgentControlState>>>>,
     lifecycle_hook: Arc<dyn AgentLifecycleHook>,
     compaction_hook: Arc<dyn CompactionHook>,
@@ -2276,6 +2305,20 @@ impl AgentRunner {
         }
     }
 
+    fn pause_for_user(
+        &self,
+        turn_id: &str,
+        total_tool_calls: usize,
+        steps: Vec<AgentStep>,
+        reason: String,
+    ) -> AgentResponse {
+        self.emit_turn_end(turn_id, total_tool_calls);
+        AgentResponse::Paused {
+            text: format!("已暂停，等待用户介入（{reason}）。"),
+            steps,
+        }
+    }
+
     // ── Pi-style terminal helpers ──────────────────────────────────────────────
 
     /// Simple terminal response for safety bounds
@@ -2295,6 +2338,7 @@ impl AgentRunner {
     ) -> AgentResponse {
         self.emit(AgentEvent::Error {
             code: crate::agent::event::ErrorCode::MaxIterationsReached,
+            model_failure: None,
             message: message.clone(),
             recoverable: true,
             turn_id: Some(turn_id.to_string()),
@@ -2466,6 +2510,49 @@ impl AgentRunner {
                 error: error_value,
             },
         );
+    }
+
+    fn spawn_tool_call(
+        &self,
+        call: &AgentToolCall,
+        session_id: &str,
+    ) -> (
+        tokio::task::JoinHandle<crate::agent::registry::ToolExecResult>,
+        ToolExecutionContext,
+    ) {
+        let call_id = call.id.clone().unwrap_or_default();
+        let progress_call_id = call_id.clone();
+        let progress_session_id = session_id.to_string();
+        let emitter = self.emitter.clone();
+        let progress_callback: crate::agent::tool::ProgressCallback =
+            Box::new(move |tool_name, progress, percent| {
+                if let Some(emit) = &emitter {
+                    emit.emit(
+                        &progress_session_id,
+                        AgentEvent::ToolExecutionProgress {
+                            call_id: progress_call_id.clone(),
+                            tool_name: tool_name.to_string(),
+                            progress: progress.to_string(),
+                            percent,
+                        },
+                    );
+                }
+            });
+        let context = ToolExecutionContext::new(&call_id, self.cancellation.clone())
+            .with_progress_callback(Arc::new(Some(progress_callback)));
+        let execution_context = context.clone();
+        let registry = self.tool_registry.clone();
+        let work_dir = self.work_dir.clone();
+        let call = call.clone();
+
+        // Handlers are synchronous and may wait on I/O or child processes.
+        let handle = tokio::task::spawn_blocking(move || {
+            let result =
+                registry.execute_with_context(&call, &call_id, &work_dir, &execution_context);
+            execution_context.settle();
+            result
+        });
+        (handle, context)
     }
 
     /// Apply the `after_tool_call` lifecycle hook to a raw registry result and
@@ -2700,12 +2787,18 @@ impl AgentRunner {
         user_message: &str,
         history: Vec<LlmMessage>,
         attention_context: Option<&str>,
-        turn_clock: Option<TurnClock>,
+        turn_clock: Option<ForegroundTurnClock>,
     ) -> NativeAgentSliceResult {
+        let turn_clock =
+            turn_clock.unwrap_or_else(|| ForegroundTurnClock::Transient(TurnClock::now()));
+        let append_clock = match turn_clock {
+            ForegroundTurnClock::PlanAppend(clock) => Some(clock),
+            ForegroundTurnClock::Transient(_) => None,
+        };
         let (mut initial_messages, tool_schemas) = self.prepare_initial_context(
             user_message,
             ForegroundHistory::Native(&history),
-            turn_clock,
+            append_clock,
         );
         drop(history);
         if let Some(context) = attention_context {
@@ -2723,6 +2816,7 @@ impl AgentRunner {
                 &tool_schemas,
                 &mut protocol_transcript,
                 &mut private_diagnostic,
+                turn_clock,
             )
             .await;
         NativeAgentSliceResult {
@@ -2736,20 +2830,16 @@ impl AgentRunner {
         if self.cancellation.is_cancelled() {
             return AgentSliceOutcome::Stopped(response);
         }
-        match &response {
-            AgentResponse::TextWithToolCalls { steps, .. } => {
-                let facts = task_facts_from_steps(user_message, steps);
-                match derive_task_phase(&facts) {
-                    DerivedTaskPhase::AwaitingConfirmation => {
-                        AgentSliceOutcome::AwaitingConfirmation(response)
-                    }
-                    DerivedTaskPhase::NeedsAttention | DerivedTaskPhase::Stopped => {
-                        AgentSliceOutcome::NeedsAttention(response)
-                    }
-                    DerivedTaskPhase::Running | DerivedTaskPhase::Completed => {
-                        AgentSliceOutcome::Completed(response)
-                    }
-                }
+        match response
+            .task_facts(user_message)
+            .as_ref()
+            .map(derive_task_phase)
+        {
+            Some(DerivedTaskPhase::AwaitingConfirmation) => {
+                AgentSliceOutcome::AwaitingConfirmation(response)
+            }
+            Some(DerivedTaskPhase::NeedsAttention | DerivedTaskPhase::Stopped) => {
+                AgentSliceOutcome::NeedsAttention(response)
             }
             _ => AgentSliceOutcome::Completed(response),
         }
@@ -2774,6 +2864,7 @@ impl AgentRunner {
             thinking_settings: None,
             tools_enabled: true,
             execution_permission: "ask".to_string(),
+            execution_permission_reader: None,
             control_states: None,
             lifecycle_hook: Arc::new(DefaultLifecycleHook),
             compaction_hook: Arc::new(DefaultCompactionHook::new(provider.clone())),
@@ -2809,6 +2900,7 @@ impl AgentRunner {
             thinking_settings: None,
             tools_enabled: true,
             execution_permission: "ask".to_string(),
+            execution_permission_reader: None,
             control_states: None,
             lifecycle_hook: Arc::new(DefaultLifecycleHook),
             compaction_hook: Arc::new(DefaultCompactionHook::new(provider.clone())),
@@ -2959,6 +3051,21 @@ impl AgentRunner {
         self
     }
 
+    pub(crate) fn with_execution_permission_reader(
+        mut self,
+        read: impl Fn() -> Result<String, String> + Send + Sync + 'static,
+    ) -> Self {
+        self.execution_permission_reader = Some(Box::new(read));
+        self
+    }
+
+    fn current_execution_permission(&self) -> String {
+        match &self.execution_permission_reader {
+            Some(read) => read().unwrap_or_else(|_| "ask".to_string()),
+            None => self.execution_permission.clone(),
+        }
+    }
+
     /// Set the Tauri event emitter for frontend event emission
     pub fn with_emitter(
         mut self,
@@ -3081,18 +3188,16 @@ impl AgentRunner {
         if requires_immediate_confirmation(tool_name) {
             return true;
         }
-        match self.execution_permission.as_str() {
+        match self.current_execution_permission().as_str() {
             // Full access applies to every tool already admitted to this
             // session's surface. MCP admission is still independently limited
             // to explicitly enabled servers in the current workspace.
             "full_access" => return false,
-            // Workspace auto applies to write_file and MCP tools whose server
-            // has been explicitly enabled for this workspace. Other file
-            // operations retain their confirmation marker.
-            // This keeps confirmation semantics aligned with the user-selected
-            // execution mode rather than treating MCP as a separate, hidden
-            // fourth permission level.
-            "workspace_auto" if tool_name == "write_file" || tool_name.starts_with("mcp_") => {
+            // Both file writers enforce the active work directory during execution.
+            "workspace_auto"
+                if matches!(tool_name, "write_file" | "edit_file")
+                    || tool_name.starts_with("mcp_") =>
+            {
                 return false
             }
             _ => {}
@@ -3133,6 +3238,7 @@ impl AgentRunner {
             tool_schemas,
             &mut Vec::new(),
             &mut None,
+            ForegroundTurnClock::Transient(TurnClock::now()),
         )
         .await
     }
@@ -3144,6 +3250,7 @@ impl AgentRunner {
         tool_schemas: &[ToolSchema],
         transcript: &mut Vec<LlmMessage>,
         private_diagnostic: &mut Option<String>,
+        turn_clock: ForegroundTurnClock,
     ) -> AgentResponse {
         let session_id = self
             .session_id
@@ -3164,6 +3271,16 @@ impl AgentRunner {
         });
 
         let mut messages = initial_messages;
+        let opening_preferences = if matches!(turn_clock, ForegroundTurnClock::Transient(_))
+            && self.config.preferences.use_long_term_memory
+            && self.config.preferences.evolution_enabled
+        {
+            crate::agent::adaptive_constraints::render_opening_preference_timeline(
+                &self.config.adaptive_constraints,
+            )
+        } else {
+            String::new()
+        };
         let provider_tools =
             (self.tools_enabled && !tool_schemas.is_empty()).then_some(tool_schemas);
 
@@ -3211,7 +3328,7 @@ impl AgentRunner {
                 iteration,
                 turn_wall_clock_elapsed: turn_wall_clock_start.elapsed(),
                 side_effect_count,
-                full_access: self.execution_permission == "full_access",
+                full_access: self.current_execution_permission() == "full_access",
                 no_progress_streak,
                 last_response_was_progress,
             };
@@ -3219,11 +3336,7 @@ impl AgentRunner {
                 match guard.evaluate(&guard_ctx) {
                     crate::agent::guards::GuardVerdict::Continue => continue,
                     crate::agent::guards::GuardVerdict::PauseForUser { reason } => {
-                        self.emit_turn_end(&turn_id, total_tool_calls);
-                        return AgentResponse::TextWithToolCalls {
-                            text: format!("已暂停，等待用户介入（{}）。", reason),
-                            steps,
-                        };
+                        return self.pause_for_user(&turn_id, total_tool_calls, steps, reason);
                     }
                     crate::agent::guards::GuardVerdict::Terminate { reason, branch } => {
                         self.notify_terminal_branch(
@@ -3432,10 +3545,16 @@ impl AgentRunner {
                 // a shorter per-request cap or a renewed budget after tools.
                 DEFAULT_WALL_CLOCK_BUDGET.saturating_sub(turn_wall_clock_start.elapsed()),
             );
+            let request = ForegroundConversationState::model_request(
+                &messages,
+                turn_clock,
+                &opening_preferences,
+                &steps,
+            );
             let kernel_result = execution_kernel
                 .run_model_turn(
                     self.provider.as_ref(),
-                    &messages,
+                    &request,
                     provider_tools,
                     self.thinking_settings.as_ref(),
                     Some(delta_sender.clone()),
@@ -3476,6 +3595,7 @@ impl AgentRunner {
                     );
                     self.emit(AgentEvent::Error {
                         code: crate::agent::event::ErrorCode::Timeout,
+                        model_failure: None,
                         message: "本轮时间预算已用尽，模型请求未完成；不会自动重发。".into(),
                         recoverable: true,
                         turn_id: Some(turn_id.clone()),
@@ -3845,9 +3965,6 @@ impl AgentRunner {
                             // useful error results that let the model change course.
                             last_response_was_progress = true;
                             no_progress_streak = 0;
-                            let private_batch = protocol_state.is_some();
-                            let batch_message_start = messages.len();
-                            let batch_step_start = steps.len();
                             // Add assistant message with tool calls
                             record_private_message(
                                 &mut messages,
@@ -3879,695 +3996,303 @@ impl AgentRunner {
                             let controlled_tool_batch =
                                 execution_kernel.begin_controlled_tool_batch();
 
-                            // Prepare model-order call metadata through the foreground
-                            // boundary. The existing loop below remains the owner of
-                            // UI events/audit settlement while this extraction is
-                            // migrated incrementally.
                             let foreground_batch_host =
                                 ForegroundToolBatchHost::new(&self.tool_registry);
-                            let foreground_batch_plan = foreground_batch_host
-                                .prepare(&tool_calls, |tool_name, args| {
-                                    self.requires_confirmation(tool_name, args)
-                                });
-                            let agent_tool_calls: Vec<AgentToolCall> = foreground_batch_plan
-                                .dispositions()
-                                .iter()
-                                .map(|disposition| disposition.call().clone())
-                                .collect();
-
-                            // ── Issue #47: Group by execution mode ─────────────────
-                            let mut executable_tool_calls: Vec<AgentToolCall> = Vec::new();
+                            let foreground_batch_plan = foreground_batch_host.prepare(&tool_calls);
                             let mut confirmation_pending = false;
-                            for tc in agent_tool_calls {
-                                let call_id = tc.id.clone().unwrap_or_default();
-                                let tool_name = tc.name.clone();
-                                let args = tc.arguments.clone();
-                                if let Err(validation_error) =
-                                    self.tool_registry.validate_arguments(&tool_name, &args)
+                            let mut requires_user_review = false;
+                            let mut failure_limit_reached = false;
+                            let mut skip_remaining = None;
+
+                            for group in foreground_batch_plan.execution_groups() {
+                                // Re-read authorization after each earlier group
+                                // has settled, including within one model batch.
+                                let confirmation =
+                                    group[0].confirmation_at_dispatch(|tool_name, args| {
+                                        self.requires_confirmation(tool_name, args)
+                                    });
+                                let disposition = confirmation.as_ref().unwrap_or(&group[0]);
+                                if self.cancellation.is_cancelled() {
+                                    skip_remaining = Some("运行已停止，本工具调用已跳过。");
+                                } else if confirmation_pending
+                                    && matches!(
+                                        disposition,
+                                        ForegroundToolCallDisposition::Execute(_)
+                                    )
                                 {
-                                    let output = crate::agent::registry::argument_rejection_output(
-                                        &self.tool_registry,
-                                        &call_id,
-                                        &tool_name,
-                                        &args,
-                                        &validation_error,
+                                    // Adjacent confirmation proposals can still receive
+                                    // decisions. An executable call behind them marks
+                                    // the boundary where the rest of the batch must wait.
+                                    skip_remaining.get_or_insert(
+                                        "前置操作等待确认，本工具调用已跳过。前置操作完成后可重新请求。",
                                     );
-                                    self.emit_tool_start(
-                                        &mut turn_state,
-                                        &turn_id,
-                                        &message_id,
-                                        &call_id,
-                                        &tool_name,
-                                        &args,
-                                    );
-                                    steps.push(AgentStep {
-                                        call_id: call_id.clone(),
-                                        tool_name: tool_name.clone(),
-                                        arguments: args,
-                                        success: false,
-                                        output: output.clone(),
-                                        confirmation_required: false,
-                                        confirmation_status: None,
-                                        verification: None,
-                                    });
-                                    self.emit(AgentEvent::ToolExecutionEnd {
-                                        call_id: call_id.clone(),
-                                        tool_name: tool_name.clone(),
-                                        success: false,
-                                        output: output.clone(),
-                                        error: Some(output.clone()),
-                                    });
-                                    self.emit_content_block(
-                                        &mut turn_state,
-                                        &turn_id,
-                                        &message_id,
-                                        ContentBlockData::ToolCallFailed {
+                                }
+
+                                if let Some(reason) = skip_remaining {
+                                    // Native protocol needs a receipt even for calls that
+                                    // were skipped and have no handler output.
+                                    for disposition in group {
+                                        let call = disposition.call();
+                                        let call_id = call.id.clone().unwrap_or_default();
+                                        steps.push(AgentStep {
                                             call_id: call_id.clone(),
-                                            tool_name: tool_name.clone(),
-                                            error: output.clone(),
-                                        },
-                                    );
-                                    record_private_message(
-                                        &mut messages,
-                                        transcript,
-                                        LlmMessage {
-                                            role: "tool".to_string(),
-                                            content: format!("InvalidToolArguments: {}", output),
-                                            tool_calls: None,
-                                            tool_call_id: Some(call_id),
-                                            tool_images: Vec::new(),
-                                            protocol_state: None,
-                                        },
-                                    );
-                                    total_tool_calls += 1;
+                                            tool_name: call.name.clone(),
+                                            arguments: call.arguments.clone(),
+                                            success: false,
+                                            output: reason.to_string(),
+                                            confirmation_required: false,
+                                            confirmation_status: None,
+                                            verification: None,
+                                        });
+                                        record_private_message(
+                                            &mut messages,
+                                            transcript,
+                                            LlmMessage {
+                                                role: "tool".into(),
+                                                content: reason.to_string(),
+                                                tool_calls: None,
+                                                tool_call_id: Some(call_id),
+                                                tool_images: Vec::new(),
+                                                protocol_state: None,
+                                            },
+                                        );
+                                    }
                                     continue;
                                 }
-                                if self.requires_confirmation(&tool_name, &args) {
-                                    let output = format!(
-                                        "Confirmation required before executing side-effect tool '{}'.",
-                                        tool_name
-                                    );
-                                    self.emit_tool_start(
-                                        &mut turn_state,
-                                        &turn_id,
-                                        &message_id,
-                                        &call_id,
-                                        &tool_name,
-                                        &args,
-                                    );
-                                    steps.push(AgentStep {
-                                        call_id: call_id.clone(),
-                                        tool_name: tool_name.clone(),
-                                        arguments: args.clone(),
-                                        success: false,
-                                        output: output.clone(),
-                                        confirmation_required: true,
-                                        confirmation_status: Some("pending".to_string()),
-                                        verification: None,
-                                    });
-                                    self.emit(AgentEvent::ToolExecutionEnd {
-                                        call_id: call_id.clone(),
-                                        tool_name: tool_name.clone(),
-                                        success: false,
-                                        output: output.clone(),
-                                        error: Some(output.clone()),
-                                    });
-                                    self.emit_content_block(
-                                        &mut turn_state,
-                                        &turn_id,
-                                        &message_id,
-                                        ContentBlockData::ToolCallNeedsApproval {
-                                            call_id: call_id.clone(),
-                                            tool_name: tool_name.clone(),
-                                            arguments: args,
-                                            reason: output.clone(),
-                                        },
-                                    );
-                                    record_private_message(&mut messages, transcript, LlmMessage {
-                                        role: "tool".to_string(),
-                                        content: format!(
-                                            "ConfirmationRequired: {} Ask the user to approve or reject this action before proceeding.",
-                                            output
-                                        ),
-                                        tool_calls: None,
-                                        tool_call_id: Some(call_id),
-                                        tool_images: Vec::new(),
-                                        protocol_state: None,
-                                    });
-                                    total_tool_calls += 1;
-                                    confirmation_pending = true;
-                                } else {
-                                    executable_tool_calls.push(tc);
-                                }
-                            }
 
-                            // When the batch contains only confirmation-gated calls, all of
-                            // them already have a protocol tool result. End the turn rather
-                            // than asking the model to continue before user approval.
-                            if confirmation_pending && executable_tool_calls.is_empty() {
-                                self.emit(AgentEvent::TurnEnd {
-                                    turn_id: turn_id.clone(),
-                                    success: true,
-                                    tool_calls_count: total_tool_calls,
-                                });
-                                return AgentResponse::TextWithToolCalls {
-                                    // Pending state is projected by the confirmation card.
-                                    // Do not persist temporary host status as assistant prose.
-                                    text: text.unwrap_or_default(),
-                                    steps,
-                                };
-                            }
-
-                            // Track batch execution state for `terminate_batch`.
-                            let mut should_terminate_batch = false;
-                            let mut requires_user_review = false;
-                            let mut executed_call_ids: HashSet<String> = HashSet::new();
-                            let mut skipped_call_ids: HashSet<String> = HashSet::new();
-
-                            let (parallel, sequential) =
-                                ForegroundToolBatchHost::split_execution_modes(
-                                    &executable_tool_calls,
-                                );
-
-                            // ── Execute parallel calls concurrently ─────────────
-                            if !parallel.is_empty() {
-                                let registry = self.tool_registry.clone();
-                                let work_dir = self.work_dir.clone();
-                                let tool_lifecycle_hook = self.tool_lifecycle_hook.clone();
-                                let session_id = self.session_id.clone();
-                                let parallel_iteration = iteration;
-
-                                // Run `before_tool_call` hooks before dispatching parallel tasks.
-                                let mut blocked_calls: Vec<(String, String)> = Vec::new(); // (call_id, reason)
-                                let parallel_to_execute: Vec<_> = parallel
-                                    .into_iter()
-                                    .filter_map(|tc| {
-                                        let call_id = tc.id.clone().unwrap_or_default();
-                                        let tool_name = tc.name.clone();
-
-                                        let hook_ctx = ToolCallContext {
-                                            tool_call: tc.clone(),
-                                            tool_name: tool_name.clone(),
-                                            args: tc.arguments.clone(),
-                                            session_id: session_id.clone(),
-                                            iteration: parallel_iteration,
-                                        };
-                                        let before_result =
-                                            tool_lifecycle_hook.before_tool_call(&hook_ctx);
-
-                                        if before_result.block {
-                                            blocked_calls.push((
-                                                call_id.clone(),
-                                                before_result
-                                                    .reason
-                                                    .unwrap_or_else(|| "policy restriction".into()),
-                                            ));
-                                            self.emit_tool_start(
-                                                &mut turn_state,
-                                                &turn_id,
-                                                &message_id,
-                                                &call_id,
-                                                &tool_name,
-                                                &tc.arguments,
-                                            );
-                                            steps.push(AgentStep {
-                                                call_id: call_id.clone(),
-                                                tool_name: tool_name.clone(),
-                                                arguments: tc.arguments.clone(),
-                                                success: false,
-                                                output: format!(
-                                                    "Blocked by tool hook: {}",
-                                                    blocked_calls
-                                                        .last()
-                                                        .map(|(_, r)| r.as_str())
-                                                        .unwrap_or("policy restriction")
-                                                ),
-                                                confirmation_required: false,
-                                                confirmation_status: None,
-                                                verification: None,
-                                            });
-                                            self.emit(AgentEvent::ToolExecutionEnd {
-                                                call_id: call_id.clone(),
-                                                tool_name: tool_name.clone(),
-                                                success: false,
-                                                output: format!(
-                                                    "Blocked: {}",
-                                                    blocked_calls
-                                                        .last()
-                                                        .map(|(_, r)| r.as_str())
-                                                        .unwrap_or("policy restriction")
-                                                ),
-                                                error: Some(
-                                                    blocked_calls
-                                                        .last()
-                                                        .map(|(_, r)| r.clone())
-                                                        .unwrap_or_default(),
-                                                ),
-                                            });
-                                            self.emit_content_block(
-                                                &mut turn_state,
-                                                &turn_id,
-                                                &message_id,
-                                                ContentBlockData::ToolCallFailed {
-                                                    call_id: call_id.clone(),
-                                                    tool_name: tool_name.clone(),
-                                                    error: blocked_calls
-                                                        .last()
-                                                        .map(|(_, r)| r.clone())
-                                                        .unwrap_or_default(),
-                                                },
-                                            );
-                                            None
-                                        } else {
-                                            Some(tc)
-                                        }
-                                    })
-                                    .collect();
-
-                                // Record blocked calls as skipped
-                                for (call_id, _) in &blocked_calls {
-                                    skipped_call_ids.insert(call_id.clone());
-                                    executed_call_ids.insert(call_id.clone());
-                                }
-
-                                let emitter = self.emitter.clone();
-
-                                let mut handles: Vec<_> = parallel_to_execute
-                                    .into_iter()
-                                    .map(|tc| {
-                                        let registry = registry.clone();
-                                        let work_dir = work_dir.clone();
-                                        let call_id_opt = tc.id.clone();
-                                        let tool_name = tc.name.clone();
-                                        let args = tc.arguments.clone();
-                                        let cancellation = self.cancellation.clone();
-
+                                match disposition {
+                                    ForegroundToolCallDisposition::Invalid { call, output }
+                                    | ForegroundToolCallDisposition::NeedsConfirmation {
+                                        call,
+                                        output,
+                                    } => {
+                                        let call_id = call.id.as_deref().unwrap_or_default();
+                                        let needs_confirmation = matches!(
+                                            disposition,
+                                            ForegroundToolCallDisposition::NeedsConfirmation { .. }
+                                        );
                                         self.emit_tool_start(
                                             &mut turn_state,
                                             &turn_id,
                                             &message_id,
-                                            &call_id_opt.clone().unwrap_or_default(),
-                                            &tool_name,
-                                            &args,
+                                            call_id,
+                                            &call.name,
+                                            &call.arguments,
                                         );
-
-                                        let emitter = self.emitter.clone();
-                                        let session_id = session_id.clone();
-                                        let call_id_for_progress = call_id_opt.clone().unwrap_or_default();
-
-                                        let progress_callback: crate::agent::tool::ProgressCallback =
-                                            Box::new(move |
-                                                tool_name: &str,
-                                                progress: &str,
-                                                percent: Option<f32>| {
-                                                if let Some(emit) = &emitter {
-                                                    if let Some(sid) = &session_id {
-                                                        emit.emit(
-                                                            sid,
-                                                            AgentEvent::ToolExecutionProgress {
-                                                                call_id: call_id_for_progress.clone(),
-                                                                tool_name: tool_name.to_string(),
-                                                                progress: progress.to_string(),
-                                                                percent,
-                                                            },
-                                                        );
-                                                    }
-                                                }
-                                            });
-
-                                        let cb = std::sync::Arc::new(Some(progress_callback));
-
-                                        // Tool handlers are synchronous and may wait on OS
-                                        // processes. Keep them off Tokio's executor threads.
-                                        tokio::task::spawn_blocking(move || {
-                                            let call_id_for_result = call_id_opt.clone();
-                                            let call_id_str = call_id_opt.as_deref().unwrap_or("");
-                                            // Propagate runner cancellation
-                                            // through the registry so a
-                                            // concurrent interrupt short-circuits
-                                            // before the handler runs.
-                                            let ctx = ToolExecutionContext::new(
-                                                call_id_str,
-                                                cancellation.clone(),
+                                        steps.push(AgentStep {
+                                            call_id: call_id.to_string(),
+                                            tool_name: call.name.clone(),
+                                            arguments: call.arguments.clone(),
+                                            success: false,
+                                            output: output.clone(),
+                                            confirmation_required: needs_confirmation,
+                                            confirmation_status: needs_confirmation
+                                                .then(|| "pending".into()),
+                                            verification: None,
+                                        });
+                                        self.emit(AgentEvent::ToolExecutionEnd {
+                                            call_id: call_id.to_string(),
+                                            tool_name: call.name.clone(),
+                                            success: false,
+                                            output: output.clone(),
+                                            error: Some(output.clone()),
+                                        });
+                                        let (block, receipt) = if needs_confirmation {
+                                            confirmation_pending = true;
+                                            (
+                                                ContentBlockData::ToolCallNeedsApproval {
+                                                    call_id: call_id.to_string(),
+                                                    tool_name: call.name.clone(),
+                                                    arguments: call.arguments.clone(),
+                                                    reason: output.clone(),
+                                                },
+                                                format!(
+                                                    "ConfirmationRequired: {} Pending in the host approval card. Wait for its decision.",
+                                                    output
+                                                ),
                                             )
-                                            .with_progress_callback(cb.clone());
-                                            let exec_result = registry.execute_with_context(
-                                                &tc,
-                                                call_id_str,
-                                                &work_dir,
-                                                &ctx,
-                                            );
-                                            ctx.settle();
-                                            (call_id_for_result, tool_name, args, exec_result, tc)
-                                        })
+                                        } else {
+                                            (
+                                                ContentBlockData::ToolCallFailed {
+                                                    call_id: call_id.to_string(),
+                                                    tool_name: call.name.clone(),
+                                                    error: output.clone(),
+                                                },
+                                                format!("InvalidToolArguments: {}", output),
+                                            )
+                                        };
+                                        self.emit_content_block(
+                                            &mut turn_state,
+                                            &turn_id,
+                                            &message_id,
+                                            block,
+                                        );
+                                        record_private_message(
+                                            &mut messages,
+                                            transcript,
+                                            LlmMessage {
+                                                role: "tool".into(),
+                                                content: receipt,
+                                                tool_calls: None,
+                                                tool_call_id: Some(call_id.to_string()),
+                                                tool_images: Vec::new(),
+                                                protocol_state: None,
+                                            },
+                                        );
+                                        total_tool_calls += 1;
+                                        continue;
+                                    }
+                                    ForegroundToolCallDisposition::Execute(_) => {}
+                                }
+
+                                let parallel = disposition.runs_in_parallel();
+                                // Dispatch consecutive independent calls together. A
+                                // sequential group contains exactly one call.
+                                let pending_calls: Vec<_> = group
+                                    .iter()
+                                    .map(|disposition| {
+                                        let call = disposition.call();
+                                        let call_id = call.id.as_deref().unwrap_or_default();
+                                        let before_result = self
+                                            .tool_lifecycle_hook
+                                            .before_tool_call(&ToolCallContext {
+                                                tool_call: call.clone(),
+                                                tool_name: call.name.clone(),
+                                                args: call.arguments.clone(),
+                                                session_id: self.session_id.clone(),
+                                                iteration,
+                                            });
+                                        self.emit_tool_start(
+                                            &mut turn_state,
+                                            &turn_id,
+                                            &message_id,
+                                            call_id,
+                                            &call.name,
+                                            &call.arguments,
+                                        );
+                                        let dispatch = if before_result.block {
+                                            Err(before_result
+                                                .reason
+                                                .unwrap_or_else(|| "policy restriction".into()))
+                                        } else {
+                                            Ok(self.spawn_tool_call(call, &session_id))
+                                        };
+                                        (call, dispatch)
                                     })
                                     .collect();
 
-                                for handle in handles.drain(..) {
-                                    let (call_id_for_result, tool_name, args, exec_result, tc) =
-                                        handle.await.unwrap_or_else(|_| {
-                                            // Panicked task — fabricate error
-                                            (
-                                                None,
-                                                String::new(),
-                                                serde_json::Value::Null,
+                                // Record the entire group in model order before the
+                                // next sequential call or confirmation.
+                                for (call, dispatch) in pending_calls {
+                                    let call_id = call.id.as_deref().unwrap_or_default();
+                                    let blocked = dispatch.is_err();
+                                    let exec_result = match dispatch {
+                                        Ok((handle, context)) => {
+                                            let result = handle.await.unwrap_or_else(|_| {
                                                 crate::agent::registry::ToolExecResult {
-                                                    result: crate::agent::tool::ToolResult::error(
-                                                        "unknown",
-                                                        "并行任务执行时发生异常",
+                                                    result: ToolResult::error(
+                                                        &call.name,
+                                                        "工具执行时发生异常",
                                                     ),
-                                                    call_id: String::new(),
+                                                    call_id: call_id.to_string(),
                                                     terminate_batch: false,
-                                                },
-                                                AgentToolCall::new(
-                                                    String::new(),
-                                                    serde_json::Value::Null,
-                                                ),
-                                            )
-                                        });
-
-                                    // `after_tool_call` hook — apply result override via the shared
-                                    // helper so parallel and sequential branches stay identical.
-                                    let exec_result = self.apply_post_hook(
-                                        &tc,
-                                        exec_result,
-                                        &args,
-                                        session_id.as_deref(),
-                                        parallel_iteration,
-                                    );
-
-                                    requires_user_review |=
-                                        exec_result.result.requires_user_review();
+                                                }
+                                            });
+                                            context.settle();
+                                            result
+                                        }
+                                        Err(reason) => crate::agent::registry::ToolExecResult {
+                                            result: ToolResult::error(
+                                                &call.name,
+                                                format!("Blocked by tool hook: {reason}"),
+                                            ),
+                                            call_id: call_id.to_string(),
+                                            terminate_batch: false,
+                                        },
+                                    };
+                                    let exec_result = if blocked && parallel {
+                                        exec_result
+                                    } else {
+                                        self.apply_post_hook(
+                                            call,
+                                            exec_result,
+                                            &call.arguments,
+                                            self.session_id.as_deref(),
+                                            iteration,
+                                        )
+                                    };
 
                                     let tool_msg = self.record_tool_outcome(
                                         &mut steps,
                                         &mut turn_state,
                                         &turn_id,
                                         &message_id,
-                                        &exec_result.call_id,
-                                        &tool_name,
-                                        args,
+                                        call_id,
+                                        &call.name,
+                                        call.arguments.clone(),
                                         &exec_result,
                                         include_hint,
                                         &messages,
                                     );
-
-                                    if exec_result.terminate_batch {
-                                        should_terminate_batch = true;
-                                    }
-                                    executed_call_ids.insert(exec_result.call_id.clone());
-                                    skipped_call_ids
-                                        .insert(call_id_for_result.clone().unwrap_or_default());
-
                                     record_private_message(&mut messages, transcript, tool_msg);
                                     total_tool_calls += 1;
-                                    // Count successful side-effect calls for SideEffectAutoPauseGuard.
-                                    // Explicit MCP read-only hints affect only this budget;
-                                    // confirmation and recovery remain independently gated.
-                                    if exec_result.result.success
-                                        && crate::agent::guards::is_side_effect(
-                                            &self.tool_registry,
-                                            &tool_name,
-                                        )
-                                    {
-                                        side_effect_count += 1;
-                                    }
-                                }
-                            }
 
-                            // If a parallel tool set terminate_batch, skip the rest.
-                            if should_terminate_batch {
-                                for tc in sequential.iter() {
-                                    let call_id = tc.id.clone().unwrap_or_default();
-                                    if executed_call_ids.contains(&call_id) {
-                                        continue;
-                                    }
-                                    executed_call_ids.insert(call_id.clone());
-                                    skipped_call_ids.insert(call_id.clone());
-                                    steps.push(AgentStep {
-                                        call_id,
-                                        tool_name: tc.name.clone(),
-                                        arguments: tc.arguments.clone(),
-                                        success: false,
-                                        output:
-                                            "因批内前置工具返回 terminate_batch，本工具调用已跳过。"
-                                                .to_string(),
-                                        confirmation_required: false,
-                                        confirmation_status: None,
-                                        verification: None,
-                                    });
-                                }
-                            }
-
-                            // ── Execute sequential calls in order ──────────────
-                            for tc in &sequential {
-                                let call_id = tc.id.clone().unwrap_or_default();
-                                let tool_name = tc.name.clone();
-                                let args = tc.arguments.clone();
-
-                                // Skip if a prior tool terminated the batch.
-                                if should_terminate_batch {
-                                    // Guard against the double-write that would
-                                    // create duplicate agent_steps rows.
-                                    if skipped_call_ids.contains(&call_id) {
-                                        continue;
-                                    }
-                                    skipped_call_ids.insert(call_id.clone());
-                                    executed_call_ids.insert(call_id.clone());
-                                    steps.push(AgentStep {
-                                        call_id: call_id.clone(),
-                                        tool_name: tc.name.clone(),
-                                        arguments: args,
-                                        success: false,
-                                        output:
-                                            "因批内前置工具返回 terminate_batch，本工具调用已跳过。"
-                                                .to_string(),
-                                        confirmation_required: false,
-                                        confirmation_status: None,
-                                        verification: None,
-                                    });
-                                    continue;
-                                }
-
-                                // `before_tool_call` hook.
-                                let hook_ctx = ToolCallContext {
-                                    tool_call: tc.clone(),
-                                    tool_name: tool_name.clone(),
-                                    args: args.clone(),
-                                    session_id: self.session_id.clone(),
-                                    iteration,
-                                };
-                                let before_result =
-                                    self.tool_lifecycle_hook.before_tool_call(&hook_ctx);
-
-                                self.emit_tool_start(
-                                    &mut turn_state,
-                                    &turn_id,
-                                    &message_id,
-                                    &call_id,
-                                    &tool_name,
-                                    &args,
-                                );
-                                let exec_result = if before_result.block {
-                                    // Blocked by hook — return error result
-                                    skipped_call_ids.insert(call_id.clone());
-                                    crate::agent::registry::ToolExecResult {
-                                        result: crate::agent::tool::ToolResult {
-                                            name: tool_name.clone(),
-                                            success: false,
-                                            content: format!(
-                                                "Blocked by tool hook: {}",
-                                                before_result
-                                                    .reason
-                                                    .as_deref()
-                                                    .unwrap_or("policy restriction")
-                                            ),
-                                            terminate_batch: false,
-                                            images: Vec::new(),
-                                        },
-                                        call_id: call_id.clone(),
-                                        terminate_batch: false,
-                                    }
-                                } else {
-                                    // Propagate runner cancellation so an
-                                    // Interrupted/Stopped control state
-                                    // short-circuits before the handler runs.
-                                    let call_id_str = call_id.clone();
-                                    let progress_session_id = session_id.clone();
-                                    let emitter_opt = self.emitter.clone();
-                                    let cb: crate::agent::tool::ProgressCallback = Box::new(
-                                        move |tool_name: &str, progress: &str, percent: Option<f32>| {
-                                            if let Some(emit) = &emitter_opt {
-                                                emit.emit(
-                                                    &progress_session_id,
-                                                    AgentEvent::ToolExecutionProgress {
-                                                        call_id: call_id_str.clone(),
-                                                        tool_name: tool_name.to_string(),
-                                                        progress: progress.to_string(),
-                                                        percent,
-                                                    },
-                                                );
-                                            }
-                                        },
-                                    );
-                                    let ctx = ToolExecutionContext::new(
-                                        &call_id,
-                                        self.cancellation.clone(),
-                                    )
-                                    .with_progress_callback(std::sync::Arc::new(Some(cb)));
-                                    let registry = self.tool_registry.clone();
-                                    let tc_for_execution = tc.clone();
-                                    let work_dir = self.work_dir.clone();
-                                    let call_id_for_execution = call_id.clone();
-                                    let ctx_for_execution = ctx.clone();
-                                    let result = tokio::task::spawn_blocking(move || {
-                                        registry.execute_with_context(
-                                            &tc_for_execution,
-                                            &call_id_for_execution,
-                                            &work_dir,
-                                            &ctx_for_execution,
-                                        )
-                                    })
-                                    .await
-                                    .unwrap_or_else(|_| crate::agent::registry::ToolExecResult {
-                                        result: crate::agent::tool::ToolResult::error(
-                                            &tool_name,
-                                            "工具执行时发生异常",
-                                        ),
-                                        call_id: call_id.clone(),
-                                        terminate_batch: false,
-                                    });
-                                    ctx.settle();
-                                    result
-                                };
-
-                                // `after_tool_call` hook — apply result override via shared helper.
-                                let exec_result = self.apply_post_hook(
-                                    tc,
-                                    exec_result,
-                                    &args,
-                                    self.session_id.as_deref(),
-                                    iteration,
-                                );
-
-                                requires_user_review |= exec_result.result.requires_user_review();
-
-                                let tool_msg = self.record_tool_outcome(
-                                    &mut steps,
-                                    &mut turn_state,
-                                    &turn_id,
-                                    &message_id,
-                                    &call_id,
-                                    &tool_name,
-                                    args,
-                                    &exec_result,
-                                    include_hint,
-                                    &messages,
-                                );
-
-                                // Record batch-termination signal.
-                                if exec_result.terminate_batch {
-                                    should_terminate_batch = true;
-                                }
-                                executed_call_ids.insert(call_id.clone());
-
-                                record_private_message(&mut messages, transcript, tool_msg);
-                                total_tool_calls += 1;
-                                // Count successful side-effect calls.
-                                if exec_result.result.success
-                                    && crate::agent::guards::is_side_effect(
-                                        &self.tool_registry,
-                                        &tool_name,
-                                    )
-                                {
-                                    side_effect_count += 1;
-                                }
-
-                                // Record failure and decide next action
-                                if !exec_result.result.success {
-                                    turn_state
-                                        .record_failure(recovery_config.max_failures_per_turn);
-                                    if turn_state.should_abort && !confirmation_pending {
-                                        self.emit(AgentEvent::Error {
-                                            code: crate::agent::event::ErrorCode::MaxIterationsReached,
-                                            message: format!(
-                                                "工具失败次数过多（{}次），终止此轮",
-                                                recovery_config.max_failures_per_turn
-                                            ),
-                                            recoverable: false,
-                                            turn_id: Some(turn_id.clone()),
-                                        });
-                                        // Append error summary to last assistant message and break
-                                        record_private_message(&mut messages, transcript, LlmMessage {
-                                            role: "user".to_string(),
-                                            content: format!(
-                                                "[系统] 工具调用失败次数已达上限（{}次），请向用户说明当前状况并停止尝试。",
-                                                recovery_config.max_failures_per_turn
-                                            ),
-                                            tool_calls: None,
-                                            tool_call_id: None,
-                                            tool_images: Vec::new(),
-                                            protocol_state: None,
-                                        });
-                                        // Observational hook on a terminal-feeling branch.
-                                        // The runner keeps the existing `break`; the hook is observational.
-                                        self.notify_terminal_branch(
-                                            TerminalBranchKind::TooManyToolFailures,
-                                            iteration,
-                                            &messages,
-                                            &steps,
-                                            total_tool_calls,
+                                    requires_user_review |=
+                                        exec_result.result.requires_user_review();
+                                    if exec_result.terminate_batch || requires_user_review {
+                                        skip_remaining = Some(
+                                            "因批内前置工具返回 terminate_batch，本工具调用已跳过。",
                                         );
-                                        break;
                                     }
-                                    // Allow LLM to retry or choose another tool — do not break here
+
+                                    if exec_result.result.success {
+                                        if crate::agent::guards::is_side_effect(
+                                            &self.tool_registry,
+                                            &call.name,
+                                        ) {
+                                            side_effect_count += 1;
+                                        }
+                                    } else if !parallel
+                                        && turn_state
+                                            .record_failure(recovery_config.max_failures_per_turn)
+                                        && skip_remaining.is_none()
+                                    {
+                                        failure_limit_reached = true;
+                                        skip_remaining =
+                                            Some("工具失败次数已达上限，本工具调用已跳过。");
+                                    }
                                 }
                             }
 
-                            if private_batch {
-                                // A completed native output is indivisible. A
-                                // blocked/skipped call still needs an honest
-                                // receipt; never drop its opaque call item or
-                                // run a skipped operation merely to fill a gap.
-                                for call in &tool_calls {
-                                    if messages[batch_message_start..].iter().any(|message| {
-                                        message.role == "tool"
-                                            && message.tool_call_id.as_deref() == Some(&call.id)
-                                    }) {
-                                        continue;
-                                    }
-                                    let output = if let Some(step) =
-                                        steps[batch_step_start..].iter().find(|step| {
-                                            step.call_id == call.id && step.tool_name == call.name
-                                        }) {
-                                        step.output.clone()
-                                    } else {
-                                        let output = "Skipped: the tool batch stopped before this operation ran.".to_string();
-                                        steps.push(AgentStep {
-                                            call_id: call.id.clone(),
-                                            tool_name: call.name.clone(),
-                                            arguments: call.arguments.clone(),
-                                            success: false,
-                                            output: output.clone(),
-                                            confirmation_required: false,
-                                            confirmation_status: None,
-                                            verification: None,
-                                        });
-                                        output
-                                    };
-                                    record_private_message(
-                                        &mut messages,
-                                        transcript,
-                                        LlmMessage {
-                                            role: "tool".into(),
-                                            content: output,
-                                            tool_calls: None,
-                                            tool_call_id: Some(call.id.clone()),
-                                            tool_images: Vec::new(),
-                                            protocol_state: None,
-                                        },
-                                    );
-                                }
+                            if failure_limit_reached {
+                                self.emit(AgentEvent::Error {
+                                    code: crate::agent::event::ErrorCode::MaxIterationsReached,
+                                    model_failure: None,
+                                    message: format!(
+                                        "工具失败次数过多（{}次），终止此轮",
+                                        recovery_config.max_failures_per_turn
+                                    ),
+                                    recoverable: false,
+                                    turn_id: Some(turn_id.clone()),
+                                });
+                                record_private_message(&mut messages, transcript, LlmMessage {
+                                    role: "user".to_string(),
+                                    content: format!(
+                                        "[系统] 工具调用失败次数已达上限（{}次），请向用户说明当前状况并停止尝试。",
+                                        recovery_config.max_failures_per_turn
+                                    ),
+                                    tool_calls: None,
+                                    tool_call_id: None,
+                                    tool_images: Vec::new(),
+                                    protocol_state: None,
+                                });
+                                self.notify_terminal_branch(
+                                    TerminalBranchKind::TooManyToolFailures,
+                                    iteration,
+                                    &messages,
+                                    &steps,
+                                    total_tool_calls,
+                                );
                             }
                             // Observational hook for tool-batch completion.
                             let task_facts = task_facts_from_steps(user_message, &steps);
@@ -4590,6 +4315,19 @@ impl AgentRunner {
                                 self.emit_turn_end(&turn_id, total_tool_calls);
                                 return AgentResponse::TextWithToolCalls {
                                     text: "操作结果尚未确认，目标内容可能已经改变。请先检查实际状态；你可以让我只读核对，确认前不会自动重试。".to_string(),
+                                    steps,
+                                };
+                            }
+                            if self.cancellation.is_cancelled() {
+                                self.close_turn_and_end(
+                                    &turn_id,
+                                    &session_id,
+                                    total_tool_calls,
+                                    iteration + 1,
+                                    None,
+                                );
+                                return AgentResponse::TextWithToolCalls {
+                                    text: STOPPED_RUN_NOTICE.into(),
                                     steps,
                                 };
                             }
@@ -4651,18 +4389,17 @@ impl AgentRunner {
                                     );
                                 }
                                 LoopDecision::PauseForUser { reason } => {
-                                    self.emit_turn_end(&turn_id, total_tool_calls);
-                                    return AgentResponse::TextWithToolCalls {
-                                        text: format!("已暂停，等待用户介入（{}）。", reason),
+                                    return self.pause_for_user(
+                                        &turn_id,
+                                        total_tool_calls,
                                         steps,
-                                    };
+                                        reason,
+                                    );
                                 }
                                 LoopDecision::Continue => {}
                             }
-                            // A tool call is a protocol turn: every call in the assistant
-                            // message must be answered before another request is sent. The
-                            // read-only calls above have now produced their tool results; stop
-                            // before another model request while a side effect awaits approval.
+                            // All proposals have receipts. Resume only once the
+                            // user has decided the pending operation.
                             if confirmation_pending {
                                 self.emit(AgentEvent::TurnEnd {
                                     turn_id: turn_id.clone(),
@@ -4698,6 +4435,11 @@ impl AgentRunner {
                     );
                     self.emit(AgentEvent::Error {
                         code: e.kind.event_code(),
+                        model_failure: matches!(
+                            e.kind,
+                            crate::llm::LlmFailureKind::Protocol { .. }
+                        )
+                        .then_some(e.kind),
                         message: notice.to_string(),
                         recoverable: true,
                         turn_id: Some(turn_id.clone()),
@@ -4917,7 +4659,7 @@ mod repeated_tool_batch_tests {
     }
 
     #[tokio::test]
-    async fn persistent_duplicate_batches_end_in_a_resumable_progress_pause() {
+    async fn persistent_duplicate_batches_end_in_a_resumable_soft_pause() {
         let provider_calls = Arc::new(AtomicUsize::new(0));
         let executions = Arc::new(AtomicUsize::new(0));
         let provider = RepeatingBatchProvider {
@@ -4940,15 +4682,23 @@ mod repeated_tool_batch_tests {
         // This provider keeps returning the same tool call. The runner must
         // suppress all duplicate executions and then use the configured
         // NetProgressGuard pause, rather than returning the old terminal error.
-        let response = runner.run("inspect the workspace", &[]).await;
+        let result = runner
+            .run_slice_with_owned_history("inspect the workspace", Vec::new(), None, None)
+            .await;
 
-        match response {
-            AgentResponse::TextWithToolCalls { text, .. } => assert!(
-                text.starts_with("已暂停，等待用户介入（no progress"),
-                "expected a resumable no-progress pause, got: {text}"
-            ),
-            other => panic!("expected a resumable pause, got {other:?}"),
-        }
+        let AgentSliceOutcome::NeedsAttention(AgentResponse::Paused { text, steps }) =
+            result.outcome
+        else {
+            panic!("expected a resumable pause, got {:?}", result.outcome);
+        };
+        assert!(text.starts_with("已暂停，等待用户介入（no progress"));
+        assert_eq!(steps.len(), 1);
+        assert!(steps[0].success);
+        assert_eq!(steps[0].tool_name, "read_file");
+        assert!(result
+            .protocol_transcript
+            .iter()
+            .all(|message| !message.content.contains(&text)));
         assert_eq!(executions.load(Ordering::SeqCst), 1);
         assert_eq!(
             provider_calls.load(Ordering::SeqCst),

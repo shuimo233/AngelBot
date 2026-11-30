@@ -15,9 +15,19 @@ pub fn get_session_usage(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<Vec<UsageStats>, String> {
+    get_session_usage_impl(&state, &session_id)
+}
+
+pub(crate) fn get_session_usage_impl(
+    state: &AppState,
+    session_id: &str,
+) -> Result<Vec<UsageStats>, String> {
+    if session_id.trim().is_empty() {
+        return Err("Session ID cannot be empty".to_string());
+    }
     let tracker = UsageTracker::new(state.db.clone());
     tracker
-        .get_session_usage(&session_id)
+        .get_session_usage(session_id)
         .map_err(|e| e.to_string())
 }
 

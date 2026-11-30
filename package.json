@@ -6,14 +6,15 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
+    "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:desktop": "python scripts/desktop_e2e.py",
     "release:check": "python scripts/release.py check",
-    "release:build": "npm run release:check && tauri build --bundles nsis"
+    "release:build": "npm run release:check && tauri build --bundles nsis",
+    "postrelease:build": "python scripts/release.py link-windows-build"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0",
@@ -22,6 +23,7 @@
     "@tauri-apps/plugin-notification": "^2.3.3",
     "@tauri-apps/plugin-process": "^2.3.1",
     "@tauri-apps/plugin-updater": "^2.11.0",
+    "diff": "8.0.4",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-markdown": "^10.1.0",

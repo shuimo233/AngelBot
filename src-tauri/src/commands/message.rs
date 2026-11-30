@@ -20,7 +20,8 @@ use crate::agent::event::{
 };
 use crate::agent::foreground_lifecycle_control::ForegroundLifecycleControl;
 use crate::agent::task_facts::{
-    persist_task_facts, PlanStepFact, PlanStepStatus, TaskFacts, TaskTerminalReason,
+    persist_task_facts, PendingConfirmationFact, PlanStepFact, PlanStepStatus, TaskFacts,
+    TaskTerminalReason,
 };
 use crate::agent::AgentRunner;
 use crate::agent::{
@@ -33,7 +34,7 @@ use crate::commands::foreground_history::{
     hydrate_agent_steps, hydrate_task_facts_from_db, hydrate_task_runs, hydrate_task_runs_from_db,
     parse_inline_tool_calls, persist_task_run, persist_tool_results,
     refresh_persisted_task_run_from_steps, refresh_private_transcript_tool_result,
-    summarize_task_run, table_exists,
+    summarize_legacy_task_run, summarize_task_run, table_exists,
 };
 pub use crate::commands::foreground_message_contracts::{
     AgentTaskRun, EditAndResendMessageRequest, ForegroundInteractionPayload,
@@ -213,7 +214,7 @@ struct PendingConfirmation {
 }
 
 const DESKTOP_ACTION_PREVIEW_TTL: Duration = Duration::from_secs(60);
-const CONFIRMED_ACTION_INTERRUPTED: &str = r#"{"code":"RESULT_UNKNOWN","message":"The external operation may have been interrupted before its receipt was saved. Inspect the target before starting a new attempt; do not approve this call again."}"#;
+const CONFIRMED_ACTION_INTERRUPTED: &str = r#"{"code":"RESULT_UNKNOWN","message":"The operation may have been interrupted before its receipt was saved. Inspect the target before starting a new attempt; do not approve this call again."}"#;
 
 enum DesktopActionPreviewTarget {
     Action(crate::desktop_control::DesktopDraftTargetIdentity),
@@ -698,6 +699,100 @@ fn settle_pending_confirmation_in_tx(
     )
 }
 
+/// Replacing an executable invalidates pending launches of its previous binding.
+/// Settle the exact calls in the settings transaction so approval cannot race
+/// the replacement or leave its durable tool receipt pending.
+pub(crate) fn cancel_pending_desktop_launches_in_tx(
+    tx: &Transaction<'_>,
+    app_id: &str,
+) -> Result<(), String> {
+    if !table_exists(tx, "task_runs")? {
+        return Ok(());
+    }
+    let has_inline_calls: bool = tx
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('messages') WHERE name = 'tool_calls')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    let inline_calls = if has_inline_calls {
+        "m.tool_calls"
+    } else {
+        "NULL"
+    };
+    let pending_calls = {
+        let mut statement = tx.prepare(&format!(
+            "SELECT m.session_id, m.id, m.created_at, COALESCE(s.call_id, s.id), s.id, {inline_calls}
+             FROM task_runs r
+             JOIN messages m ON m.id = r.message_id AND m.session_id = r.session_id
+             JOIN agent_steps s ON s.session_id = m.session_id AND s.created_at = m.created_at
+             WHERE r.status = 'awaiting_confirmation' AND r.confirmation_state = 'pending'
+               AND r.resumable = 1 AND m.role = 'assistant'
+               AND s.tool_name = 'open_trusted_app' AND s.success != 1
+               AND (s.tool_output GLOB 'Confirmation required*'
+                    OR s.tool_output GLOB 'Error: Confirmation required*')
+               AND json_extract(IIF(json_valid(s.tool_input), s.tool_input, '{{}}'), '$.app_id') = ?1"
+        )).map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([app_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?
+    };
+
+    let mut settled_steps = std::collections::HashSet::new();
+    for (session_id, message_id, created_at, call_id, step_id, inline_calls) in pending_calls {
+        if let Some(inline_calls) = inline_calls.as_deref() {
+            let calls = parse_inline_tool_calls(Some(inline_calls))
+                .ok_or("Pending confirmation has invalid stored calls")?;
+            if !calls
+                .iter()
+                .any(|call| call.id == call_id && call.name == "open_trusted_app")
+            {
+                continue;
+            }
+        } else {
+            let owners: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND created_at = ?2 AND role = 'assistant'",
+                params![session_id, created_at], |row| row.get(0),
+            ).map_err(|error| error.to_string())?;
+            if owners != 1 {
+                return Err("Pending confirmation ownership is ambiguous".into());
+            }
+        }
+        let pending = load_pending_confirmation(tx, &session_id, &message_id, &call_id)?;
+        let unique: bool = tx
+            .query_row(
+                "SELECT
+               (SELECT COUNT(*) FROM agent_steps WHERE session_id = ?1 AND created_at = ?2
+                  AND COALESCE(call_id, id) = ?3) = 1
+               AND (SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND created_at = ?2
+                  AND role = 'tool' AND tool_call_id = ?3) <= 1",
+                params![session_id, created_at, call_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        if !unique || pending.step_id != step_id || !settled_steps.insert(step_id) {
+            return Err("Pending confirmation ownership is ambiguous".into());
+        }
+        settle_pending_confirmation_in_tx(
+            tx, &session_id, &message_id, &call_id, &pending, false,
+            "Confirmation cancelled: the trusted executable changed or was removed. The operation was not run.",
+        )?;
+    }
+    Ok(())
+}
+
 /// Commit this fail-closed outcome before dispatching a confirmed action with uncertain effects.
 /// If the process dies after this transaction, the step is no longer pending
 /// and cannot be approved again without a new model/user turn.
@@ -841,7 +936,7 @@ struct TaskContinuation {
     content: String,
 }
 
-fn task_has_unknown_result(
+pub(super) fn task_has_unknown_result(
     conn: &Connection,
     session_id: &str,
     message_id: &str,
@@ -1079,7 +1174,28 @@ fn refresh_task_facts_after_confirmation(
         .as_ref()
         .is_some_and(|pending| pending.call_id == call_id)
     {
-        facts.pending_confirmation = None;
+        facts.pending_confirmation = conn
+            .query_row(
+                "SELECT COALESCE(call_id, id), tool_name, COALESCE(tool_input, 'null')
+                 FROM agent_steps
+                 WHERE session_id = ?1 AND created_at = ?2 AND success != 1
+                   AND (tool_output GLOB 'Confirmation required*'
+                        OR tool_output GLOB 'Error: Confirmation required*')
+                 ORDER BY seq DESC LIMIT 1",
+                params![session_id, pending.message_created_at],
+                |row| {
+                    let arguments: String = row.get(2)?;
+                    Ok(PendingConfirmationFact {
+                        call_id: row.get(0)?,
+                        tool_name: row.get(1)?,
+                        arguments: serde_json::from_str(&arguments)
+                            .unwrap_or(serde_json::Value::Null),
+                        requested_at: pending.message_created_at,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
     }
     facts.completed_steps.retain(|step| step != call_id);
     facts.failed_steps.retain(|step| step != call_id);
@@ -1376,7 +1492,7 @@ fn resolve_confirmation_execution_with_app(
     let tool_name = pending.tool_name.clone();
     let tool_input = pending.tool_input.clone();
     let mcp_schema_version = pending.mcp_schema_version.clone();
-    let mut external_action_armed = false;
+    let mut confirmed_action_armed = false;
     let mut output = None;
 
     let (new_success, new_output): (bool, String) = if decision == "rejected" {
@@ -1500,11 +1616,11 @@ fn resolve_confirmation_execution_with_app(
                     let execution_permission = if desktop_scope.is_some() || tool_name.starts_with("mcp_") {
                         agent_execution_permission(state)?
                     } else { String::new() };
-                    if desktop_target.is_some()
-                        || desktop_image_click.is_some()
-                        || tool_name.starts_with("mcp_")
-                        || tool_name == "run_project_command"
-                    {
+                    // A confirmed operation can change project files, local
+                    // records, or an external target before its receipt is
+                    // saved. Consume the approval before any such dispatch.
+                    // The image-only approval reads pixels into memory.
+                    if !image_approval {
                         let mut conn = state.db.lock().map_err(|error| error.to_string())?;
                         let tx = conn.unchecked_transaction().map_err(|error| error.to_string())?;
                         arm_confirmed_action_in_tx(
@@ -1515,7 +1631,7 @@ fn resolve_confirmation_execution_with_app(
                             &pending,
                         )?;
                         tx.commit().map_err(|error| error.to_string())?;
-                        external_action_armed = true;
+                        confirmed_action_armed = true;
                     }
                     let tool_call = ToolCall::new(tool_name.clone(), arguments.clone());
                     let _ = AgentRunJournal::new(state.db.clone(), req.message_id.clone()).append(
@@ -1627,7 +1743,7 @@ fn resolve_confirmation_execution_with_app(
     {
         let mut conn = state.db.lock().map_err(|e| e.to_string())?;
         let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-        if external_action_armed {
+        if confirmed_action_armed {
             finish_confirmed_action_in_tx(
                 &tx,
                 &req.session_id,
@@ -2219,6 +2335,8 @@ pub(crate) async fn run_supervised_follow_up(
             personality: None,
             preferences: Some(supervised_follow_up_memory_defaults()),
             thinking_effort: None,
+            model_override: None,
+            fast_mode: None,
             client_message_id: None,
             web_search_setup: None,
         },
@@ -2322,6 +2440,8 @@ async fn run_supervised_follow_up_with_tool_mode(
             personality: None,
             preferences: Some(supervised_follow_up_memory_defaults()),
             thinking_effort: None,
+            model_override: None,
+            fast_mode: None,
             client_message_id: None,
             web_search_setup: None,
         },
@@ -2527,6 +2647,9 @@ async fn send_message_after_run_admission(
     cancellation: ToolCancellation,
 ) -> Result<ForegroundMessageDispatch, String> {
     let now = Utc::now().timestamp();
+    let is_task_continuation = continuation_goal.is_some();
+    let notify_chat_reply =
+        req.role == "user" && (user_turn != ForegroundUserTurn::Preserve || is_task_continuation);
     // Normal send: caller (send_message) supplies `user_message_id`, which becomes
     // both the persisted user message id and the assistant reply's parent_id.
     // Continuations / edit-and-resend also supply it from outside. If absent
@@ -2557,6 +2680,11 @@ async fn send_message_after_run_admission(
         reply_id.clone(),
     ));
     let run_store = ForegroundRunStore::new(state.db.clone());
+    let run_store = if notify_chat_reply {
+        run_store.track_chat_reply(cancellation.clone())
+    } else {
+        run_store
+    };
     let admission = admission
         .unwrap_or_else(|| Box::new(always_admit_foreground_run) as ForegroundRunAdmissionGuard);
     let model_factory = ForegroundModelFactory::new(app, state);
@@ -2567,6 +2695,8 @@ async fn send_message_after_run_admission(
             .prepare_explicit_continuation(ForegroundModelRequest {
                 session_id: &session_id,
                 requested_thinking_effort: req.thinking_effort.as_deref(),
+                model_override: req.model_override.as_deref(),
+                fast_mode: req.fast_mode,
                 now,
             })
             .map_err(|_| "模型暂时不可用。请检查模型设置，恢复连接后返回此任务继续。".to_owned())?;
@@ -2584,7 +2714,6 @@ async fn send_message_after_run_admission(
     } else {
         (None, admission)
     };
-    let is_task_continuation = continuation_goal.is_some();
     let goal = continuation_goal.unwrap_or_else(|| req.content.clone());
     let foreground_run = match run_store.begin_with_admission(
         BeginForegroundTurn {
@@ -2621,12 +2750,14 @@ async fn send_message_after_run_admission(
     let result = async {
 
     let agent_config =
-        crate::commands::foreground_context_assembler::ForegroundContextAssembler::load_config(state, &req)?;
+        crate::commands::foreground_context_assembler::ForegroundContextAssembler::load_config(state, &req, &goal)?;
     // Bind once before preparation: summary inference, budget and execution
     // must use the same model even if settings change during this turn.
     let model_request = ForegroundModelRequest {
         session_id: &session_id,
         requested_thinking_effort: req.thinking_effort.as_deref(),
+                model_override: req.model_override.as_deref(),
+                fast_mode: req.fast_mode,
         now,
     };
     let append = user_turn == ForegroundUserTurn::Append
@@ -2732,6 +2863,9 @@ async fn send_message_after_run_admission(
     let after_completion = crate::commands::memory::automatic_evolution_after_completion(
         state.db.clone(), &req.session_id, evolution_enabled, || {
         let config = crate::commands::foreground_model_factory::resolve_model_config(app).ok()?;
+        let config = crate::commands::foreground_model_factory::apply_model_override(
+            config, req.model_override.as_deref()
+        ).ok()?;
         resolved_model.completion_review_provider(&config, |current| {
             crate::llm::create_provider_for_app(current, app)
         })
@@ -2766,7 +2900,16 @@ async fn send_message_after_run_admission(
     }
     .await;
     let dispatch = match result {
-        Ok(message) => Ok(ForegroundMessageDispatch::Completed(message)),
+        Ok(message) => {
+            if notify_chat_reply {
+                if let Some(app) = app {
+                    crate::commands::chat_reply_notification::notify_saved_reply(
+                        state, app, &message,
+                    );
+                }
+            }
+            Ok(ForegroundMessageDispatch::Completed(message))
+        }
         Err(error) => {
             // Only a newly promoted provisional reply needs a notification.
             // The coordinator may already have saved and notified this turn.
@@ -2814,46 +2957,106 @@ pub fn get_agent_execution_permission(state: State<AppState>) -> Result<String, 
 #[tauri::command]
 pub fn set_agent_execution_permission(
     state: State<AppState>,
-    permission: String,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<String, String> {
-    set_agent_execution_permission_impl_with_expiry(&state, &permission, None, true)
+    let tauri::ipc::InvokeBody::Json(args) = request.body() else {
+        return Err("Execution permission must be supplied as JSON.".to_string());
+    };
+    set_agent_execution_permission_from_payload(&state, args)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExecutionPermissionRequest {
+    permission: String,
+    #[serde(
+        default,
+        alias = "expires_at",
+        deserialize_with = "present_permission_field"
+    )]
+    expires_at: Option<i64>,
+    #[serde(default, deserialize_with = "present_permission_field")]
+    permanent: Option<bool>,
+}
+
+fn present_permission_field<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+pub(crate) fn set_agent_execution_permission_from_payload(
+    state: &AppState,
+    args: &serde_json::Value,
+) -> Result<String, String> {
+    let request =
+        ExecutionPermissionRequest::deserialize(args).map_err(|error| error.to_string())?;
+    set_agent_execution_permission_impl_with_expiry(
+        state,
+        &request.permission,
+        request.expires_at,
+        request.permanent,
+    )
 }
 
 pub(crate) fn set_agent_execution_permission_impl(
     state: &AppState,
     permission: &str,
 ) -> Result<String, String> {
-    set_agent_execution_permission_impl_with_expiry(state, permission, None, true)
+    set_agent_execution_permission_impl_with_expiry(state, permission, None, Some(true))
 }
 
-pub(crate) fn set_agent_execution_permission_impl_with_expiry(
+fn set_agent_execution_permission_impl_with_expiry(
     state: &AppState,
     permission: &str,
     expires_at: Option<i64>,
-    permanent: bool,
+    permanent: Option<bool>,
 ) -> Result<String, String> {
     let permission = normalize_agent_execution_permission(permission)?;
-    let effective_expiry = if permanent { None } else { expires_at };
-    if let Some(expiry) = effective_expiry {
-        if expiry <= Utc::now().timestamp() {
-            return Err("execution permission expiry must be in the future".to_string());
+    let mut conn = state.db.lock().map_err(|e| e.to_string())?;
+    let tx = conn.transaction().map_err(|error| error.to_string())?;
+    let now = Utc::now().timestamp();
+    match (permanent, expires_at) {
+        (Some(true), Some(_)) => {
+            return Err("Permanent execution permission cannot include an expiry.".to_string());
         }
+        (Some(false), None) => {
+            return Err("Temporary execution permission requires an expiry.".to_string());
+        }
+        (_, Some(expiry)) if expiry <= now => {
+            return Err("Execution permission expiry must be in the future.".to_string());
+        }
+        _ => {}
     }
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    conn.execute(
+    tx.execute(
         "INSERT INTO agent_permission_grants (scope, permission, expires_at, updated_at)
          VALUES ('global', ?1, ?2, ?3)
          ON CONFLICT(scope) DO UPDATE SET permission=excluded.permission,
            expires_at=excluded.expires_at, updated_at=excluded.updated_at",
-        params![permission, effective_expiry, Utc::now().timestamp()],
+        params![permission, expires_at, now],
     )
     .map_err(|e| e.to_string())?;
-    crate::settings_cache::save_setting(
-        &conn,
+    // The legacy setting cannot represent a temporary grant. A backup or
+    // install reading only that setting must never inherit permanent access.
+    let legacy_permission = if expires_at.is_some() {
+        "ask"
+    } else {
+        permission
+    };
+    crate::settings_cache::write_setting(
+        &tx,
+        AGENT_EXECUTION_PERMISSION_KEY,
+        legacy_permission,
+        now,
+    )?;
+    tx.commit().map_err(|error| error.to_string())?;
+    crate::settings_cache::cache_setting(
         &state.cached_settings,
         AGENT_EXECUTION_PERMISSION_KEY,
-        permission,
-    )?;
+        legacy_permission,
+    );
     Ok(permission.to_string())
 }
 
@@ -2861,6 +3064,10 @@ pub(crate) fn set_agent_execution_permission_impl_with_expiry(
 pub fn get_agent_execution_permission_expiry(
     state: State<AppState>,
 ) -> Result<Option<i64>, String> {
+    agent_execution_permission_expiry(&state)
+}
+
+pub(crate) fn agent_execution_permission_expiry(state: &AppState) -> Result<Option<i64>, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     conn.query_row(
         "SELECT expires_at FROM agent_permission_grants WHERE scope = 'global'",
@@ -2967,6 +3174,8 @@ fn task_continuation_request(
         personality: interaction.personality,
         preferences: interaction.preferences,
         thinking_effort: interaction.thinking_effort,
+        model_override: interaction.model_override,
+        fast_mode: interaction.fast_mode,
         client_message_id: None,
         web_search_setup: None,
     }
@@ -3014,9 +3223,16 @@ pub(crate) async fn continue_agent_task_impl(
 #[tauri::command]
 pub async fn cancel_agent_task(
     state: State<'_, AppState>,
+    app: AppHandle,
     req: CancelAgentTaskRequest,
 ) -> Result<(), String> {
-    cancel_agent_task_impl(&state, &req.session_id, &req.message_id)
+    let result = cancel_agent_task_impl(&state, &req.session_id, &req.message_id);
+    if !state.steering.has_active_run(&req.session_id)? {
+        state
+            .foreground_automation_pump
+            .wake_after_session_release(app, &req.session_id);
+    }
+    result
 }
 
 #[tauri::command]
@@ -3032,7 +3248,9 @@ pub fn delete_message(
     app: AppHandle,
     message_id: String,
 ) -> Result<(), String> {
-    delete_message_impl(&state, Some(&app), &message_id)
+    delete_message_impl(&state, Some(&app), &message_id)?;
+    super::chat_reply_notification::announce_chat_replies_update(&app);
+    Ok(())
 }
 
 // UI disabling is only a convenience. Hold the existing session slot across
@@ -3153,6 +3371,8 @@ pub(crate) async fn edit_and_resend_message_impl(
             personality: req.personality,
             preferences: req.preferences,
             thinking_effort: req.thinking_effort,
+            model_override: req.model_override,
+            fast_mode: req.fast_mode,
             client_message_id: None,
             web_search_setup: None,
         },
@@ -3174,7 +3394,7 @@ pub(crate) async fn edit_and_resend_message_impl(
 
 /// Decode the explicit presentation settings without reading tools, profile,
 /// or memory. Both a complete Main turn and a scoped answer use these choices.
-fn foreground_interaction_style(
+pub(crate) fn foreground_interaction_style(
     personality: Option<&PersonalityPayload>,
     requested_preferences: Option<&PreferencesPayload>,
 ) -> Result<AgentConfig, String> {
@@ -3237,6 +3457,12 @@ fn foreground_interaction_style(
         persona_description,
         persona_greeting,
         persona_supplement,
+        interaction_habits: personality
+            .and_then(|p| p.interaction_habits.clone())
+            .unwrap_or_default(),
+        dialogue_examples: personality
+            .and_then(|p| p.dialogue_examples.clone())
+            .unwrap_or_default(),
         traits,
         preferences,
         ..AgentConfig::default()
@@ -3446,6 +3672,209 @@ mod tests {
     use super::*;
     use crate::db::migrate;
 
+    #[cfg(not(feature = "desktop-e2e"))]
+    #[tokio::test]
+    async fn daily_model_failure_reopens_and_only_resends_on_a_new_user_turn() {
+        use serde_json::json;
+        use std::time::Duration;
+
+        const TEST: &str = "commands::message::tests::daily_model_failure_reopens_and_only_resends_on_a_new_user_turn";
+        const PROBE: &str = "ANGELBOT_PRIVATE_MAIN_RECOVERY_PROBE";
+        const ROOT: &str = "ANGELBOT_PRIVATE_VERIFY_CONFIG_DIR";
+        if std::env::var_os(PROBE).is_none() {
+            let directory = tempfile::tempdir().unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            for (name, _) in std::env::vars_os() {
+                if name.to_string_lossy().starts_with("ANGELBOT_")
+                    || name.to_string_lossy().starts_with("LLM_")
+                {
+                    child.env_remove(name);
+                }
+            }
+            let output = child
+                .args([TEST, "--exact", "--nocapture"])
+                .env(ROOT, directory.path())
+                .env(PROBE, "1")
+                .env("NO_PROXY", "127.0.0.1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let directory = std::path::PathBuf::from(std::env::var_os(ROOT).unwrap());
+        let db_path = directory.join("daily.sqlite3");
+        let open_state = || app_state_from_connection(crate::db::init(&db_path).unwrap());
+        let mut state = open_state();
+        migrate(&state.db.lock().unwrap()).unwrap();
+        let partial = "PARTIAL_STREAM_MUST_NOT_BECOME_A_REPLY";
+        let diagnostic = "RAW_LOOPBACK_PROVIDER_ERROR";
+        let reply = "恢复后的实际回复";
+        let event = |value: serde_json::Value| format!("data: {value}\n\n");
+        let interrupted = event(json!({"type":"response.output_text.delta", "delta":partial}));
+        let malformed = event(json!({"type":"response.completed","response":{
+            "id":"resp_bad","status":"completed","output":[]
+        }}));
+        let completed = event(json!({"type":"response.completed","response":{
+            "id":"resp_recovery","object":"response","status":"completed","model":"owned-daily-recovery","output":[{
+                "id":"msg_recovery","type":"message","role":"assistant","status":"completed","phase":"final_answer",
+                "content":[{"type":"output_text","text":reply,"annotations":[]}]
+            }],"usage":{"input_tokens":30,"output_tokens":6}
+        }}));
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let address = server.server_addr().to_ip().unwrap();
+        crate::commands::api_config::save_config_to_file(
+            &crate::commands::api_config::ApiProviderConfig {
+                provider: "custom".into(),
+                model: "owned-daily-recovery".into(),
+                base_url: format!("http://{address}/v1"),
+                max_tokens: 1024,
+                protocol: Some(crate::llm::ModelProtocol::OpenaiResponses),
+                auth_mode: crate::llm::ModelAuthMode::None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mock = std::thread::spawn(move || {
+            for (status, mime, response, user_content) in [
+                (
+                    429,
+                    "application/json",
+                    json!({"error":{"code":"rate_limit_exceeded", "message":diagnostic}})
+                        .to_string(),
+                    "第一个请求：请只回复文字。",
+                ),
+                (
+                    200,
+                    "text/event-stream",
+                    interrupted,
+                    "第二个请求：请只回复文字。",
+                ),
+                (
+                    200,
+                    "text/event-stream",
+                    malformed,
+                    "第三个请求：请只回复文字。",
+                ),
+                (
+                    200,
+                    "text/event-stream",
+                    completed,
+                    "第四个请求：请只回复文字。",
+                ),
+            ] {
+                let mut request = server
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap()
+                    .expect(user_content);
+                assert_eq!(request.url(), "/v1/responses");
+                let mut body = String::new();
+                request.as_reader().read_to_string(&mut body).unwrap();
+                assert!(
+                    body.contains(user_content),
+                    "wrong or repeated inference for {user_content}"
+                );
+                assert!(!body.contains(partial) && !body.contains(diagnostic));
+                request
+                    .respond(
+                        tiny_http::Response::from_string(response)
+                            .with_status_code(tiny_http::StatusCode(status))
+                            .with_header(
+                                tiny_http::Header::from_bytes("Content-Type", mime).unwrap(),
+                            ),
+                    )
+                    .unwrap();
+            }
+        });
+        let send = |id: &str, content: &str| SendMessageRequest {
+            session_id: "personal-main".into(),
+            role: "user".into(),
+            content: content.into(),
+            text_attachments: vec![],
+            personality: None,
+            preferences: None,
+            thinking_effort: None,
+            model_override: None,
+            fast_mode: None,
+            client_message_id: Some(id.into()),
+            web_search_setup: None,
+        };
+        for (id, content, notice) in [
+            ("limit", "第一个请求：请只回复文字。", "模型请求过于频繁"),
+            ("partial", "第二个请求：请只回复文字。", "模型输出中途断开"),
+            (
+                "protocol",
+                "第三个请求：请只回复文字。",
+                "响应协议校验；HTTP 200",
+            ),
+        ] {
+            let error = send_message_from_dev_http(&state, send(id, content))
+                .await
+                .unwrap_err();
+            assert!(error.contains(notice), "{error}");
+            drop(state);
+            state = open_state();
+            let messages = ForegroundRunStore::new(state.db.clone())
+                .project_session("personal-main")
+                .unwrap();
+            let saved = messages.last().unwrap();
+            assert_eq!(saved.parent_id.as_deref(), Some(id));
+            assert_eq!(saved.content, error);
+            assert_eq!(saved.task_run.as_ref().unwrap().status, "needs_attention");
+            assert_eq!(
+                messages.iter().filter(|message| message.id == id).count(),
+                1
+            );
+            for message in &messages {
+                assert!(!message.content.contains(diagnostic));
+                assert!(!message.content.contains(partial));
+            }
+            assert!(send_message_from_dev_http(&state, send(id, content))
+                .await
+                .is_err());
+        }
+        let recovered =
+            send_message_from_dev_http(&state, send("recovered", "第四个请求：请只回复文字。"))
+                .await
+                .unwrap();
+        assert_eq!(recovered.content, reply);
+        mock.join().unwrap();
+        drop(state);
+
+        let reopened = open_state();
+        let messages = ForegroundRunStore::new(reopened.db.clone())
+            .project_session("personal-main")
+            .unwrap();
+        assert_eq!(messages.len(), 8);
+        assert_eq!(messages.last().unwrap().id, recovered.id);
+        let conn = reopened.db.lock().unwrap();
+        for table in ["agent_steps", "automations"] {
+            assert_eq!(
+                conn.query_row::<usize, _, _>(
+                    &format!("SELECT COUNT(*) FROM {table}"),
+                    [],
+                    |row| row.get(0)
+                )
+                .unwrap(),
+                0
+            );
+        }
+        assert_eq!(
+            conn.query_row::<usize, _, _>(
+                "SELECT COUNT(*) FROM task_runs WHERE status='running'",
+                [],
+                |row| row.get(0)
+            )
+            .unwrap(),
+            0
+        );
+    }
+
     #[test]
     fn model_initialization_failure_notifies_only_after_its_reply_is_visible() {
         struct TranscriptObserver {
@@ -3512,22 +3941,27 @@ mod tests {
         const TEST: &str = "commands::message::tests::explicit_continuation_keeps_confirmed_work_available_until_model_is_ready";
         const PROBE: &str = "ANGELBOT_PRIVATE_EXPLICIT_CONTINUATION_PROBE";
         if std::env::var_os(PROBE).is_none() {
-            let directory = tempfile::tempdir().unwrap();
-            let result = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([TEST, "--exact", "--nocapture"])
-                .env("ANGELBOT_PRIVATE_VERIFY_CONFIG_DIR", directory.path())
-                .env(PROBE, "1")
-                .output()
-                .unwrap();
-            assert!(
-                result.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&result.stdout),
-                String::from_utf8_lossy(&result.stderr)
-            );
+            for mode in ["automation", "interactive", "approved"] {
+                let directory = tempfile::tempdir().unwrap();
+                let result = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([TEST, "--exact", "--nocapture"])
+                    .env("ANGELBOT_PRIVATE_VERIFY_CONFIG_DIR", directory.path())
+                    .env(PROBE, mode)
+                    .output()
+                    .unwrap();
+                assert!(
+                    result.status.success(),
+                    "{mode}\n{}\n{}",
+                    String::from_utf8_lossy(&result.stdout),
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            }
             return;
         }
 
+        let mode = std::env::var(PROBE).unwrap();
+        let automation_linked = mode == "automation";
+        let bound_run_id = if automation_linked { "a2" } else { "a1" };
         let work = tempfile::tempdir().unwrap();
         let receipt_path = work.path().join("receipt.txt");
         std::fs::write(&receipt_path, "one confirmed write").unwrap();
@@ -3544,6 +3978,16 @@ mod tests {
              VALUES('automation-input','personal','user_task','Write and report the receipt',0,'completed',30,31);
              INSERT INTO automation_runs(id,automation_id,status,summary,started_at,finished_at,foreground_run_id,supervisor_input_id)
              VALUES('automation-receipt','auto','needs_attention','one confirmed write',30,31,'a2','automation-input');",
+        )
+        .unwrap();
+        conn.execute_batch(
+            "UPDATE sessions SET project_id='personal' WHERE id='s';
+             UPDATE projects SET active_session_id='s' WHERE id='personal';",
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE automation_runs SET foreground_run_id=?1 WHERE id='automation-receipt'",
+            [bound_run_id],
         )
         .unwrap();
         conn.execute(
@@ -3591,7 +4035,7 @@ mod tests {
                     "needs_attention".into(),
                     1,
                     4,
-                    "a2".into(),
+                    bound_run_id.into(),
                     "needs_attention".into()
                 )
             );
@@ -3633,9 +4077,62 @@ data: [DONE]
                 ))
                 .unwrap();
         });
-        let reply = continue_agent_task_impl(&state, None, request())
+        let reply = if mode == "approved" {
+            // The confirmation's actual side effect and receipt precede this
+            // seam. Reuse the successful durable receipt seeded above.
+            state
+                .db
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE task_runs SET status='continue_suggested' WHERE id='a2'",
+                    [],
+                )
+                .unwrap();
+            let (permit, cancellation) = state.steering.try_start_running_run("s").unwrap();
+            let execution = ConfirmationExecution {
+                receipt: ToolResultInfo {
+                    call_id: "write-once".into(),
+                    tool_name: "write_file".into(),
+                    success: true,
+                    output: "one confirmed write".into(),
+                    error: None,
+                    confirmation_required: false,
+                    confirmation_status: Some("approved".into()),
+                },
+                output: None,
+                cancellation,
+                permit: ConfirmationRunPermit {
+                    permit: Some(permit),
+                    on_release: None,
+                },
+            };
+            let receipt = complete_confirmation_execution(
+                &state,
+                None,
+                ResolveAgentConfirmationRequest {
+                    session_id: "s".into(),
+                    message_id: "a2".into(),
+                    call_id: "write-once".into(),
+                    decision: "approved".into(),
+                    preview_id: None,
+                },
+                execution,
+                ForegroundInteractionPayload::default(),
+            )
             .await
             .unwrap();
+            assert!(receipt.success);
+            ForegroundRunStore::new(state.db.clone())
+                .project_session("s")
+                .unwrap()
+                .pop()
+                .unwrap()
+        } else {
+            continue_agent_task_impl(&state, None, request())
+                .await
+                .unwrap()
+        };
         model.join().unwrap();
         assert_eq!(reply.parent_id.as_deref(), Some("a2"));
         assert!(reply.content.contains("Receipt already written."));
@@ -3643,6 +4140,19 @@ data: [DONE]
             std::fs::read_to_string(receipt_path).unwrap(),
             "one confirmed write"
         );
+        let unread =
+            super::super::chat_reply_notification::get_unread_chat_replies_impl(&state).unwrap();
+        let unread = serde_json::to_value(unread).unwrap();
+        if automation_linked {
+            assert_eq!(unread, serde_json::json!([]));
+        } else {
+            assert_eq!(
+                unread,
+                serde_json::json!([{
+                    "workspaceId": "personal", "sessionId": "s", "messageId": reply.id
+                }])
+            );
+        }
         let conn = state.db.lock().unwrap();
         let settlement: (i64, String, String) = conn
             .query_row(
@@ -3652,7 +4162,14 @@ data: [DONE]
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();
-        assert_eq!(settlement, (1, reply.id, "completed".into()));
+        assert_eq!(
+            settlement,
+            if automation_linked {
+                (1, reply.id, "completed".into())
+            } else {
+                (1, bound_run_id.into(), "needs_attention".into())
+            }
+        );
     }
 
     #[test]
@@ -3706,11 +4223,13 @@ data: [DONE]
             "personality": {"name":"Mira", "supplement":"SELECTED_CONTINUATION_NOTES"},
             "preferences": {"responseLanguage":"en-US", "useLongTermMemory":false, "evolutionEnabled":false},
             "thinkingEffort":"low",
+            "modelOverride":"gpt-6.2-sol", "fastMode":false,
             "webSearchSetup":{"provider":"untrusted"}, "executionPermission":"full_access",
         });
         let original: SendMessageRequest = serde_json::from_value(serde_json::json!({
             "sessionId":"s", "role":"user", "content":"Original request",
             "personality":interaction["personality"], "preferences":interaction["preferences"], "thinkingEffort":"low",
+            "modelOverride":interaction["modelOverride"], "fastMode":interaction["fastMode"],
         })).unwrap();
         let approval: InteractiveContinuation<ResolveAgentConfirmationRequest> = serde_json::from_value(serde_json::json!({
             "sessionId":"s", "messageId":"a1", "callId":"call-image", "decision":"approved", "previewId":"host-attested", "interaction":interaction,
@@ -3732,6 +4251,9 @@ data: [DONE]
         assert!(
             legacy.interaction.personality.is_none() && legacy.interaction.preferences.is_none()
         );
+        assert!(
+            legacy.interaction.model_override.is_none() && legacy.interaction.fast_mode.is_none()
+        );
         let capture = Arc::new(Mutex::new(Vec::new()));
         for request in [
             original,
@@ -3748,7 +4270,10 @@ data: [DONE]
         ] {
             assert!(request.web_search_setup.is_none() && request.text_attachments.is_empty());
             assert_eq!(request.thinking_effort.as_deref(), Some("low"));
-            let config = crate::commands::foreground_context_assembler::ForegroundContextAssembler::load_config(&state, &request).unwrap();
+            assert_eq!(request.model_override.as_deref(), Some("gpt-6.2-sol"));
+            assert_eq!(request.fast_mode, Some(false));
+            assert_eq!(agent_execution_permission(&state).unwrap(), "ask");
+            let config = crate::commands::foreground_context_assembler::ForegroundContextAssembler::load_config(&state, &request, &request.content).unwrap();
             assert!(!config.preferences.use_long_term_memory);
             assert!(!config.preferences.evolution_enabled);
             let runner = AgentRunner::new(Box::new(Capture(capture.clone())), config);
@@ -3942,16 +4467,10 @@ data: [DONE]
                 memory && evolution
             );
             let prompt = crate::agent::prompt::build_agent_system_prompt(&config, &[], &[]);
-            assert_eq!(
-                prompt.contains("Task preference lookup:"),
-                memory && evolution
-            );
+            assert!(!prompt.contains("Task preference lookup:"));
+            assert!(!prompt.contains(quote));
             if memory && evolution {
-                assert!(prompt.contains("\"facts_searched\":false"));
-                assert!(
-                    prompt.contains("When current or historical preferences matter"),
-                    "Do not silently promote the experimental lookup directive"
-                );
+                assert!(!prompt.contains("\"facts_searched\":false"));
                 let mut next = request;
                 next.content = "xylophone-unmatched".into();
                 assert_eq!(
@@ -4026,14 +4545,14 @@ data: [DONE]
                 config.adaptive_constraints.len(),
                 2 * usize::from(memory && evolution)
             );
-            assert_eq!(
-                prompt.contains("以后回复先给结论，再列下一步"),
-                memory && evolution,
-                "explicit preferences must survive unrelated queries, independently of summaries"
+            assert!(!prompt.contains("以后回复先给结论，再列下一步"));
+            let opening = crate::agent::adaptive_constraints::render_opening_preference_timeline(
+                &config.adaptive_constraints,
             );
             assert_eq!(
-                prompt.contains("user-stated preference"),
-                memory && evolution
+                opening.contains("以后回复先给结论，再列下一步"),
+                memory && evolution,
+                "explicit preferences must survive unrelated queries in the opening timeline"
             );
             if !memory {
                 assert!(config.relevant_memories.is_empty());
@@ -4072,8 +4591,12 @@ data: [DONE]
                 continued.adaptive_constraints.len(),
                 2 * usize::from(memory && evolution)
             );
+            assert!(!continued_prompt.contains("以后回复先给结论，再列下一步"));
             assert_eq!(
-                continued_prompt.contains("以后回复先给结论，再列下一步"),
+                crate::agent::adaptive_constraints::render_opening_preference_timeline(
+                    &continued.adaptive_constraints
+                )
+                .contains("以后回复先给结论，再列下一步"),
                 memory && evolution
             );
         }
@@ -6100,7 +6623,7 @@ data: [DONE]
     }
 
     #[test]
-    fn soft_paused_tool_batch_remains_resumable() {
+    fn soft_pause_text_only_controls_legacy_task_runs() {
         let message = Message {
             id: "assistant-paused".to_string(),
             session_id: "session-1".to_string(),
@@ -6128,7 +6651,11 @@ data: [DONE]
             task_facts: None,
         };
 
-        let task_run = summarize_task_run(&message, "Create fifty files".to_string()).unwrap();
+        let current_run = summarize_task_run(&message, "Create fifty files".into()).unwrap();
+        assert_eq!(current_run.status, "completed");
+        assert!(!current_run.resumable);
+
+        let task_run = summarize_legacy_task_run(&message, "Create fifty files".into()).unwrap();
 
         assert_eq!(task_run.status, "needs_attention");
         assert_eq!(task_run.confirmation_state, "none");
@@ -6599,6 +7126,134 @@ data: [DONE]
             .unwrap();
         }
         (state, mock)
+    }
+
+    #[test]
+    fn desktop_executable_replacement_cancels_pending_launch_for_that_app() {
+        for remove_first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, adapter) = setup_draft_confirmation_state(dir.path());
+            {
+                let conn = state.db.lock().unwrap();
+                conn.execute_batch(
+                    "UPDATE desktop_trusted_apps SET capabilities='[\"launch\"]', draft_selector=NULL;
+                     UPDATE agent_steps SET tool_name='open_trusted_app',
+                        tool_input='{\"app_id\":\"draft-app\"}' WHERE id='call-1';
+                     UPDATE messages SET tool_name='open_trusted_app' WHERE id='tool-msg-1';
+                     INSERT INTO agent_steps (id, session_id, tool_name, tool_input, tool_output, success, seq, created_at)
+                       VALUES ('call-2', 's1', 'open_trusted_app', '{\"app_id\":\"other-app\"}', 'Confirmation required', 0, 2, 11);",
+                ).unwrap();
+                if !remove_first {
+                    conn.execute("ALTER TABLE messages ADD COLUMN tool_calls TEXT", [])
+                        .unwrap();
+                    conn.execute(
+                        "UPDATE messages SET tool_calls = ?1 WHERE id = 'msg-1'",
+                        [serde_json::json!([
+                            {"id":"call-1", "name":"open_trusted_app", "arguments":{"app_id":"draft-app"}},
+                            {"id":"call-2", "name":"open_trusted_app", "arguments":{"app_id":"other-app"}}
+                        ]).to_string()],
+                    ).unwrap();
+                }
+            }
+            let mut saved =
+                crate::commands::desktop::get_trusted_desktop_app_impl(&state, "draft-app")
+                    .unwrap()
+                    .unwrap();
+            saved.display_name = "Renamed only".into();
+            saved = crate::commands::desktop::save_desktop_trusted_app_impl(&state, saved).unwrap();
+            assert!(
+                load_pending_confirmation(&state.db.lock().unwrap(), "s1", "msg-1", "call-1")
+                    .is_ok()
+            );
+
+            // A surface assembled just before the settings write must never
+            // dispatch to the replacement, even if approval was already armed.
+            let mut old_registry = crate::agent::ToolRegistry::empty();
+            crate::agent::handlers::register_desktop_handlers(
+                &mut old_registry,
+                state.db.clone(),
+                adapter.clone(),
+                false,
+            );
+            let replacement = dir.path().join("replacement.exe");
+            std::fs::write(&replacement, b"fixture executable").unwrap();
+            saved.executable_path = replacement.to_string_lossy().into();
+            if remove_first {
+                crate::commands::desktop::delete_desktop_trusted_app_impl(&state, &saved.id)
+                    .unwrap();
+            }
+            let new_app =
+                crate::commands::desktop::save_desktop_trusted_app_impl(&state, saved).unwrap();
+
+            let stale_approval = resolve_agent_confirmation_impl(
+                &state,
+                ResolveAgentConfirmationRequest {
+                    session_id: "s1".into(),
+                    message_id: "msg-1".into(),
+                    call_id: "call-1".into(),
+                    decision: "approved".into(),
+                    preview_id: None,
+                },
+            );
+            assert!(stale_approval.unwrap_err().contains("no longer pending"));
+            let launch = ToolCall::new(
+                "open_trusted_app".into(),
+                serde_json::json!({"app_id":"draft-app"}),
+            );
+            let stale_dispatch = old_registry.execute(&launch, "call-1", dir.path());
+            assert!(!stale_dispatch.result.success);
+            assert!(stale_dispatch
+                .result
+                .content
+                .contains("Trusted executable changed"));
+            assert!(adapter.actions().is_empty());
+
+            {
+                let conn = state.db.lock().unwrap();
+                assert!(load_pending_confirmation(&conn, "s1", "msg-1", "call-2").is_ok());
+                let (step, result): (String, String) = conn
+                    .query_row(
+                        "SELECT s.tool_output, m.content FROM agent_steps s, messages m
+                     WHERE s.id='call-1' AND m.id='tool-msg-1'",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap();
+                assert!(step.starts_with("Confirmation cancelled"));
+                assert_eq!(step, result);
+                let facts: String = conn
+                    .query_row(
+                        "SELECT facts_json FROM task_run_facts WHERE message_id='msg-1'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                let facts: TaskFacts = serde_json::from_str(&facts).unwrap();
+                assert_eq!(facts.failed_steps, vec!["call-1"]);
+                assert_eq!(facts.pending_confirmation.unwrap().call_id, "call-2");
+                assert_eq!(
+                    facts.terminal_reason,
+                    Some(TaskTerminalReason::AwaitingConfirmation)
+                );
+            }
+
+            let mut current_registry = crate::agent::ToolRegistry::empty();
+            crate::agent::handlers::register_desktop_handlers(
+                &mut current_registry,
+                state.db.clone(),
+                adapter.clone(),
+                false,
+            );
+            assert!(
+                current_registry
+                    .execute(&launch, "new-launch", dir.path())
+                    .result
+                    .success
+            );
+            assert!(matches!(adapter.actions().as_slice(),
+                [crate::desktop_control::DesktopAction::OpenApp { executable_path, .. }]
+                if executable_path == &new_app.executable_path));
+        }
     }
 
     #[test]
@@ -9604,10 +10259,13 @@ rl.on('line', (line) => {{
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::db::migrate(&conn).unwrap();
         let when = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
-        conn.execute(
+        conn.execute_batch(
             "INSERT INTO messages (id,session_id,role,content,created_at)
-             VALUES ('personal-reminder-message','personal-main','assistant','Needs approval',11)",
-            [],
+             VALUES ('personal-reminder-message','personal-main','assistant','Needs approval',11);
+             INSERT INTO messages (id,session_id,role,content,tool_call_id,tool_name,created_at)
+             VALUES ('personal-reminder-receipt','personal-main','tool',
+                     'Confirmation required before executing side-effect tool ''schedule_reminder''.',
+                     'personal-reminder-call','schedule_reminder',11);",
         )
         .unwrap();
         conn.execute(
@@ -11123,6 +11781,45 @@ Path('late.txt').touch()
         assert_eq!(stored.3, 1);
 
         state.mcp_manager.stop("mcp-test").unwrap();
+    }
+
+    #[test]
+    fn file_confirmation_lost_receipt_cannot_replay_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = setup_confirmation_state(dir.path());
+        let db_path = dir.path().join("confirmation.db");
+        {
+            let mut conn = state.db.lock().unwrap();
+            conn.execute("VACUUM INTO ?1", params![db_path.to_string_lossy()])
+                .unwrap();
+            *conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER lose_file_receipt BEFORE UPDATE ON agent_steps
+                 WHEN NEW.tool_output LIKE 'Confirmation approved:%'
+                 BEGIN SELECT RAISE(ABORT, 'synthetic receipt persistence failure'); END;",
+            )
+            .unwrap();
+        }
+        let approve = || ResolveAgentConfirmationRequest {
+            session_id: "s1".into(),
+            message_id: "msg-1".into(),
+            call_id: "call-1".into(),
+            decision: "approved".into(),
+            preview_id: None,
+        };
+        let error = resolve_agent_confirmation_impl(&state, approve()).unwrap_err();
+        assert!(error.contains("synthetic receipt persistence failure"));
+        let written_file = dir.path().join("approved.txt");
+        assert_eq!(fs::read_to_string(&written_file).unwrap(), "hello");
+
+        *state.db.lock().unwrap() = Connection::open(&db_path).unwrap();
+        fs::write(&written_file, "user inspected and updated the file").unwrap();
+        let replay = resolve_agent_confirmation_impl(&state, approve());
+        assert_eq!(
+            fs::read_to_string(&written_file).unwrap(),
+            "user inspected and updated the file"
+        );
+        assert!(replay.unwrap_err().contains("unknown result"));
     }
 
     #[test]

@@ -16,8 +16,8 @@
 
 .data-directory + .data-directory { border-block-start: 1px solid var(--color-border-muted); }
 .data-directory > label { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--ui-space-2); align-items: start; }
-.data-directory > label span { display: grid; gap: 3px; min-width: 0; }
-.data-directory code, .data-default-path { color: var(--color-text-secondary); font-size: var(--ui-size-sm); overflow-wrap: anywhere; }
+.data-directory > label span { display: grid; gap: var(--ui-space-1); min-width: 0; overflow-wrap: anywhere; }
+.data-directory code, .data-default-path { color: var(--color-text-secondary); font-size: var(--settings-font-caption); line-height: var(--settings-leading-copy); overflow-wrap: anywhere; }
 
 .backup-rules { margin: 0; }
 .backup-rules dt { color: var(--color-text); font-weight: var(--ui-weight-title); }
@@ -25,5 +25,5 @@
 
 @container (max-width: 390px) {
   .data-directory { grid-template-columns: minmax(0, 1fr); }
-  .data-directory > button { justify-self: start; }
+  .data-directory > button { justify-self: end; }
 }

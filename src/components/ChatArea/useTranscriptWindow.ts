@@ -6,7 +6,7 @@ export const TRANSCRIPT_PAGE_SIZE = 80;
 
 type PageBounds = Pick<MessagePage, 'hasOlder' | 'hasNewer'> & { firstId?: string; lastId?: string };
 type HistoryWindow = { sessionId: string; messages: Message[]; bounds: PageBounds };
-type ScrollRequest = { id: string; focus: boolean; top?: number };
+type ScrollRequest = { id: string; focus: boolean; top?: number; callId?: string };
 
 export function messagePageBounds(page: MessagePage): PageBounds {
   return { firstId: page.messages[0]?.id, lastId: page.messages.at(-1)?.id, hasOlder: page.hasOlder, hasNewer: page.hasNewer };
@@ -68,12 +68,16 @@ export function useTranscriptWindow({ sessionId, messages, tail, visible, captur
   }, [sessionId, cancelFocus]);
 
   const scrollToRow = useCallback((container: HTMLElement, row: HTMLElement, request: ScrollRequest) => {
-    container.scrollTop += row.getBoundingClientRect().top - (request.top ?? container.getBoundingClientRect().top + 20);
+    const call = request.callId && Array.from(row.querySelectorAll<HTMLElement>('[data-approval-call]'))
+      .find(element => element.dataset.approvalCall === request.callId);
+    const target = call || row;
+    container.scrollTop += target.getBoundingClientRect().top - (request.top ?? container.getBoundingClientRect().top + 20);
     if (request.focus) {
       focusFrame.current = requestAnimationFrame(() => {
         focusFrame.current = null;
         if (!containerRef.current?.contains(row)) return;
-        focusTranscriptRow(row);
+        if (call) call.focus({ preventScroll: true });
+        else focusTranscriptRow(row);
       });
     }
   }, []);
@@ -143,11 +147,11 @@ export function useTranscriptWindow({ sessionId, messages, tail, visible, captur
     }
   };
 
-  const jumpToMessage = (id: string, focus: boolean, preferTail = false) => {
+  const jumpToMessage = (id: string, focus: boolean, preferTail = false, callId?: string) => {
     const container = containerRef.current;
     if (!container || !sessionId) return false;
     const row = findTranscriptRow(container, id);
-    const request = { id, focus };
+    const request = { id, focus, callId };
     if (historicalPage && (preferTail || !row) && messages.some(message => message.id === id && visible(message))) {
       returnToLatest();
       followLatest.current = false;

@@ -1,10 +1,29 @@
 import type { ApiConfig } from '$types';
 import type { ThinkingEffort } from '$stores/thinkingEffort';
 
-export type ReasoningCapability = {
-  supported: boolean;
-  options: ThinkingEffort[];
-  unavailableReason?: string;
+export const THINKING_LABELS: Record<ThinkingEffort, string> = {
+  none: '关闭',
+  minimal: '最少',
+  low: '低',
+  medium: '平衡',
+  high: '深入',
+  xhigh: '超高',
+  max: '最高',
+  ultra: '极高',
+};
+
+export function modelConnectionIdentity(config: ApiConfig): string {
+  return JSON.stringify([config.provider, config.protocol, config.authMode, config.baseUrl, config.credentialRef]);
+}
+
+export const MODEL_SPEED_CHOICES = [{ value: 'standard', label: '标准' }, { value: 'fast', label: '快速' }] as const;
+
+export function modelSpeedChoice(fastMode: boolean | undefined) {
+  return fastMode === undefined ? 'inherit' : fastMode ? 'fast' : 'standard';
+}
+
+const LEGACY_DEEPSEEK_EFFORT: Partial<Record<ThinkingEffort, ThinkingEffort>> = {
+  low: 'none', medium: 'high', high: 'max',
 };
 
 /** Whether the active transport will accept the app's temperature parameter. */
@@ -18,29 +37,22 @@ export function supportsTemperature(config: ApiConfig | null): boolean {
   return true;
 }
 
-/**
- * Keep the UI conservative. The backend repeats this decision before it sends
- * any request, so an unsupported OpenAI-compatible endpoint never receives a
- * made-up reasoning parameter.
- */
-export function getReasoningCapability(config: ApiConfig | null): ReasoningCapability {
-  if (!config) {
-    return { supported: false, options: [], unavailableReason: '请先配置模型' };
-  }
-  const model = config.model.trim().toLowerCase();
-  if (config.provider === 'deepseek' && (model.startsWith('deepseek-v4-') || model === 'deepseek-reasoner')) {
-    return { supported: true, options: ['low', 'medium', 'high'] };
-  }
-  if (config.provider === 'anthropic' && model.startsWith('claude-')) {
-    const manual = !/(opus-4-[678]|sonnet-4-6|sonnet-5|fable-5|mythos-5)/.test(model);
-    const options: ThinkingEffort[] = manual
-      ? (config.maxTokens > 4096 ? ['low', 'medium', 'high'] : ['low', 'medium'])
-      : ['low', 'medium', 'high'];
-    return { supported: true, options };
-  }
-  return {
-    supported: false,
-    options: [],
-    unavailableReason: '当前模型的接入方式未提供可控推理',
-  };
+/** The host publishes the same capability that it applies to requests. */
+export function getThinkingChoices(config: ApiConfig) {
+  return (config.reasoning?.options ?? []).map((value) => ({ value, label: THINKING_LABELS[value] }));
+}
+
+export function resolveThinkingEffort(
+  config: ApiConfig,
+  effort?: ThinkingEffort,
+  legacyEffort = false,
+): ThinkingEffort | undefined {
+  const reasoning = config.reasoning;
+  if (!reasoning) return undefined;
+  // Older settings used DeepSeek's low/medium/high labels for off/high/max.
+  // Preserve that choice until the user selects an explicit provider effort.
+  const requested = effort && legacyEffort && config.provider === 'deepseek'
+    ? LEGACY_DEEPSEEK_EFFORT[effort] ?? effort
+    : effort;
+  return requested && reasoning.options.includes(requested) ? requested : reasoning.default_effort ?? undefined;
 }

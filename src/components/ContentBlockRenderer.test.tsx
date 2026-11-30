@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ContentBlockRenderer, groupBlocksIntoSegments } from './ContentBlockRenderer';
@@ -162,11 +162,22 @@ describe('ContentBlockRenderer', () => {
       />,
     );
     expect(screen.getByRole('table')).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: '表格' })).toHaveAttribute('tabindex', '0');
     expect(screen.getByRole('columnheader', { name: 'File' })).toBeInTheDocument();
     expect(screen.getByRole('cell', { name: 'Project guide' })).toBeInTheDocument();
   });
 
-  it('renders a single-tool slice as a collapsed card', () => {
+  it('renders highlighted and plain fences as single code blocks with their indentation intact', () => {
+    const { container } = render(<ContentBlockRenderer blocks={[
+      text(1, 0, '```python\nif ready:\n    print(1)\n```\n\n```\n    output\n```'),
+    ]} />);
+    const blocks = container.querySelectorAll('pre');
+    expect(blocks).toHaveLength(2);
+    expect(blocks[0].querySelector(':scope > code')?.textContent).toBe('if ready:\n    print(1)');
+    expect(blocks[1].querySelector(':scope > code')?.textContent).toBe('    output\n');
+  });
+
+  it('renders a single-tool slice as a compact status', () => {
     render(
       <ContentBlockRenderer
         blocks={[tool(1, 0, { toolName: 'read_file' })]}
@@ -177,11 +188,12 @@ describe('ContentBlockRenderer', () => {
     expect(screen.queryByText('读取文件')).not.toBeInTheDocument();
   });
 
-  it('keeps completed multi-tool slices compact until expanded', async () => {
-    render(
+  it('keeps completed steps and output in one viewer outside the timeline', async () => {
+    const user = userEvent.setup();
+    const { container } = render(
       <ContentBlockRenderer
         blocks={[
-          tool(1, 0, { callId: 'a', toolName: 'read_file' }),
+          tool(1, 0, { callId: 'a', toolName: 'read_file', output: 'project guide' }),
           tool(2, 0, { callId: 'b', toolName: 'list_dir' }),
           tool(3, 0, { callId: 'c', toolName: 'grep_search' }),
         ]}
@@ -190,8 +202,18 @@ describe('ContentBlockRenderer', () => {
     expect(screen.getByText('3/3')).toBeInTheDocument();
     expect(screen.queryByText(/读取文件|浏览目录|搜索文本/)).not.toBeInTheDocument();
     expect(screen.getByText('已完成探索工作区')).toBeInTheDocument();
-    await userEvent.click(screen.getByRole('button', { name: /已完成探索工作区/ }));
-    expect(screen.getAllByText(/读取文件|浏览目录|搜索文本/)).toHaveLength(3);
+    const steps = screen.getByRole('button', { name: '查看步骤（已完成探索工作区）' });
+    await user.click(steps);
+    const dialog = screen.getByRole('dialog', { name: '执行过程' });
+    expect(within(dialog).getAllByRole('listitem')).toHaveLength(3);
+    expect(within(container).queryByText('读取文件')).not.toBeInTheDocument();
+    await user.click(within(dialog).getByRole('button', { name: '查看输出（读取文件）' }));
+    expect(screen.getAllByRole('dialog')).toHaveLength(1);
+    expect(within(dialog).getByRole('region', { name: '读取文件的输出' })).toHaveTextContent('project guide');
+    expect(within(container).queryByText('project guide')).not.toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    await waitFor(() => expect(steps).toHaveFocus());
   });
 
   it('updates one live slice in place and folds it after the last call finishes', async () => {
@@ -212,6 +234,19 @@ describe('ContentBlockRenderer', () => {
     );
     await waitFor(() => expect(screen.getByText('已完成运行命令')).toBeInTheDocument());
     expect(screen.queryByText('运行项目命令')).not.toBeInTheDocument();
+  });
+
+  it.each([['交给 Codex', 'approved'], ['这次不用', 'rejected']])('waits for the user to choose %s on a proposed coding task', async (button, decision) => {
+    const resolve = vi.fn();
+    render(<ContentBlockRenderer
+      blocks={[tool(1, 0, { callId: 'offer', toolName: 'delegate_codex_change', arguments: { goal: '修复周报导出并补回归测试' }, status: 'needs_approval' })]}
+      onResolveConfirmation={resolve}
+    />);
+    expect(screen.getByText('修复周报导出并补回归测试')).toBeVisible();
+    expect(resolve).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole('button', { name: button }));
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(resolve).toHaveBeenCalledWith('offer', decision);
   });
 
   it.each([
@@ -236,7 +271,9 @@ describe('ContentBlockRenderer', () => {
       />,
     );
     if (toolName === 'write_file') {
+      await userEvent.click(screen.getByRole('button', { name: '预览文档' }));
       expect(screen.getByRole('region', { name: '拟写入的正文' })).toHaveTextContent('待确认的安排');
+      await userEvent.click(screen.getByRole('button', { name: '关闭预览' }));
     }
     await userEvent.click(screen.getByRole('button', { name: '允许' }));
     expect(onResolveConfirmation).toHaveBeenCalledWith('a', 'approved');
@@ -251,8 +288,15 @@ describe('ContentBlockRenderer', () => {
       blocks={[tool(1, 0, { ...pending, arguments: { path: 'notes.md', content } })]}
       onResolveConfirmation={onResolveConfirmation}
     />);
-    expect(screen.getByRole('region', { name: '拟写入的正文' }).textContent).toBe(content);
+    expect(screen.queryByRole('heading', { name: '生活小结' })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: '预览文档' }));
+    expect(screen.getByRole('heading', { name: '生活小结' })).toBeVisible();
+    expect(screen.getByRole('region', { name: '拟写入的正文' })).toHaveTextContent('末尾核验');
     expect(screen.queryByRole('img')).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: '查看原文' }));
+    expect(screen.getByRole('region', { name: '拟写入的正文' }).textContent).toBe(content);
+    await userEvent.click(screen.getByRole('button', { name: '阅读预览' }));
+    expect(screen.getByRole('heading', { name: '生活小结' })).toBeVisible();
     expect(onResolveConfirmation).not.toHaveBeenCalled();
 
     rerender(<ContentBlockRenderer
@@ -277,6 +321,57 @@ describe('ContentBlockRenderer', () => {
     await userEvent.click(screen.getByRole('button', { name: '拒绝' }));
     expect(onResolveConfirmation).toHaveBeenCalledTimes(1);
     expect(onResolveConfirmation).toHaveBeenCalledWith('write', 'rejected');
+  });
+
+  it('reads a pending HTML report and preserves the exact source before confirming the same write', async () => {
+    const content = '<h1>周报</h1>\n<table><tr><td>完成三项</td></tr></table>\n';
+    const onResolveConfirmation = vi.fn();
+    render(<ContentBlockRenderer
+      blocks={[tool(1, 0, {
+        callId: 'report', toolName: 'write_file', status: 'needs_approval',
+        arguments: { path: 'reports/weekly.html', content },
+      })]}
+      onResolveConfirmation={onResolveConfirmation}
+    />);
+    expect(screen.queryByTitle('HTML 阅读预览')).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: '预览文档' }));
+    expect(screen.getByTitle('HTML 阅读预览').getAttribute('srcdoc')).toContain('<td>完成三项</td>');
+    await userEvent.click(screen.getByRole('button', { name: '查看原文' }));
+    expect(screen.getByRole('region', { name: '拟写入的正文' }).textContent).toBe(content);
+    expect(onResolveConfirmation).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole('button', { name: '关闭预览' }));
+    await userEvent.click(screen.getByRole('button', { name: '允许' }));
+    expect(onResolveConfirmation.mock.calls).toEqual([['report', 'approved']]);
+  });
+
+  it('labels pending MAA creation from the registry and keeps an unknown launch ID identifiable', async () => {
+    const onResolveConfirmation = vi.fn();
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify({
+      ok: true, data: [{ id: 'app-maa', displayName: '方舟助手', executablePath: 'C:/Preview/MAA.exe' }],
+    })));
+    const { rerender } = render(<ContentBlockRenderer blocks={[
+      tool(1, 0, { callId: 'create-maa', status: 'needs_approval', toolName: 'create_automation',
+        arguments: { executorKind: 'maa', appId: 'app-maa', appName: '模型填的 MAA' } }),
+      tool(2, 0, { callId: 'unknown-launch', status: 'needs_approval', toolName: 'open_trusted_app',
+        arguments: { app_id: 'app-unknown', displayName: '模型填的启动名' } }),
+      tool(3, 0, { callId: 'finished-launch', status: 'completed', toolName: 'open_trusted_app',
+        arguments: { app_id: 'app-past' } }),
+    ]} onResolveConfirmation={onResolveConfirmation} />);
+
+    const summary = await screen.findByText(/创建 MAA 自动化；应用：方舟助手/);
+    expect(screen.getByText('打开已信任应用（ID：app-unknown）')).toBeInTheDocument();
+    expect(screen.queryByText(/模型填的/)).not.toBeInTheDocument();
+    expect(screen.queryByText('C:/Preview/MAA.exe')).not.toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toMatchObject({ cmd: 'get_desktop_trusted_apps' });
+    const card = summary.closest<HTMLElement>('.content-block-tool-confirmation')!;
+    await userEvent.click(within(card).getByRole('button', { name: '允许' }));
+    expect(onResolveConfirmation).toHaveBeenCalledWith('create-maa', 'approved');
+    rerender(<ContentBlockRenderer blocks={[
+      tool(1, 0, { callId: 'create-maa', status: 'completed', toolName: 'create_automation',
+        arguments: { executorKind: 'maa', appId: 'app-maa' } }),
+    ]} onResolveConfirmation={onResolveConfirmation} />);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it('shows command arguments separately and blocks approval for malformed arguments', () => {
@@ -901,16 +996,17 @@ describe('ContentBlockRenderer', () => {
     expect(screen.queryByText(/PRIVATE_FRAME_DETAILS/)).not.toBeInTheDocument();
   });
 
-  it('uses the whole tool row as the only output disclosure control', async () => {
-    render(
+  it('opens a running step output separately while leaving its status inline', async () => {
+    const { container } = render(
       <ContentBlockRenderer
         blocks={[tool(1, 0, { status: 'running', output: 'directory contents' })]}
       />,
     );
     expect(screen.queryByText('directory contents')).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole('button', { name: '展开 读取文件 的输出' }));
-    expect(screen.getByText('directory contents')).toBeInTheDocument();
-    expect(screen.queryByText('详情')).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: '查看输出（读取文件）' }));
+    expect(within(screen.getByRole('dialog', { name: '读取文件的输出' })).getByText('directory contents')).toBeInTheDocument();
+    expect(within(container).getByText('读取文件')).toBeInTheDocument();
+    expect(within(container).queryByText('directory contents')).not.toBeInTheDocument();
   });
 
   it('alternates between text paragraphs and slice cards in arrival order', () => {

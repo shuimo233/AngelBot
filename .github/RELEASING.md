@@ -147,7 +147,10 @@ the same hosted Windows job, the installed application must pass the packaged
 desktop smoke before the workflow uploads `AngelBot-windows-x64-<commit>`.
 Download it from the Verify run for that commit. The artifact contains the tested
 installer, its SHA-256 in `SHA256SUMS`, and `installed-smoke.json`. It is retained
-for 14 days. Changes to the installer workflow also exercise this path on their PR.
+for 14 days. To regenerate a candidate, open **Actions → Verify → Run workflow**
+and select `main`. The full and desktop checks run before packaging the
+selected main revision. The run uploads the tested installer without creating
+a tag or publishing a release. Changes to the installer workflow also exercise this path on their PR.
 For an early preview, use the exact tested installer from the intended main
 commit as the candidate for the manual publication step below.
 
@@ -166,7 +169,7 @@ commit as the candidate for the manual publication step below.
    installation, general computer control or natural multi-day reliability.
 4. With explicit owner authorization, manually create a draft GitHub release
    from that candidate commit using a non-`v*` tag such as `preview-0.2.0`, upload
-   the verified local NSIS and release notes, then publish as **Pre-release**, not
+   the exact NSIS from the verified candidate artifact and release notes, then publish as **Pre-release**, not
    Latest. The preview tag is release metadata, not a change to the app version.
    Do not upload updater signatures or `latest.json` for this no-updater build.
 

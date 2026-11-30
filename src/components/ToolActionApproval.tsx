@@ -1,8 +1,39 @@
-import { useState } from 'react';
-import { fileWriteContentForPreview, getToolConfirmationSummary, mcpArgumentsForPreview, memoryContentForPreview, projectCommandForPreview } from '$lib/tool-confirmation';
+import { useEffect, useState } from 'react';
+import { getDesktopTrustedApps, type TrustedDesktopApp } from '$lib/commands/desktop';
+import { applicationIdForToolConfirmation, CODEX_DELEGATION_NOTICE, codexDelegationGoal, fileWriteForPreview, getToolConfirmationSummary, mcpArgumentsForPreview, memoryContentForPreview, projectCommandForPreview } from '$lib/tool-confirmation';
+import { DocumentReadingPreview, documentPreviewKind } from './DocumentReadingPreview';
+import { Dialog } from '../ui/Dialog';
 import { parseMcpToolIdentity } from '$lib/tool-display';
 import { PENDING_ACTIONS_BLOCKED_MESSAGE } from '$lib/tool-action-result';
 import '../styles/content-block-renderer.css';
+
+let appLookupInFlight: Promise<TrustedDesktopApp[]> | undefined;
+
+function readPendingTrustedApps() {
+  appLookupInFlight ??= getDesktopTrustedApps().finally(() => { appLookupInFlight = undefined; });
+  return appLookupInFlight;
+}
+
+type TrustedAppTarget = { app: TrustedDesktopApp; distinguishByPath: boolean };
+
+function PendingDocumentPreview({ path, content }: { path: string; content: string }) {
+  const [view, setView] = useState<'reading' | 'source' | null>(null);
+
+  return <>
+    <button type="button" className="document-approval-entry" aria-haspopup="dialog" onClick={() => setView('reading')}>预览文档</button>
+    <Dialog open={view !== null} title={path} className="document-approval-dialog" overlayClassName="document-approval-backdrop" onClose={() => setView(null)}>
+      <div className="document-approval-toolbar">
+        <button type="button" onClick={() => setView(view === 'reading' ? 'source' : 'reading')}>
+          {view === 'reading' ? '查看原文' : '阅读预览'}
+        </button>
+        <button type="button" onClick={() => setView(null)}>关闭预览</button>
+      </div>
+      <div className="document-approval-page" role="region" aria-label="拟写入的正文" tabIndex={0} key={view}>
+        {view === 'source' ? <pre>{content}</pre> : <DocumentReadingPreview path={path} content={content} allowWorkspaceLinks={false} />}
+      </div>
+    </Dialog>
+  </>;
+}
 
 /** Displays the pending payload, not a disk-state or permission attestation.
  * The caller retains the exact message/call identity; execution rechecks scope.
@@ -20,22 +51,52 @@ export function ToolActionApproval({
 }) {
   const compact = layout === 'compact';
   const [inputOpen, setInputOpen] = useState(false);
+  const appId = applicationIdForToolConfirmation(toolName, args);
+  const [target, setTarget] = useState<TrustedAppTarget | null>(null);
+  const matchedTarget = target?.app.id === appId ? target : null;
+
+  useEffect(() => {
+    if (appId === null) return;
+    let active = true;
+    void readPendingTrustedApps().then((apps) => {
+      if (!active) return;
+      const app = apps.find((entry) => entry.id === appId);
+      const distinguishByPath = app !== undefined && apps.some((entry) => entry.id !== app.id
+        && entry.displayName.toLowerCase() === app.displayName.toLowerCase());
+      setTarget(app ? { app, distinguishByPath } : null);
+    }).catch(() => { if (active) setTarget(null); });
+    return () => { active = false; };
+  }, [appId]);
   const isMemory = toolName === 'remember_fact';
   const isWrite = toolName === 'write_file';
   const isCommand = toolName === 'run_project_command';
+  const isCodex = toolName === 'delegate_codex_change';
+  const goal = isCodex ? codexDelegationGoal(args) : null;
+  const write = isWrite ? fileWriteForPreview(args) : null;
+  const readable = write && write.content.trim() && documentPreviewKind(write.path);
   const content = isMemory ? memoryContentForPreview(args)
-    : isWrite ? fileWriteContentForPreview(args)
+    : isWrite ? write?.content ?? null
     : isCommand ? projectCommandForPreview(args) : null;
   const previewLabel = isMemory ? '拟保存的长期记忆' : isCommand ? '拟运行的命令和参数' : '拟写入的正文';
   const mcp = parseMcpToolIdentity(toolName);
   const mcpInput = mcp ? mcpArgumentsForPreview(args) : null;
   const hasPreview = isWrite || isMemory || isCommand;
-  const unavailable = (hasPreview && content === null) || (mcp !== null && mcpInput === null);
+  const unavailable = (hasPreview && content === null) || (mcp !== null && mcpInput === null) || (isCodex && !goal);
 
   return (
-    <div className={compact ? 'agent-run-text-confirmation' : 'content-block-tool-confirmation'}>
+    <div className={compact ? 'agent-run-text-confirmation' : 'content-block-tool-confirmation'} data-document-approval={readable ? true : undefined}>
       <div className={compact ? 'agent-run-confirmation-summary' : 'content-block-tool-confirmation-summary'}>
-        <span>{getToolConfirmationSummary(toolName, args)}</span>
+        {isCodex ? <>
+          <strong>{goal ?? '未提供任务目标'}</strong>
+          <p className="content-block-tool-confirmation-warning">{CODEX_DELEGATION_NOTICE}</p>
+        </> : <span>{getToolConfirmationSummary(toolName, args, matchedTarget?.app)}</span>}
+        {readable && <PendingDocumentPreview key={write.path} path={write.path} content={write.content} />}
+        {matchedTarget?.distinguishByPath && (
+          <div className="content-block-tool-confirmation-preview">
+            <strong>已登记程序路径</strong>
+            <pre role="region" aria-label="已登记程序路径" tabIndex={0}>{matchedTarget.app.executablePath}</pre>
+          </div>
+        )}
         {mcp && (
           <div className="content-block-tool-confirmation-preview">
             <button type="button" className="agent-step-detail-toggle" aria-expanded={inputOpen} onClick={() => setInputOpen((open) => !open)}>
@@ -49,12 +110,14 @@ export function ToolActionApproval({
         )}
         {content !== null && (
           <div className="content-block-tool-confirmation-preview">
-            <strong>{previewLabel}</strong>
-            <pre role="region" aria-label={previewLabel} tabIndex={0}>{content}</pre>
+            {!readable && <>
+              <strong>{previewLabel}</strong>
+              <pre role="region" aria-label={previewLabel} tabIndex={0}>{content}</pre>
+            </>}
             {!isCommand && <p className="content-block-tool-confirmation-warning">
               {isMemory ? '确认后，相关对话可能引用这条内容。可在记忆设置中暂停召回。' : content === ''
                 ? '正文为空，将创建空文件或清空已有文件。'
-                : '将写入以上完整正文；同名文件可能被覆盖。'}
+                : readable ? '同名文件可能被覆盖。' : '将写入以上完整正文；同名文件可能被覆盖。'}
             </p>}
           </div>
         )}
@@ -73,7 +136,7 @@ export function ToolActionApproval({
           onClick={() => { if (!approvalBlocked) void onResolve('approved'); }}
           title={reason}
         >
-          {compact ? '允许一次' : '允许'}
+          {isCodex ? '交给 Codex' : compact ? '允许一次' : '允许'}
         </button>
         <button
           type="button"
@@ -81,7 +144,7 @@ export function ToolActionApproval({
           onClick={() => { void onResolve('rejected'); }}
           title={reason}
         >
-          拒绝
+          {isCodex ? '这次不用' : '拒绝'}
         </button>
       </div>
     </div>

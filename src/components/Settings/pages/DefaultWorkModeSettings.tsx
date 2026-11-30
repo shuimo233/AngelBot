@@ -2,7 +2,6 @@ import { SettingsRow, SettingsSection } from '../components/SettingsSection';
 import { InlineNotice, RadioChoices } from '../../../ui';
 import { ToggleField } from '../components/ToggleField';
 import { usePreferencesStore } from '$stores/preferences';
-import { useThinkingEffortStore } from '$stores/thinkingEffort';
 
 const responseLengthOptions = [
   { value: 'short', label: '简洁' },
@@ -16,12 +15,6 @@ const responseLanguageOptions = [
   { value: 'en-US', label: 'English' },
 ] as const;
 
-const thinkingOptions = [
-  { value: 'low', label: '快速' },
-  { value: 'medium', label: '平衡' },
-  { value: 'high', label: '深入' },
-] as const;
-
 export function DefaultWorkModeSettings() {
   const preferences = usePreferencesStore((state) => state.preferences);
   const updatePreferences = usePreferencesStore((state) => state.updatePreferences);
@@ -29,8 +22,6 @@ export function DefaultWorkModeSettings() {
   const setMemoryControls = usePreferencesStore((state) => state.setMemoryControls);
   const memoryControlsBusy = usePreferencesStore((state) => state.memoryControlsBusy);
   const memoryControlsError = usePreferencesStore((state) => state.memoryControlsError);
-  const effort = useThinkingEffortStore((state) => state.effort);
-  const setEffort = useThinkingEffortStore((state) => state.setEffort);
   const updateHabits = (partial: Partial<typeof preferences.habits>) => {
     updatePreferences({ habits: { ...preferences.habits, ...partial } });
     persistPreferences();
@@ -47,9 +38,6 @@ export function DefaultWorkModeSettings() {
           <SettingsRow title="默认回复语言">
             <RadioChoices label="默认回复语言" value={preferences.habits.responseLanguage} options={responseLanguageOptions}
               onChange={responseLanguage => updateHabits({ responseLanguage })} />
-          </SettingsRow>
-          <SettingsRow title="默认推理强度" description="模型支持此参数时生效。">
-            <RadioChoices label="默认推理强度" value={effort} options={thinkingOptions} onChange={setEffort} />
           </SettingsRow>
           <ToggleField
             label="使用长期记忆"

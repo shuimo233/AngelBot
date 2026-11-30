@@ -1,0 +1,86 @@
+.persona-writing-group {
+  display: grid;
+  gap: var(--ui-space-4);
+  min-inline-size: 0;
+}
+
+.persona-writing {
+  display: grid;
+  gap: var(--ui-space-1);
+  min-inline-size: 0;
+}
+
+.persona-writing > label {
+  color: var(--ui-text-secondary);
+  font-size: var(--ui-size-sm);
+  font-weight: 600;
+}
+
+.persona-writing > textarea {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  field-sizing: content;
+  min-inline-size: 0;
+  min-block-size: 2.3em;
+  max-block-size: min(40vh, 20em);
+  padding: .25em .4em .35em;
+  border: 1px solid transparent;
+  border-block-end-color: var(--ui-border);
+  border-radius: 3px;
+  background: transparent;
+  color: var(--ui-text);
+  font: inherit;
+  line-height: 1.65;
+  resize: none;
+  overflow-y: auto;
+}
+
+.persona-writing > textarea::placeholder { color: var(--ui-text-secondary); }
+.persona-writing > textarea:hover { background-color: var(--ui-surface); }
+.persona-writing > textarea:focus-visible {
+  outline: 2px solid var(--ui-focus);
+  outline-offset: 1px;
+  background-color: var(--ui-surface);
+}
+
+.persona-writing--roleBackground > textarea {
+  padding-inline-start: 0;
+  border-block-end-style: dashed;
+  font-size: 1.05em;
+}
+
+.persona-writing--dialogueExamples,
+.persona-writing--greeting {
+  padding: var(--ui-space-3) var(--ui-space-4);
+  border-inline-start: 3px solid var(--ui-focus);
+  border-radius: 0 var(--ui-radius-panel) var(--ui-radius-panel) 0;
+  background: color-mix(in srgb, var(--ui-accent-soft) 35%, var(--ui-surface));
+}
+
+.persona-writing--dialogueExamples > textarea,
+.persona-writing--greeting > textarea {
+  padding-inline-start: 0;
+  border-block-end-color: transparent;
+}
+
+.persona-writing--notes > textarea {
+  min-block-size: 3.75em;
+  background-image: repeating-linear-gradient(transparent 0 calc(1.65em - 1px), var(--ui-border) calc(1.65em - 1px) 1.65em);
+  background-position: 0 .28em;
+  border-block-end-color: transparent;
+}
+
+.persona-source-writing { display: grid; }
+.persona-source-writing .persona-writing {
+  grid-template-columns: minmax(7em, 22%) minmax(0, 1fr);
+  align-items: baseline;
+  padding-block: var(--ui-space-2);
+}
+.persona-source-writing .persona-writing + .persona-writing { border-block-start: 1px solid var(--ui-border); }
+.persona-writing--greeting { margin-block-start: var(--ui-space-2); }
+
+@container (max-width: 510px) {
+  .personality-card-body .persona-writing-group { grid-column: 1 / -1; }
+  .persona-source-writing .persona-writing { grid-template-columns: minmax(0, 1fr); }
+}

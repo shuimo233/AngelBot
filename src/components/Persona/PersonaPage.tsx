@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { useSettingsStore } from '$stores/settings';
 import { TraitSlider } from '../Settings/components/TraitSlider';
-import { PRESET_TEMPLATES, TRAIT_LABELS } from '$lib/presets';
+import { TRAIT_LABELS } from '$lib/presets';
+import { getPersonalityCardFields } from '$lib/tavern-card';
 import type { TraitName } from '$types';
 import './PersonaPage.css';
 
@@ -11,6 +12,7 @@ export function PersonaPage() {
   const profile = useSettingsStore((s) => s.profile);
   const updateProfile = useSettingsStore((s) => s.updateProfile);
   const [selectedTrait, setSelectedTrait] = useState<TraitName>('tone');
+  const { roleBackground, interactionHabits } = getPersonalityCardFields(profile);
 
   // traits from profile.tone -> map to slider values
   // For simplicity, we derive a trait value from tone + personality
@@ -50,25 +52,7 @@ export function PersonaPage() {
             <h3 className="persona-section-title">当前人格</h3>
             <div className="persona-name-display">{profile.name || '未命名人格'}</div>
             <div className="persona-bio-display">
-              {profile.bio || '尚无人设描述'}
-            </div>
-          </div>
-
-          <div className="persona-section">
-            <h3 className="persona-section-title">预设模板</h3>
-            <div className="persona-presets">
-              {PRESET_TEMPLATES.map((preset) => (
-                <button
-                  key={preset.id}
-                  className="persona-preset-btn"
-                  onClick={() => {
-                    updateProfile({ name: preset.name, bio: preset.description });
-                    // Reload to pick up trait changes
-                  }}
-                >
-                  {preset.name}
-                </button>
-              ))}
+              {interactionHabits.trim() || roleBackground.trim() || '尚无人设描述'}
             </div>
           </div>
 

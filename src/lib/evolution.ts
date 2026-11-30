@@ -22,9 +22,5 @@ export function describeUserPreferences(preferences: UserPreferences): string {
     parts.push(`不喜欢的用词：${preferences.communication.dislikedWords.join('、')}`);
   }
 
-  if (parts.length === 0) {
-    return '尚未设定额外偏好。';
-  }
-
   return parts.join('\n');
 }

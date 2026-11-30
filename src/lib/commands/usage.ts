@@ -20,5 +20,5 @@ export interface UsageStat {
 }
 
 export function getSessionUsage(sessionId: string): Promise<UsageStat[]> {
-  return invoke<UsageStat[]>('get_session_usage', { session_id: sessionId });
+  return invoke<UsageStat[]>('get_session_usage', { sessionId });
 }

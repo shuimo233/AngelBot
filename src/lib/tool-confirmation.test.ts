@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { desktopActionOperation, desktopConfirmationOperation, fileWriteContentForPreview, getToolConfirmationSummary, mcpArgumentsForPreview, requiresDesktopActionPreview, requiresDesktopConfirmationPreview } from './tool-confirmation';
+import { desktopActionOperation, desktopConfirmationOperation, fileWriteForPreview, getToolConfirmationSummary, mcpArgumentsForPreview, requiresDesktopActionPreview, requiresDesktopConfirmationPreview } from './tool-confirmation';
 
 it('discloses both Codex execution and independent review before approving the task', () => {
   const summary = getToolConfirmationSummary('delegate_codex_change', { goal: '修复本地示例' });
-  expect(summary).toContain('本机 Codex 登录');
+  expect(summary).toContain('本机 Codex');
   expect(summary).toContain('候选差异会发送给 AngelBot 配置的审校模型');
-  expect(summary).toContain('不会直接应用到项目');
+  expect(summary).toContain('经你确认后才写回项目');
   expect(summary).toContain('修复本地示例');
 });
 import { getToolDisplayName } from './tool-display';
@@ -124,10 +124,11 @@ describe('tool confirmation summaries', () => {
 
     expect(summary).toBe('写入项目文件：notes/today.md');
     expect(summary).not.toContain('private draft');
-    expect(fileWriteContentForPreview('{"content":"  private draft\\n"}')).toBe('  private draft\n');
-    expect(fileWriteContentForPreview({ content: '' })).toBe('');
+    expect(fileWriteForPreview('{"path":"notes/today.md","content":"  private draft\\n"}'))
+      .toEqual({ path: 'notes/today.md', content: '  private draft\n' });
+    expect(fileWriteForPreview({ content: '' })).toEqual({ path: '', content: '' });
     for (const invalid of [undefined, null, [], '{}', '{invalid', { content: 1 }, '{"content":null}']) {
-      expect(fileWriteContentForPreview(invalid)).toBeNull();
+      expect(fileWriteForPreview(invalid)).toBeNull();
     }
   });
 

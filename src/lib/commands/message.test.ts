@@ -21,7 +21,7 @@ describe('persona supplement foreground payload', () => {
     vi.mocked(invoke).mockReset();
     vi.mocked(invoke).mockResolvedValue({ id: 'reply', sessionId: 's', role: 'assistant', content: 'reply', createdAt: 1 });
     const target = { sessionId: 's', messageId: 'reply' };
-    const interaction = { personality: { name: 'Mira', supplement: '' },
+    const interaction = { personality: { name: 'Mira', supplement: '' }, modelOverride: 'gpt-6.2-sol', fastMode: false,
       preferences: { responseLanguage: 'en-US', useLongTermMemory: false, evolutionEnabled: false } };
     const approval = { ...target, callId: 'image-call', decision: 'approved' as const, previewId: 'attested-preview', interaction };
     await resolveAgentConfirmation(approval);
@@ -39,11 +39,13 @@ describe('persona supplement foreground payload', () => {
     vi.mocked(invoke).mockResolvedValue({ id: 'reply', sessionId: 's', role: 'assistant', content: 'reply', createdAt: 1 });
     for (const supplement of ['', '喜欢星空与热茶']) {
       const personality = { name: 'Mira', supplement };
-      await sendMessage({ sessionId: 's', role: 'user', content: '工作问题', personality });
-      await editAndResendMessage({ sessionId: 's', messageId: 'u', content: '另一个问题', personality });
+      const modelOptions = { modelOverride: 'gpt-6.2-sol', fastMode: false, thinkingEffort: 'high' as const };
+      await sendMessage({ sessionId: 's', role: 'user', content: '工作问题', personality, ...modelOptions });
+      await editAndResendMessage({ sessionId: 's', messageId: 'u', content: '另一个问题', personality, ...modelOptions });
       for (const [, payload] of vi.mocked(invoke).mock.calls.slice(-2)) {
         const serialized = JSON.parse(JSON.stringify(payload));
         expect(serialized.req.personality).toEqual(personality);
+        expect(serialized.req).toMatchObject(modelOptions);
       }
     }
     vi.mocked(invoke).mockReset();

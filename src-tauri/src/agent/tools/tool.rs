@@ -864,11 +864,11 @@ impl ToolResult {
         } else {
             if include_hint && !self.terminate_batch {
                 format!(
-                    "Error: {name}: {content}. \
-                     The tool call failed. Please analyze the error and decide how to proceed: \
-                     (1) Fix the arguments and retry the same tool, \
-                     (2) Use a different tool to achieve the same goal, \
-                     (3) Explain the problem to the user and ask for clarification.",
+                    "Error: {name}: {content}\n\
+                     Use available evidence to resolve this within the current request. \
+                     For a bad argument, inspect the relevant source or schema before a safe retry. \
+                     If an action might already have happened, check its outcome first. \
+                     Ask only for a missing fact or decision the user needs to provide.",
                     name = self.name,
                     content = self
                         .content
@@ -1109,7 +1109,8 @@ mod tests {
         assert!(msg.starts_with("Error:"));
         assert!(msg.contains("read_file"));
         assert!(msg.contains("文件不存在"));
-        assert!(msg.contains("retry") || msg.contains("Fix"));
+        assert!(msg.contains("inspect the relevant source or schema"));
+        assert!(msg.contains("check its outcome first"));
     }
 
     #[test]
@@ -1129,7 +1130,7 @@ mod tests {
         );
         let message = result.format_for_llm(true);
         assert!(message.contains("RESULT_UNKNOWN"));
-        assert!(!message.contains("Fix the arguments and retry"));
+        assert_eq!(message, result.format_for_llm(false));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //!
 //! On startup all settings are loaded into an RwLock<HashMap>.
 //! `get_setting()` reads from cache first, falls back to DB on miss.
-//! `save_setting()` writes DB then updates cache.
+//! A transactional writer updates the cache only after committing the database.
 
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
@@ -55,33 +55,31 @@ pub fn get_setting(conn: &Connection, cache: &SettingsCache, key: &str, default:
         .unwrap_or_else(|_| default.to_string());
 
     // Populate cache for next time
-    if let Ok(mut map) = cache.write() {
-        map.insert(key.to_string(), value.clone());
-    }
+    cache_setting(cache, key, &value);
 
     value
 }
 
-/// Write a setting to DB and update the cache.
-pub fn save_setting(
+/// Write a setting on the caller's database connection or transaction.
+pub(crate) fn write_setting(
     conn: &Connection,
-    cache: &SettingsCache,
     key: &str,
     value: &str,
+    now: i64,
 ) -> Result<(), String> {
-    let now = chrono::Utc::now().timestamp();
     conn.execute(
         "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3)",
         params![key, value, now],
     )
-    .map_err(|e| e.to_string())?;
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
 
-    // Update cache
+/// Publish a committed setting value to the in-process cache.
+pub(crate) fn cache_setting(cache: &SettingsCache, key: &str, value: &str) {
     if let Ok(mut map) = cache.write() {
         map.insert(key.to_string(), value.to_string());
     }
-
-    Ok(())
 }
 
 /// Read an integer setting with a default value.

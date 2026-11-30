@@ -16,6 +16,7 @@ export interface KnowledgeEntry {
 interface KnowledgeState {
   entries: KnowledgeEntry[];
   isLoading: boolean;
+  hasLoaded: boolean;
   error: string | null;
   query: string;
   setQuery: (q: string) => void;
@@ -26,6 +27,7 @@ let loadVersion = 0;
 export const useKnowledgeStore = create<KnowledgeState>((set) => ({
   entries: [],
   isLoading: false,
+  hasLoaded: false,
   error: null,
   query: '',
 
@@ -52,10 +54,10 @@ export const useKnowledgeStore = create<KnowledgeState>((set) => ({
           forgetStage: m.forget_stage,
         }));
       if (version !== loadVersion) return;
-      set({ entries: knowledge, isLoading: false });
+      set({ entries: knowledge, isLoading: false, hasLoaded: true });
     } catch (err) {
       if (version !== loadVersion) return;
-      set({ error: err instanceof Error ? err.message : 'Failed to load', isLoading: false });
+      set({ error: err instanceof Error ? err.message : 'Failed to load', isLoading: false, hasLoaded: false });
     }
   },
 }));

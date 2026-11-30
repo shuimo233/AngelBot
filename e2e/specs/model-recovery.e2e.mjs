@@ -60,6 +60,10 @@ describe('native main conversation recovery', () => {
       await recovery.$('button=检查模型连接').click();
       const settings = await browser.$('[role="dialog"][aria-modal="true"]');
       await settings.waitForDisplayed({ timeout: 10_000 });
+      const connection = await browser.$('.model-connection-dialog[role="dialog"]');
+      await connection.$('button=测试连接').waitForDisplayed({ timeout: 10_000 });
+      await connection.$('button=返回').click();
+      await connection.waitForExist({ reverse: true, timeout: 10_000 });
       await settings.$('button[aria-label="关闭"]').click();
       await settings.waitForExist({ reverse: true, timeout: 10_000 });
       assert.equal((await messages()).length, 2, 'inspecting model settings must not retry the task');

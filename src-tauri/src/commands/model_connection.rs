@@ -46,6 +46,8 @@ pub async fn chatgpt_plan_disconnect(
 pub struct AvailableModel {
     id: String,
     name: String,
+    reasoning: crate::llm::ThinkingCapability,
+    fast_mode_supported: bool,
 }
 
 fn parse_plan_models(value: serde_json::Value) -> Result<Vec<AvailableModel>, String> {
@@ -66,9 +68,19 @@ fn parse_plan_models(value: serde_json::Value) -> Result<Vec<AvailableModel>, St
             .filter(|name| !name.is_empty() && name.len() <= 300)
             .unwrap_or(id);
         if seen.insert(id.to_owned()) {
+            let config = ProviderConfig {
+                provider: "openai".into(),
+                model: id.into(),
+                auth_mode: ModelAuthMode::ChatgptPlan,
+                protocol: Some(crate::llm::ModelProtocol::OpenaiResponses),
+                base_url: crate::llm::get_default_base_url("openai"),
+                ..ProviderConfig::default()
+            };
             result.push(AvailableModel {
                 id: id.into(),
                 name: name.into(),
+                reasoning: crate::llm::thinking_capability(&config),
+                fast_mode_supported: crate::llm::fast_mode_supported(&config),
             });
         }
     }
@@ -85,7 +97,10 @@ pub async fn chatgpt_plan_models(app: tauri::AppHandle) -> Result<Vec<AvailableM
         &app,
         status.credential_ref.as_deref().unwrap_or_default(),
     )?;
-    let token = source.bearer_token().await?;
+    let token = source
+        .bearer_token()
+        .await
+        .map_err(|error| crate::llm::auth::credential_notice(error).diagnostic)?;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
@@ -274,6 +289,13 @@ pub async fn test_model_connection(
     app: tauri::AppHandle,
     config: ApiProviderConfig,
 ) -> Result<ModelConnectionReport, String> {
+    test_model_connection_impl(Some(&app), config).await
+}
+
+pub(crate) async fn test_model_connection_impl(
+    app: Option<&tauri::AppHandle>,
+    config: ApiProviderConfig,
+) -> Result<ModelConnectionReport, String> {
     let mut profile = ProviderConfig {
         provider: config.provider,
         model: config.model,
@@ -285,19 +307,19 @@ pub async fn test_model_connection(
         auth_mode: config.auth_mode,
         credential_ref: config.credential_ref,
     };
-    if profile.auth_mode == ModelAuthMode::ApiKey && profile.api_key.trim().is_empty() {
-        profile.api_key = crate::commands::api_config::api_key_from_environment(&profile.provider)
-            .or_else(|| {
-                crate::keychain::read_credentials(&app)
-                    .ok()
-                    .filter(|credentials| {
-                        credentials.provider.is_empty() || credentials.provider == profile.provider
-                    })
-                    .map(|credentials| credentials.api_key)
-            })
-            .unwrap_or_default();
+    if app.is_none() && profile.auth_mode == ModelAuthMode::ChatgptPlan {
+        return Err("浏览器开发模式无法读取 ChatGPT 授权，请在桌面应用中检查。".into());
     }
-    let provider = crate::llm::create_foreground_provider_for_app(&profile, Some(&app))?;
+    if profile.requires_api_key() {
+        profile.api_key = crate::commands::api_config::resolve_api_probe_key(
+            app,
+            &profile.provider,
+            &profile.base_url,
+            Some(profile.api_key),
+        )?
+        .unwrap_or_default();
+    }
+    let provider = crate::llm::create_foreground_provider_for_app(&profile, app, None)?;
     check_model_connection(provider.as_ref(), Duration::from_secs(60)).await
 }
 
@@ -677,11 +699,15 @@ mod tests {
             vec![
                 AvailableModel {
                     id: "second".into(),
-                    name: "Second".into()
+                    name: "Second".into(),
+                    reasoning: Default::default(),
+                    fast_mode_supported: false,
                 },
                 AvailableModel {
                     id: "first".into(),
-                    name: "First".into()
+                    name: "First".into(),
+                    reasoning: Default::default(),
+                    fast_mode_supported: false,
                 }
             ]
         );

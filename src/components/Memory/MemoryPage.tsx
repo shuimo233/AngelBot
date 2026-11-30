@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { getMemories, type RustMemory } from '$lib/commands/memory';
 import { MemoryGovernanceSettings } from '../Settings/pages/MemoryGovernanceSettings';
-import { memoryCategoryLabel } from './memoryPresentation';
+import { memoryCategoryLabel, memoryOverviewScopeLabel, memoryOverviewSourceLabel } from './memoryPresentation';
 import './MemoryPage.css';
 
 export function MemoryPage() {
@@ -40,7 +40,7 @@ export function MemoryPage() {
     <section className="memory-hero" aria-label="记忆概览">
       <div className="memory-overview-stats">
         {!loading && !error && personalMemories.length > 0 && (
-          <span><strong>{personalMemories.length}</strong> 条记忆{activeMemories.length !== personalMemories.length && ` · ${activeMemories.length} 条可用`}</span>
+          <span><strong>{personalMemories.length}</strong> 条记忆{activeMemories.length !== personalMemories.length && ` · ${activeMemories.length} 条活跃`}</span>
         )}
       </div>
       <div className="memory-hero-actions">
@@ -52,13 +52,22 @@ export function MemoryPage() {
     {!loading && !error && personalMemories.length === 0 && <p className="memory-empty-state">还没有可显示的长期记忆</p>}
     {!loading && !error && personalMemories.length > 0 && <>
       {activeMemories.length === 0 ? <p className="memory-archived-note">已暂停或归档的内容可在「管理记忆」查看。</p> : <div className="memory-preview-grid">
-        {activeMemories.slice(0, 8).map((memory) => (
-          <article key={memory.id} className="memory-preview-card">
-            <div><span className="memory-category">{memoryCategoryLabel(memory.category)}</span>{memory.is_permanent && <span className="memory-permanent">长期保留</span>}</div>
-            <p>{memory.content}</p>
-            <button type="button" className="ui-button ui-button--secondary ui-button--small" onClick={() => { setFocusedMemoryId(memory.id); setShowGovernance(true); }}>查看与更正</button>
-          </article>
-        ))}
+        {activeMemories.slice(0, 8).map((memory) => {
+          const scope = memoryOverviewScopeLabel(memory.scope);
+          const source = memoryOverviewSourceLabel(memory.source);
+          return (
+            <article key={memory.id} className="memory-preview-card">
+              <div className="memory-preview-meta">
+                <span className="memory-category">{memoryCategoryLabel(memory.category)}</span>
+                <span className="memory-preview-context" title={scope}>{scope}</span>
+                <span className="memory-preview-context" title={source}>{source}</span>
+                {memory.is_permanent && <span className="memory-permanent">长期保留</span>}
+              </div>
+              <p>{memory.content}</p>
+              <button type="button" className="ui-button ui-button--secondary ui-button--small" onClick={() => { setFocusedMemoryId(memory.id); setShowGovernance(true); }}>查看与更正</button>
+            </article>
+          );
+        })}
       </div>}
     </>}
   </div>;

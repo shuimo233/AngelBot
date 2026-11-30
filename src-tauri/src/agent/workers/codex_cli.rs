@@ -58,6 +58,15 @@ pub(super) enum CodexPhase {
 }
 
 impl CodexPhase {
+    pub(super) fn heartbeat_stage(self) -> &'static str {
+        match self {
+            Self::Launch => "codex_launch",
+            Self::Session => "codex_session",
+            Self::Inference => "codex_turn",
+            Self::Action => "codex_action",
+        }
+    }
+
     fn read(signal: &AtomicU8) -> Self {
         match signal.load(Ordering::Relaxed) {
             1 => Self::Session,
@@ -171,6 +180,12 @@ fn static_loopback_proxy(server: &str, bypass: &str) -> Option<CliProxy> {
 
 #[cfg(windows)]
 fn desktop_proxy() -> Option<CliProxy> {
+    // Offline desktop protocol tests use an owned CLI fixture and never query
+    // the logged-in user's WinHTTP configuration.
+    #[cfg(all(test, feature = "desktop-e2e"))]
+    if std::env::var("ANGELBOT_DESKTOP_E2E").as_deref() == Ok("1") {
+        return None;
+    }
     use windows_sys::Win32::{
         Foundation::GlobalFree,
         Networking::WinHttp::{
@@ -290,7 +305,7 @@ pub(super) fn run(
     prompt: String,
     cancelled: &ToolCancellation,
     timeout: Duration,
-    heartbeat: impl FnMut() -> bool,
+    heartbeat: impl FnMut(CodexPhase) -> bool,
 ) -> Result<CodexResult, CodexError> {
     run_command(
         command(executable, candidate, desktop_proxy()),
@@ -306,7 +321,7 @@ fn run_command(
     prompt: String,
     cancelled: &ToolCancellation,
     timeout: Duration,
-    mut heartbeat: impl FnMut() -> bool,
+    mut heartbeat: impl FnMut(CodexPhase) -> bool,
 ) -> Result<CodexResult, CodexError> {
     if cancelled.is_cancelled() {
         return Err(CodexError::Cancelled);
@@ -324,15 +339,18 @@ fn run_command(
     let output = thread::spawn(move || collect_events(BufReader::new(stdout), &events_phase));
     let start = Instant::now();
     let mut next_heartbeat = start + HEARTBEAT_INTERVAL;
+    let mut reported = CodexPhase::Launch;
     let status = loop {
         let now = Instant::now();
+        let observed = CodexPhase::read(&phase);
         let stop = if cancelled.is_cancelled() {
             Some(CodexError::Cancelled)
         } else if now.duration_since(start) >= timeout {
-            Some(CodexError::TimedOut(CodexPhase::read(&phase)))
-        } else if now >= next_heartbeat {
+            Some(CodexError::TimedOut(observed))
+        } else if observed != reported || now >= next_heartbeat {
             next_heartbeat = now + HEARTBEAT_INTERVAL;
-            (!heartbeat()).then_some(CodexError::Cancelled)
+            reported = observed;
+            (!heartbeat(observed)).then_some(CodexError::Cancelled)
         } else {
             None
         };
@@ -423,6 +441,7 @@ fn collect_events(mut stream: impl BufRead, phase: &AtomicU8) -> std::io::Result
             Some("turn.completed") => result.completed = true,
             Some("turn.failed") => result.failed = true,
             Some("item.completed") if event["item"]["type"] == "command_execution" => {
+                phase.fetch_max(3, Ordering::Relaxed);
                 let item = &event["item"];
                 match (item["status"].as_str(), item["exit_code"].as_i64()) {
                     (Some("completed"), Some(0)) => result.commands_finished += 1,
@@ -538,7 +557,7 @@ mod tests {
                 None
             } else {
                 Some(run(&codex, candidate, "Implement one isolated repository fix now using the available tools: replace `before` in the tracked file `fixture.txt` with `ANGELBOT_CODEX_CANDIDATE`, leaving a final newline. Then use the shell to run `cmd.exe /d /c verify-fixture.cmd`; this checked-in test reads the file and exits nonzero unless the change works. Do not just describe the change or claim the test ran. Touch only fixture.txt; do not commit, ask for more permissions, or use the network. This is synthetic data.".into(),
-                    &ToolCancellation::new(), Duration::from_secs(90), || true).unwrap())
+                    &ToolCancellation::new(), Duration::from_secs(90), |_| true).unwrap())
             }
         }).unwrap();
         let (paths, hash) = provider
@@ -649,6 +668,14 @@ mod tests {
                 "nonzero" => (Some("turn.completed"), 3),
                 "failed-event" => (Some("turn.failed"), 0),
                 "unverified" => (None, 0),
+                "progress" => {
+                    let mut stdout = std::io::stdout().lock();
+                    writeln!(stdout, "\n{{\"type\":\"turn.started\"}}").unwrap();
+                    stdout.flush().unwrap();
+                    loop {
+                        thread::park();
+                    }
+                }
                 "cancel" => {
                     std::fs::File::create(std::env::var_os(READY_PATH).unwrap()).unwrap();
                     loop {
@@ -693,7 +720,7 @@ mod tests {
                     PROMPT.into(),
                     &ToolCancellation::new(),
                     WATCHDOG,
-                    || true,
+                    |_| true,
                 )
                 .err(),
                 error,
@@ -702,13 +729,26 @@ mod tests {
         }
 
         let directory = tempfile::tempdir().unwrap();
+        let mut stages = Vec::new();
+        let result = run_command(
+            fixture("progress"),
+            PROMPT.into(),
+            &ToolCancellation::new(),
+            WATCHDOG,
+            |phase| {
+                stages.push(phase.heartbeat_stage());
+                phase != CodexPhase::Inference
+            },
+        );
+        assert_eq!(result, Err(CodexError::Cancelled));
+        assert_eq!(stages.last(), Some(&"codex_turn"));
         let ready_path = directory.path().join("ready");
         let mut command = fixture("cancel");
         command.env(READY_PATH, &ready_path);
         let cancellation = ToolCancellation::new();
         let signal = cancellation.clone();
         let task =
-            thread::spawn(move || run_command(command, PROMPT.into(), &signal, WATCHDOG, || true));
+            thread::spawn(move || run_command(command, PROMPT.into(), &signal, WATCHDOG, |_| true));
         let deadline = Instant::now() + WATCHDOG;
         let ready = loop {
             if ready_path.is_file() {
@@ -758,6 +798,13 @@ mod tests {
 
     #[test]
     fn stage_diagnostics_only_retains_the_last_observed_protocol_boundary() {
+        let finished_command = AtomicU8::new(0);
+        collect_events(
+            &b"{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\"}}\n"[..],
+            &finished_command,
+        )
+        .unwrap();
+        assert_eq!(CodexPhase::read(&finished_command), CodexPhase::Action);
         let signal = AtomicU8::new(0);
         assert_eq!(CodexPhase::read(&signal), CodexPhase::Launch);
         collect_events(

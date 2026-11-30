@@ -8,11 +8,13 @@ import { InlineNotice } from '../../ui';
 interface SettingsModalProps {
   isOpen: boolean;
   initialPage?: SettingsPage;
+  initialModelConnection?: 'current';
   onClose: () => void;
 }
 
-export function SettingsModal({ isOpen, initialPage = 'personality', onClose }: SettingsModalProps) {
+export function SettingsModal({ isOpen, initialPage = 'personality', initialModelConnection, onClose }: SettingsModalProps) {
   const [activePage, setActivePage] = useState<SettingsPage>(initialPage);
+  const [openCurrentConnection, setOpenCurrentConnection] = useState(false);
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
   const [saveError, setSaveError] = useState('');
   const [closeRequested, setCloseRequested] = useState(false);
@@ -31,8 +33,8 @@ export function SettingsModal({ isOpen, initialPage = 'personality', onClose }: 
   const activePageRef = useRef(activePage);
   activePageRef.current = activePage;
   const openGeneration = useRef(0);
-  const unsaved = hasUnsavedApiConfig(apiConfig, activeApiConfig)
-    || JSON.stringify(profile) !== JSON.stringify(activeProfile);
+  const profileChanged = profile !== activeProfile && JSON.stringify(profile) !== JSON.stringify(activeProfile);
+  const unsaved = profileChanged || hasUnsavedApiConfig(apiConfig, activeApiConfig);
   const requiresExplicitSave = activePage === 'personality' || activePage === 'api';
   const requestClose = useCallback(() => {
     if (saveState === 'saving' || saveState === 'error' || unsaved) setCloseRequested(true);
@@ -46,17 +48,26 @@ export function SettingsModal({ isOpen, initialPage = 'personality', onClose }: 
 
   useEffect(() => {
     if (isOpen) {
-      ++openGeneration.current;
+      const generation = ++openGeneration.current;
       setCloseRequested(false);
       setSaveState('idle');
       setSaveError('');
-      const { profile: draft, activeProfile } = useSettingsStore.getState();
+      setOpenCurrentConnection(false);
+      const { profile: draft, activeProfile, apiConfig, activeApiConfig, apiConfigLoaded } = useSettingsStore.getState();
       if (draft === activeProfile) loadProfile();
       savedProfile.current = useSettingsStore.getState().activeProfile;
-      loadApiConfig();
+      if (initialModelConnection !== 'current') {
+        void loadApiConfig();
+      } else if (apiConfigLoaded && hasUnsavedApiConfig(apiConfig, activeApiConfig)) {
+        setOpenCurrentConnection(true);
+      } else {
+        void loadApiConfig().then(() => {
+          if (generation === openGeneration.current) setOpenCurrentConnection(true);
+        });
+      }
     }
     return () => { ++openGeneration.current; };
-  }, [isOpen, loadProfile, loadApiConfig]);
+  }, [initialModelConnection, isOpen, loadProfile, loadApiConfig]);
 
   useEffect(() => { if (isOpen) setActivePage(initialPage); }, [initialPage, isOpen]);
 
@@ -119,7 +130,8 @@ export function SettingsModal({ isOpen, initialPage = 'personality', onClose }: 
     <button
       className={`settings-save-btn ${saveState === 'saved' ? 'success' : ''}`}
       onClick={() => { void handleSave(); }}
-      disabled={saveState === 'saving'}
+      aria-busy={saveState === 'saving'}
+      disabled={saveState === 'saving' || (activePage === 'personality' && !profileChanged && saveState !== 'error')}
     >
       {saveState === 'saved' ? '已保存' : saveState === 'saving' ? '保存中…' : saveState === 'error' ? '重试保存' : '保存'}
     </button>
@@ -133,7 +145,7 @@ export function SettingsModal({ isOpen, initialPage = 'personality', onClose }: 
         role="dialog"
         aria-modal="true"
         aria-labelledby="settings-dialog-title"
-        aria-describedby={saveHint ? 'settings-save-hint' : undefined}
+        aria-describedby={saveHint && activePage !== 'api' ? 'settings-save-hint' : undefined}
         tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
       >
@@ -145,7 +157,7 @@ export function SettingsModal({ isOpen, initialPage = 'personality', onClose }: 
             </svg>
           </button>
           <h2 id="settings-dialog-title" className="settings-header-title">设置</h2>
-          {saveHint && <InlineNotice id="settings-save-hint" className="settings-save-error" tone="danger">{saveHint}</InlineNotice>}
+          {saveHint && activePage !== 'api' && <InlineNotice id="settings-save-hint" className="settings-save-error" tone="danger">{saveHint}</InlineNotice>}
           {activePage !== 'api' && saveAction}
         </div>
         {closeRequested && <div className="settings-leave-prompt" role="alert">
@@ -164,7 +176,12 @@ export function SettingsModal({ isOpen, initialPage = 'personality', onClose }: 
             }}>放弃未保存修改并关闭</button>
           </div>
         </div>}
-        <SettingsRouter activePage={activePage} onNavigate={setActivePage} apiSaveAction={activePage === 'api' ? saveAction : null} />
+        <SettingsRouter activePage={activePage} onNavigate={setActivePage} apiSaveAction={activePage === 'api' ? saveAction : null}
+          apiSaveError={saveHint} apiSaving={saveState === 'saving'} openCurrentConnection={openCurrentConnection}
+          onCurrentConnectionHandled={() => setOpenCurrentConnection(false)} onApiEditorClosed={() => {
+            setSaveState('idle');
+            setSaveError('');
+          }} />
       </div>
     </div>
   );

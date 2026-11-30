@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadApiConfig, saveApiConfig } from '$lib/commands/settings';
+import { parseTavernCard } from '$lib/tavern-card';
 import { fromRustConfig, toRustConfig, useSettingsStore } from './settings';
 
 vi.mock('$lib/commands/settings', () => ({ loadApiConfig: vi.fn(), saveApiConfig: vi.fn() }));
@@ -13,6 +14,29 @@ function deferred<T>() {
   const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
   return { promise, resolve, reject };
 }
+
+it('retires stored scene fields on load and keeps them out of subsequent saves', () => {
+  const key = 'angelbot_profile';
+  const baseCard = parseTavernCard({ name: '林溪', description: '认真倾听。' }).card;
+  const card = { ...baseCard, rawData: { extensions: { scenario: '保留扩展' } } };
+  const legacyCard = { ...card, scenario: '固定剧情', rawData: { ...card.rawData, scenario: '固定剧情' } };
+  const saved = { bio: '我写的固定剧情。', personaNotes: '场景是我的工作现场。', characterCard: legacyCard };
+  localStorage.setItem(key, JSON.stringify(saved));
+  try {
+    useSettingsStore.getState().loadProfile();
+    const migrated = { ...saved, characterCard: card };
+    expect(JSON.parse(localStorage.getItem(key)!)).toEqual(migrated);
+    expect(useSettingsStore.getState().activeProfile).toMatchObject(migrated);
+    expect(useSettingsStore.getState().profile).toBe(useSettingsStore.getState().activeProfile);
+
+    useSettingsStore.getState().updateProfile({ characterCard: legacyCard });
+    useSettingsStore.getState().persistProfile();
+    expect(JSON.parse(localStorage.getItem(key)!).characterCard).toEqual(card);
+  } finally {
+    localStorage.removeItem(key);
+    useSettingsStore.getState().loadProfile();
+  }
+});
 
 describe('model configuration IPC mapping', () => {
   it('preserves implicit legacy protocol and authentication behavior', () => {

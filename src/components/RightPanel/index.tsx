@@ -3,8 +3,10 @@ import { useSessionsStore } from '$stores/sessions';
 import { useWorkspacesStore } from '$stores/workspaces';
 import { listWorkDir, openDailyResultsFolder, readSessionFile, saveSessionFile, type WorkDirEntry } from '$lib/commands/file';
 import { WorkspaceActivityCapsule } from '../WorkspaceActivityCapsule';
+import { DelegationDetailPanel } from './DelegationDetailPanel';
+import { useWorkspaceActivityStore } from '$stores/workspaceActivity';
 import { WorkspaceReminders } from '../WorkspaceReminders';
-import { MessageMarkdown } from '../MessageMarkdown';
+import { DocumentReadingPreview, documentPreviewKind } from '../DocumentReadingPreview';
 import { openProjectFolder } from '$lib/project-folder';
 import { IconButton, InlineNotice, Input } from '../../ui';
 import { WorkbenchFrame, useCompactWorkbench } from './WorkbenchFrame';
@@ -135,11 +137,19 @@ function FileTreeNode({ entry, depth = 0, sessionId, onOpenFile, onSaveFile, sav
 
 export function RightPanel({
   onClose,
+  onReturnFocus,
+  delegationId, onOpenDelegation, onDelegationList, onReviewDelegation, onApplyDelegation,
   workspaceView = null,
   workspaceViewRevision,
   locateRequest = null,
 }: {
   onClose?: () => void;
+  onReturnFocus?: () => void;
+  delegationId?: string;
+  onOpenDelegation?: (id: string) => void;
+  onDelegationList?: () => void;
+  onReviewDelegation?: (messageId: string, callId: string) => void;
+  onApplyDelegation?: (messageId: string, callId: string) => Promise<void>;
   workspaceView?: WorkspaceView | null;
   workspaceViewRevision?: number;
   locateRequest?: { path: string; revision: number; sessionId: string } | null;
@@ -149,6 +159,8 @@ export function RightPanel({
   const activeWorkspaceId = useWorkspacesStore((state) => state.activeWorkspaceId);
   const compact = useCompactWorkbench();
   const workspace = workspaces.find((item) => item.id === activeWorkspaceId);
+  const activity = useWorkspaceActivityStore(state => delegationId && state.workspaceId === activeWorkspaceId
+    && state.sessionId === session?.id ? state.projection : null);
   const fileScope = JSON.stringify([session?.id, workspace?.rootPath, workspace?.directoryConfirmed]);
   const [view, setView] = useState<WorkspaceView>(workspaceView ?? 'activity');
   const [rootSnapshot, setRootSnapshot] = useState<{ scope: string; entries: WorkDirEntry[] } | null>(null);
@@ -182,7 +194,7 @@ export function RightPanel({
   const [treeSelection, setTreeSelection] = useState<{ scope: string; path: string } | null>(null);
   const selectedPath = treeSelection?.scope === fileScope ? treeSelection.path : reveal?.path;
   const treeVisible = !compact || !preview;
-  const isMarkdownPreview = preview && /\.(md|markdown)$/i.test(preview.path);
+  const readingKind = preview && documentPreviewKind(preview.path);
   const [savingFile, setSavingFile] = useState(false);
   const [saveNotice, setSaveNotice] = useState<(FileOperationNotice & { fromPreview: boolean }) | null>(null);
   const [copyNotice, setCopyNotice] = useState<FileOperationNotice | null>(null);
@@ -306,10 +318,11 @@ export function RightPanel({
     }
   };
 
-  const returnToConversation = (focusSelector = 'button[aria-controls="conversation-workbench"]') => {
+  const returnToConversation = (focusSelector?: string) => {
     if (onClose) {
       onClose();
-      window.requestAnimationFrame(() => document.querySelector<HTMLElement>(focusSelector)?.focus());
+      if (!focusSelector && onReturnFocus) onReturnFocus();
+      else window.requestAnimationFrame(() => document.querySelector<HTMLElement>(focusSelector ?? 'button[aria-controls="conversation-workbench"]')?.focus());
     }
   };
 
@@ -420,15 +433,20 @@ export function RightPanel({
       </div>
 
       <nav className="workbench-tabs" aria-label="工作台视图">
-        <button type="button" aria-pressed={view === 'activity'} aria-keyshortcuts="Control+J" title="任务 (Ctrl+J)" onClick={() => setView('activity')}><ActivityIcon /><span>任务</span></button>
+        <button type="button" aria-pressed={view === 'activity'} aria-keyshortcuts="Control+J" title="任务 (Ctrl+J)" onClick={() => { setView('activity'); if (delegationId) onDelegationList?.(); }}><ActivityIcon /><span>任务</span></button>
         <button type="button" aria-pressed={view === 'files'} aria-keyshortcuts="Control+P" title="文件 (Ctrl+P)" onClick={() => setView('files')}><FileIcon /><span>{workspace?.kind === 'personal' ? '结果文件' : '文件'}</span></button>
         <button type="button" aria-pressed={view === 'browser'} aria-keyshortcuts="Control+T" title="浏览器 (Ctrl+T)" onClick={() => setView('browser')}><BrowserIcon /><span>浏览器</span></button>
       </nav>
 
       <div className={`right-panel-content${view === 'files' ? ' right-panel-content--files' : view === 'browser' ? ' right-panel-content--browser' : ''}`}>
-        {view === 'activity' && (
+        {view === 'activity' && delegationId && workspace && session && onReviewDelegation && onApplyDelegation && onDelegationList ? (
+          <DelegationDetailPanel key={JSON.stringify([workspace.id, session.id, delegationId])}
+            workspaceId={workspace.id} sessionId={session.id} delegationId={delegationId}
+            item={activity?.work.find(item => item.id === delegationId)} cursor={activity?.cursor}
+            onBack={onDelegationList} onReview={onReviewDelegation} onApply={onApplyDelegation} />
+        ) : view === 'activity' && (
           <>
-            <WorkspaceActivityCapsule mode="panel" onReturnToConversation={onClose ? () => returnToConversation() : undefined}
+            <WorkspaceActivityCapsule mode="panel" onOpenDelegation={onOpenDelegation} onReturnToConversation={onClose ? () => returnToConversation() : undefined}
               onReturnToResultReview={(messageId) => {
                 onClose?.();
                 window.dispatchEvent(new CustomEvent('angelbot:review-result-in-chat', { detail: messageId }));
@@ -529,7 +547,7 @@ export function RightPanel({
                         tabIndex={-1} ref={filePreviewHeading}>{preview.path.split(/[\\/]/).at(-1) || preview.path}</h3>
                       <div className="file-preview-actions">
                         <span className="workbench-read-only">只读预览</span>
-                        {isMarkdownPreview && <button type="button" onClick={() => setPreview({ ...preview, showSource: !preview.showSource })}>{preview.showSource ? '阅读预览' : '查看源码'}</button>}
+                        {readingKind && <button type="button" onClick={() => setPreview({ ...preview, showSource: !preview.showSource })}>{preview.showSource ? '阅读预览' : '查看源码'}</button>}
                         {!compact && <button type="button" onClick={closePreview}>关闭</button>}
                         <button type="button" className="file-reference-btn" onClick={referencePreviewedFile}>引用文件</button>
                         <button type="button" onClick={() => void copyPreview()}>{preview.truncated ? '复制片段' : '复制原文'}</button>
@@ -540,9 +558,9 @@ export function RightPanel({
                       {copyNotice && <InlineNotice tone={copyNotice.tone}>{copyNotice.message}</InlineNotice>}
                       {preview.truncated && <InlineNotice tone="warning">仅显示开头部分，可另存完整文件。</InlineNotice>}
                     </div>
-                    {isMarkdownPreview && !preview.showSource ? (
-                      <div className="file-preview-content file-preview-markdown" aria-label="Markdown 阅读预览">
-                        <MessageMarkdown content={preview.content} filePreview />
+                    {readingKind && !preview.showSource ? (
+                      <div className="file-preview-content">
+                        <DocumentReadingPreview path={preview.path} content={preview.content} />
                       </div>
                     ) : <SourcePreview path={preview.path} content={preview.content} />}
                 </div>

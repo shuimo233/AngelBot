@@ -579,23 +579,22 @@ pub fn test_api_connection(
     api_key: Option<String>,
     provider: Option<String>,
 ) -> Result<bool, String> {
+    test_api_connection_impl(Some(&app), url, api_key, provider)
+}
+
+pub(crate) fn test_api_connection_impl(
+    app: Option<&tauri::AppHandle>,
+    url: String,
+    api_key: Option<String>,
+    provider: Option<String>,
+) -> Result<bool, String> {
     let provider_id = api_provider_from_url(&url, provider.as_deref()).to_string();
-    let resolved_key = api_key
-        .filter(|key| !key.trim().is_empty())
-        .or_else(|| crate::commands::api_config::api_key_from_environment(&provider_id))
-        .or_else(|| {
-            crate::keychain::read_credentials(&app)
-                .ok()
-                .and_then(|credentials| {
-                    (!credentials.api_key.is_empty()
-                        && (credentials.provider.is_empty() || credentials.provider == provider_id))
-                        .then_some(credentials.api_key)
-                })
-        });
+    let resolved_key =
+        crate::commands::api_config::resolve_api_probe_key(app, &provider_id, &url, api_key)?;
     test_api_connection_core(url, resolved_key, Some(provider_id))
 }
 
-pub(crate) fn test_api_connection_core(
+fn test_api_connection_core(
     url: String,
     api_key: Option<String>,
     provider: Option<String>,
@@ -603,6 +602,7 @@ pub(crate) fn test_api_connection_core(
     let provider = api_provider_from_url(&url, provider.as_deref());
     let endpoint = api_test_endpoint(&url, provider)?;
     let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;

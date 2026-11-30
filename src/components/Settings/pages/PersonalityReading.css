@@ -1,0 +1,76 @@
+.personality-import-heading {
+  padding: var(--ui-space-4);
+  border-radius: var(--ui-radius-panel);
+  background: var(--ui-accent-soft);
+  overflow-wrap: anywhere;
+}
+.personality-import-heading > span,
+.personality-import-text dt,
+.personality-habit .proposal-meta {
+  color: var(--ui-text-secondary);
+  font-size: var(--ui-size-sm);
+}
+.personality-import-name {
+  margin: .25em 0 0;
+  color: var(--ui-text);
+  font-size: var(--ui-size-title);
+}
+.personality-import-heading blockquote {
+  margin: .7em 0 0;
+  padding-inline-start: .85em;
+  border-inline-start: 2px solid var(--ui-accent-text);
+}
+.personality-import-heading blockquote,
+.personality-import-text dd,
+.personality-habit p,
+.personality-preference-lines {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.65;
+  user-select: text;
+}
+.personality-import-text { margin: 0; }
+.personality-import-text:empty { display: none; }
+.personality-import-text > div {
+  padding-block: var(--ui-space-3);
+  border-bottom: 1px solid var(--ui-border);
+}
+.personality-import-text dd { margin: .3em 0 0; }
+.personality-habit {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: .25em var(--ui-space-3);
+  align-items: start;
+  padding-block: var(--ui-space-3);
+}
+.personality-habit + .personality-habit { border-top: 1px solid var(--ui-border); }
+.personality-habit p { grid-column: 1; margin: 0; }
+.personality-habit .proposal-meta { grid-column: 1; }
+.personality-habit button { grid-column: 2; grid-row: 1 / 3; align-self: center; }
+.personality-preference-lines { margin: .5em 0 0; }
+.personality-learning-details .proposal-item {
+  padding: var(--ui-space-4);
+  background: var(--ui-surface);
+}
+.personality-learning-details .proposal-content-input {
+  background: transparent;
+  border: 0;
+  border-inline-start: 2px solid var(--ui-border);
+  border-radius: 0;
+  width: 100%;
+  box-sizing: border-box;
+  field-sizing: content;
+  min-height: 2.5em;
+  max-height: 38vh;
+  line-height: 1.65;
+  font-size: inherit;
+}
+.personality-learning-details .proposal-content-input:focus {
+  border-color: var(--ui-accent-text);
+  outline: 2px solid var(--ui-focus);
+  outline-offset: 1px;
+}
+@container (max-width: 480px) {
+  .personality-habit { grid-template-columns: 1fr; }
+  .personality-habit button { grid-column: 1; grid-row: auto; justify-self: start; }
+}

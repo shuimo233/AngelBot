@@ -11,11 +11,77 @@ use serde_json::{json, Value};
 use crate::agent::{
     delegation_service::{DelegationServiceError, DelegationServiceHandle},
     delivery_inbox::{DecisionOutcome, ParentDecision},
+    materializer::MaterializationError,
     tool::{Tool, ToolExecutionContext, ToolHandler, ToolResult},
     ToolRegistry,
 };
 
 const CHANGE_CONFIRMATION_TTL_SECS: i64 = 3600;
+
+struct DelegationStatusReader {
+    session_id: String,
+    db: std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>,
+}
+
+impl ToolHandler for DelegationStatusReader {
+    fn name(&self) -> &str {
+        "get_delegation_status"
+    }
+
+    fn execute(&self, args: &Value, _: &std::path::Path) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Query {
+            delegation_id: Option<String>,
+            executor: Option<String>,
+        }
+        let query = match serde_json::from_value::<Query>(args.clone()) {
+            Ok(q)
+                if q.delegation_id.as_deref().is_none_or(valid_id)
+                    && matches!(q.executor.as_deref(), None | Some("codex_cli" | "internal")) =>
+            {
+                q
+            }
+            _ => return ToolResult::error(self.name(), "Invalid delegation status query."),
+        };
+        let projection = match self.db.lock() {
+            Ok(conn) => crate::agent::supervision::delegation_activity_adapter::select_for_session(
+                &conn,
+                &self.session_id,
+                query.delegation_id.as_deref(),
+                query.executor.as_deref(),
+                5,
+            ),
+            Err(_) => return ToolResult::error(self.name(), "Delegation history is unavailable."),
+        };
+        let Ok(projection) = projection else {
+            return ToolResult::error(self.name(), "Delegation history is unavailable.");
+        };
+        let tasks: Vec<_> = projection.delegations.into_iter()
+            .map(|d| json!({"id":d.id,"executor":d.executor,"goal":d.goal,"status":d.status,
+                "stage":d.activity,"review":d.reviewer_status,"summary":d.summary,"updated_at":d.updated_at}))
+            .collect();
+        ToolResult::success(
+            self.name(),
+            json!({"tasks":tasks,"scope":"recent_in_current_session"}).to_string(),
+        )
+    }
+}
+
+pub(crate) fn register_status_reader(
+    registry: &mut ToolRegistry,
+    session_id: String,
+    db: std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>,
+) {
+    let handler = DelegationStatusReader { session_id, db };
+    registry.register(
+        Tool::new(handler.name(),
+            "Look up progress or results of delegated work in this conversation, including finished work. Optional exact delegation_id or executor. Returns the five most recently updated matches. A completed candidate may still need approval before it is applied.",
+            json!({"type":"object","additionalProperties":false,"properties":{"delegation_id":{"type":"string","minLength":1,"maxLength":128},"executor":{"type":"string","enum":["codex_cli","internal"]}}}))
+            .with_label("查询委派进展"),
+        std::sync::Arc::new(handler),
+    );
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,7 +134,7 @@ pub(crate) fn register(
     registry.register(
         Tool::new(
             "materialize_delegated_change",
-            "Apply one reviewed delegated Change candidate to its canonical workspace. Use only after the independent Reviewer has passed and only for a delivery present in delegated_deliveries. Acceptance proves the reviewed commit was applied, not a content readback. If the user requests post-apply readback, use read_file; producer evidence describes the candidate, not a fresh canonical file read.",
+            "Ask the user to approve applying one reviewed delegated Change candidate to its canonical workspace. Use only after the independent Reviewer has passed and only for a delivery present in delegated_deliveries. Acceptance proves the reviewed commit was applied, not a content readback. If the user requests post-apply readback, use read_file; producer evidence describes the candidate, not a fresh canonical file read.",
             json!({
                 "type":"object", "additionalProperties":false,
                 "required":["delivery_id"],
@@ -210,16 +276,22 @@ struct MaterializeDelegatedChange {
 }
 
 impl ToolHandler for MaterializeDelegatedChange {
-    fn execute(&self, arguments: &Value, _: &std::path::Path) -> ToolResult {
-        self.execute_materialize(arguments)
+    fn execute(&self, _: &Value, _: &std::path::Path) -> ToolResult {
+        ToolResult::error(
+            self.name(),
+            "applying a reviewed change requires an exact user confirmation",
+        )
     }
 
     fn execute_with_context(
         &self,
         arguments: &Value,
-        _: &std::path::Path,
-        _: &ToolExecutionContext,
+        work_dir: &std::path::Path,
+        context: &ToolExecutionContext,
     ) -> ToolResult {
+        if !context.is_confirmation_approval() {
+            return self.execute(arguments, work_dir);
+        }
         self.execute_materialize(arguments)
     }
 
@@ -252,7 +324,7 @@ impl MaterializeDelegatedChange {
                 "materialize_delegated_change",
                 decision_result_json(delivery_id, outcome, "canonical_workspace"),
             ),
-            Err(error) => ToolResult::error("materialize_delegated_change", decision_error(error)),
+            Err(error) => materialization_error_result(error),
         }
     }
 }
@@ -380,6 +452,19 @@ fn decision_result_json(
     .unwrap_or_else(|_| "{\"status\":\"recorded\"}".to_string())
 }
 
+fn materialization_error_result(error: DelegationServiceError) -> ToolResult {
+    let indeterminate = error == DelegationServiceError::MaterializationInProgress;
+    let message = decision_error(error);
+    if indeterminate {
+        ToolResult::terminate_batch(
+            "materialize_delegated_change",
+            json!({"code": "RESULT_UNKNOWN", "message": message}).to_string(),
+        )
+    } else {
+        ToolResult::error("materialize_delegated_change", message)
+    }
+}
+
 fn decision_error(error: DelegationServiceError) -> String {
     match error {
         DelegationServiceError::Inbox => {
@@ -403,6 +488,15 @@ fn decision_error(error: DelegationServiceError) -> String {
             "canonical write outcome is unknown; inspect the project before retrying, cancelling or discarding its recovery evidence".to_string(),
         DelegationServiceError::WorkspaceBusy =>
             "another reviewed change is being applied to this project; this request performed no canonical write and its candidate remains available; wait for the active operation to finish".to_string(),
+        DelegationServiceError::MaterializationRefused(reason) => {
+            let detail = match reason {
+                MaterializationError::WorkspaceDirty => "the project checkout has local changes",
+                MaterializationError::WorkspaceDrift => "the project HEAD changed since the candidate was reviewed",
+                MaterializationError::GitFailed => "Git could not complete the apply",
+                _ => "the approved attempt has a terminal refusal receipt",
+            };
+            format!("The reviewed change was not applied because {detail}. Its approval ended. The candidate can still be inspected or discarded.")
+        }
         DelegationServiceError::Stopped => "delegated delivery control is stopped".to_string(),
         _ => "delegated delivery decision failed".to_string(),
     }
@@ -428,6 +522,19 @@ mod tests {
         let unknown = decision_error(DelegationServiceError::MaterializationInProgress);
         assert!(unknown.contains("outcome is unknown"));
         assert!(unknown.contains("before retrying"));
+        let refused = decision_error(DelegationServiceError::MaterializationRefused(
+            MaterializationError::WorkspaceDirty,
+        ));
+        assert!(refused.contains("checkout has local changes"));
+        assert!(refused.contains("approval ended"));
+        assert!(
+            materialization_error_result(DelegationServiceError::MaterializationInProgress)
+                .requires_user_review()
+        );
+        assert!(
+            !materialization_error_result(DelegationServiceError::WorkspaceBusy)
+                .requires_user_review()
+        );
     }
 
     #[test]
@@ -451,13 +558,26 @@ mod tests {
                 .unwrap()
                 .requires_confirmation
         );
-        let result = registry.execute(
-            &ToolCall::new(
-                "materialize_delegated_change".into(),
-                json!({"delivery_id":"delivery_a"}),
-            ),
+        let call = ToolCall::new(
+            "materialize_delegated_change".into(),
+            json!({"delivery_id":"delivery_a"}),
+        );
+        let context =
+            ToolExecutionContext::new("materialize-call", crate::agent::ToolCancellation::new());
+        let unapproved =
+            registry.execute_with_context(&call, "materialize-call", Path::new("."), &context);
+        assert!(!unapproved.result.success);
+        assert!(unapproved
+            .result
+            .content
+            .contains("exact user confirmation"));
+        assert!(calls.lock().unwrap().is_empty());
+
+        let result = registry.execute_with_context(
+            &call,
             "materialize-call",
             Path::new("."),
+            &context.for_confirmation(None),
         );
         assert!(!result.result.success);
         assert!(result

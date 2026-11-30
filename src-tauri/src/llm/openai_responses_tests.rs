@@ -35,6 +35,84 @@ fn message(role: &str, content: &str) -> Message {
     }
 }
 
+#[test]
+fn speed_selection_uses_service_tier_without_changing_reasoning() {
+    for (auth, model, endpoint, requested, tier, effort) in [
+        (
+            ModelAuthMode::ChatgptPlan,
+            "gpt-6.2-sol",
+            "https://api.openai.com/v1",
+            Some(true),
+            Some("priority"),
+            Some("ultra"),
+        ),
+        (
+            ModelAuthMode::ChatgptPlan,
+            "gpt-6.2-sol",
+            "https://api.openai.com/v1",
+            Some(false),
+            Some("default"),
+            Some("ultra"),
+        ),
+        (
+            ModelAuthMode::ChatgptPlan,
+            "gpt-6.2-sol",
+            "https://api.openai.com/v1",
+            None,
+            None,
+            Some("ultra"),
+        ),
+        (
+            ModelAuthMode::ChatgptPlan,
+            "gpt-6-luna",
+            "https://api.openai.com/v1",
+            Some(true),
+            Some("priority"),
+            Some("medium"),
+        ),
+        (
+            ModelAuthMode::ApiKey,
+            "gpt-6.2-sol",
+            "https://api.openai.com/v1",
+            Some(true),
+            Some("priority"),
+            Some("medium"),
+        ),
+        (
+            ModelAuthMode::ApiKey,
+            "gpt-6.2-sol",
+            "https://compatible.example/v1",
+            Some(true),
+            None,
+            None,
+        ),
+        (
+            ModelAuthMode::ApiKey,
+            "unknown",
+            "https://api.openai.com/v1",
+            Some(true),
+            None,
+            None,
+        ),
+    ] {
+        let mut config = config(auth, model);
+        config.base_url = endpoint.into();
+        let wire_tier = super::super::catalog::requested_service_tier(&config, requested);
+        let provider = OpenAiResponsesProvider::new(
+            &config,
+            StaticCredentialSource::new("synthetic".into(), "account-test".into()),
+        )
+        .unwrap()
+        .with_service_tier(wire_tier);
+        let thinking = super::super::resolve_thinking_settings(&config, Some("ultra")).unwrap();
+        let body = provider
+            .request_body(&[message("user", "synthetic")], None, thinking.as_ref())
+            .unwrap();
+        assert_eq!(body["service_tier"].as_str(), tier);
+        assert_eq!(body["reasoning"]["effort"].as_str(), effort);
+    }
+}
+
 fn synthetic_png(width: u32, height: u32) -> ToolImage {
     use base64::Engine;
     let mut seed = 37_u32;
@@ -174,6 +252,7 @@ fn images_cannot_bypass_tool_order_role_or_request_budgets() {
 async fn invalid_image_history_stops_before_credentials_or_transport() {
     let credentials = Arc::new(FailingCredentials {
         reads: std::sync::atomic::AtomicUsize::new(0),
+        kind: LlmFailureKind::Unclassified,
     });
     let provider = OpenAiResponsesProvider::new(
         &config(ModelAuthMode::ChatgptPlan, "gpt-5.4"),
@@ -692,7 +771,7 @@ fn sampling_is_omitted_for_reasoning_or_unknown_models() {
         assert_eq!(body["max_output_tokens"], 1234);
     }
     let reasoning = ThinkingSettings {
-        protocol: ThinkingProtocol::DeepSeek,
+        protocol: ThinkingProtocol::OpenAiResponses,
         effort: ThinkingEffort::High,
         budget_tokens: None,
     };
@@ -705,6 +784,8 @@ fn sampling_is_omitted_for_reasoning_or_unknown_models() {
     for (effort, label) in [
         (ThinkingEffort::Low, "low"),
         (ThinkingEffort::Medium, "medium"),
+        (ThinkingEffort::XHigh, "xhigh"),
+        (ThinkingEffort::Max, "max"),
     ] {
         let settings = ThinkingSettings {
             protocol: ThinkingProtocol::OpenAiResponses,
@@ -720,7 +801,7 @@ fn sampling_is_omitted_for_reasoning_or_unknown_models() {
         body.as_object_mut().unwrap().remove("reasoning");
         paired_bodies.push(body);
     }
-    assert_eq!(paired_bodies[0], paired_bodies[1]);
+    assert!(paired_bodies.iter().all(|body| *body == paired_bodies[0]));
 }
 
 #[test]
@@ -1454,6 +1535,7 @@ fn multiple_tool_outputs_are_correlated_by_id_not_result_order() {
 
 struct FailingCredentials {
     reads: std::sync::atomic::AtomicUsize,
+    kind: LlmFailureKind,
 }
 
 struct RevocableCredentials {
@@ -1462,7 +1544,7 @@ struct RevocableCredentials {
 
 #[async_trait]
 impl ModelCredentialSource for RevocableCredentials {
-    async fn bearer_token(&self) -> Result<String, String> {
+    async fn bearer_token(&self) -> Result<String, LlmFailure> {
         Ok("deterministic-not-a-key".into())
     }
 
@@ -1515,9 +1597,12 @@ fn completion_after_session_revocation_cannot_return_tools_or_commit_usage() {
 
 #[async_trait]
 impl ModelCredentialSource for FailingCredentials {
-    async fn bearer_token(&self) -> Result<String, String> {
+    async fn bearer_token(&self) -> Result<String, LlmFailure> {
         self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Err("refresh failure contains secret-token".into())
+        Err(LlmFailure {
+            kind: self.kind,
+            diagnostic: "refresh failure contains secret-token".into(),
+        })
     }
     fn credential_ref(&self) -> &str {
         "account-test"
@@ -1529,6 +1614,7 @@ async fn refresh_is_resolved_every_request_and_failures_stop_before_network_with
 ) {
     let credentials = Arc::new(FailingCredentials {
         reads: std::sync::atomic::AtomicUsize::new(0),
+        kind: LlmFailureKind::Unclassified,
     });
     let provider = OpenAiResponsesProvider::new(
         &config(ModelAuthMode::ChatgptPlan, "gpt-5.4"),
@@ -1557,6 +1643,27 @@ async fn refresh_is_resolved_every_request_and_failures_stop_before_network_with
         2
     );
     assert!(provider.latest_usage().is_none());
+}
+
+#[tokio::test]
+async fn authorization_preserves_actionable_failures_without_exposing_credential_diagnostics() {
+    for kind in [
+        LlmFailureKind::TimedOut,
+        LlmFailureKind::RateLimited,
+        LlmFailureKind::Authentication,
+    ] {
+        let source = Arc::new(FailingCredentials {
+            reads: std::sync::atomic::AtomicUsize::new(0),
+            kind,
+        });
+        let provider =
+            OpenAiResponsesProvider::new(&config(ModelAuthMode::ChatgptPlan, "gpt-5.4"), source)
+                .unwrap();
+        let error = provider.authorization().await.unwrap_err();
+        assert_eq!(error.kind, kind);
+        assert!(error.diagnostic.contains("未发送"));
+        assert!(!error.diagnostic.contains("secret-token"));
+    }
 }
 
 fn responses_http_fixture(
@@ -1641,6 +1748,47 @@ fn responses_http_fixture_checked(
         reqwest::Url::parse(&format!("http://{address}/responses")).unwrap(),
         server,
     )
+}
+
+#[tokio::test]
+async fn local_http_reasoning_effort_matches_the_selected_model() {
+    for (model, requested, expected) in [
+        ("gpt-6-luna", "xhigh", Some("xhigh")),
+        ("gpt-6.2-sol", "none", Some("medium")),
+        ("gpt-4.1", "max", None),
+    ] {
+        let (endpoint, server) = responses_http_fixture_checked(
+            200,
+            Some("text/event-stream"),
+            event(&completed(vec![output_message("ok", "final_answer")])),
+            move |headers, request| {
+                assert!(!headers.to_ascii_lowercase().contains("authorization:"));
+                assert_eq!(request["model"], model);
+                assert_eq!(request["reasoning"]["effort"].as_str(), expected);
+            },
+        );
+        let config = ProviderConfig {
+            provider: "openai".into(),
+            model: model.into(),
+            base_url: "https://api.openai.com/v1".into(),
+            auth_mode: ModelAuthMode::None,
+            protocol: Some(ModelProtocol::OpenaiResponses),
+            ..ProviderConfig::default()
+        };
+        let thinking = crate::llm::resolve_thinking_settings(&config, Some(requested)).unwrap();
+        let mut provider = provider(ModelAuthMode::None, model);
+        provider.endpoint = endpoint;
+        provider.client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let reply = provider
+            .chat(&[message("user", "hello")], None, thinking.as_ref())
+            .await;
+        server.join().unwrap();
+        reply.unwrap();
+    }
 }
 
 #[tokio::test]

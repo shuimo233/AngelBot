@@ -42,7 +42,8 @@ export function FileAccessSettings() {
       <SettingsSection title={activeWorkspace.name}
         description={isProject ? '项目写入限于根目录。' : '处理其他文件时，可在对话中附加文件或打开项目。'}>
         <div className="settings-rows permission-file-scope">
-          <SettingsRow title={isProject ? '项目根目录' : '日常结果区'} description={rootPath || (error ? '未能读取目录' : '正在读取…')}>
+          <SettingsRow title={isProject ? '项目根目录' : '日常结果区'}
+            description={rootPath ? <p className="settings-row-description"><code>{rootPath}</code></p> : error ? '未能读取目录' : '正在读取…'}>
             {needsConfirmation ? <>
               <span className="permission-status" data-state="pending">尚未授权</span>
               <Button size="small" onClick={() => window.dispatchEvent(new CustomEvent('open-settings', { detail: 'data' }))}>确认恢复目录</Button>

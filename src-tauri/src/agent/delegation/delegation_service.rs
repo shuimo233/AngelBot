@@ -22,6 +22,7 @@ use super::{
         DecisionOutcome, DeliveryInbox, DeliveryScope, InboxError, ParentDecision,
         RetryContinuation,
     },
+    materializer::MaterializationError,
     review_agent::ReviewExecutor,
     review_contract::ReviewSubject,
     review_coordinator::ReviewCoordinator,
@@ -74,6 +75,7 @@ pub enum DelegationServiceError {
     StopUnavailable,
     MaterializationInProgress,
     WorkspaceBusy,
+    MaterializationRefused(MaterializationError),
     CleanupPending(String),
 }
 
@@ -104,6 +106,7 @@ impl std::fmt::Display for DelegationServiceError {
             Self::WorkspaceBusy => {
                 f.write_str("another reviewed change is being applied to this workspace; no canonical write was dispatched for this request; keep the candidate and wait for that operation to finish")
             }
+            Self::MaterializationRefused(reason) => write!(f, "canonical write was refused: {reason}"),
             Self::CleanupPending(attempt) => {
                 write!(f, "terminal cleanup is pending for attempt {attempt}")
             }
@@ -493,6 +496,7 @@ where
             .map_err(|_| DelegationServiceError::Admission)?
             .map_err(|_| DelegationServiceError::Admission)?;
         self.release_recovered_delivery_admissions(now)?;
+        self.recover_declined_changes()?;
         self.recover_review_jobs(now)?;
         let reviewed_delivery_follow_ups_queued = self.recover_reviewed_delivery_follow_ups(now)?;
         self.recover_terminal_cleanup()?;
@@ -552,13 +556,10 @@ where
                     super::delegation_runtime::WorkerEvent::Heartbeat(heartbeat) => self
                         .scheduler
                         .runtime_mut()
-                        .heartbeat(heartbeat)
+                        .bound_worker_heartbeat(heartbeat)
                         .map_err(|_| DelegationServiceError::Scheduler)?,
                     super::delegation_runtime::WorkerEvent::Delivery { delivery, .. } => {
-                        DeliveryInbox::submit(self.scheduler.runtime_mut(), &delivery, limits)
-                            .map(|_| ())
-                            .map_err(|_| DelegationServiceError::Inbox)?;
-                        self.queue_review_for_delivery(&delivery)?;
+                        self.receive_delivery_for_review(&delivery, limits)?;
                     }
                     super::delegation_runtime::WorkerEvent::Terminal { attempt_id, .. } => {
                         self.worker_terminated(&attempt_id)?;
@@ -578,6 +579,26 @@ where
             }
         };
         first_error.map_or(Ok(reviewed_delivery_follow_ups_queued), Err)
+    }
+
+    fn receive_delivery_for_review(
+        &mut self,
+        delivery: &DelegationDelivery,
+        limits: &ContractLimits,
+    ) -> Result<(), DelegationServiceError> {
+        DeliveryInbox::submit(self.scheduler.runtime_mut(), delivery, limits)
+            .map_err(|_| DelegationServiceError::Inbox)?;
+        if self.is_change_attempt(&delivery.identity.attempt_id)? {
+            // A fast reviewer can freeze the package before the next worker
+            // event arrives. Revoke the producer as soon as it delivers, so
+            // the scheduler cannot mistake the retained candidate for active
+            // work under a frozen package and discard it.
+            self.scheduler
+                .runtime_mut()
+                .producer_finished(&delivery.identity.attempt_id)
+                .map_err(|_| DelegationServiceError::Runtime)?;
+        }
+        self.queue_review_for_delivery(delivery)
     }
 
     fn worker_terminated(&mut self, attempt_id: &str) -> Result<(), DelegationServiceError> {
@@ -1023,7 +1044,6 @@ where
         &mut self,
         scope: &DeliveryScope,
         delivery_id: &str,
-        approve: bool,
         ttl_secs: i64,
         limits: &ContractLimits,
     ) -> Result<DecisionOutcome, DelegationServiceError> {
@@ -1049,15 +1069,8 @@ where
             let prepared = pipeline
                 .prepare(scope, delivery_id, now)
                 .map_err(|_| DelegationServiceError::ChangeReviewNotReady)?;
-            if !approve {
-                pipeline
-                    .decline(&prepared, ttl_secs, now)
-                    .map_err(|_| DelegationServiceError::ChangeReviewNotReady)?;
-                self.cancel(&attempt_id)?;
-                return Err(DelegationServiceError::ChangeReviewNotReady);
-            }
             pipeline
-                .confirm_and_materialize(&prepared, true, ttl_secs, now)
+                .confirm_and_materialize(&prepared, ttl_secs, now)
                 .map_err(|error| match error {
                     super::change_pipeline::ChangePipelineError::MaterializationIndeterminate => {
                         DelegationServiceError::MaterializationInProgress
@@ -1065,10 +1078,11 @@ where
                     super::change_pipeline::ChangePipelineError::WorkspaceBusy => {
                         DelegationServiceError::WorkspaceBusy
                     }
+                    super::change_pipeline::ChangePipelineError::MaterializationRefused(reason) => {
+                        DelegationServiceError::MaterializationRefused(reason)
+                    }
                     _ => DelegationServiceError::ChangeReviewNotReady,
                 })?;
-        } else if !approve {
-            return Err(DelegationServiceError::ChangeReviewNotReady);
         }
         let outcome =
             DeliveryInbox::accept(self.scheduler.runtime_mut(), scope, delivery_id, limits)
@@ -1129,7 +1143,6 @@ where
     }
 
     fn cancel(&mut self, attempt_id: &str) -> Result<(), DelegationServiceError> {
-        self.ensure_running()?;
         self.ensure_materialization_resolved(attempt_id)?;
         if self.scheduler.runtime_mut().cancel(attempt_id).is_err()
             && !self.attempt_is_durably_terminalized(attempt_id)?
@@ -1271,7 +1284,7 @@ where
     ) -> Result<DecisionOutcome, DelegationServiceError> {
         self.ensure_running()?;
         let scope = self.scope_for_session(session_id, delivery_id)?;
-        self.materialize_change(&scope, delivery_id, true, ttl_secs, limits)
+        self.materialize_change(&scope, delivery_id, ttl_secs, limits)
     }
 
     /// Close a reviewed Change handoff when the user's confirmation rejects
@@ -1555,6 +1568,37 @@ where
         Ok(())
     }
 
+    fn recover_declined_changes(&mut self) -> Result<(), DelegationServiceError> {
+        // A persisted parent decline can be followed by cleanup even if the
+        // process exited before the service could cancel the attempt.
+        let attempts = self.db.with_conn(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT DISTINCT handoff.implementation_attempt_id
+                 FROM delegation_change_handoffs handoff
+                 JOIN delegation_deliveries delivery ON delivery.id=handoff.delivery_id
+                 JOIN delegations delegation ON delegation.id=delivery.delegation_id
+                 JOIN delegation_attempts attempt ON attempt.id=handoff.implementation_attempt_id
+                 JOIN work_package_confirmations confirmation ON confirmation.id=handoff.confirmation_id
+                 WHERE handoff.status='cancelled' AND confirmation.status='declined'
+                   AND delegation.status='awaiting_summary' AND delivery.acceptance_status='submitted'
+                   AND delivery.delivery_version=handoff.delivery_revision
+                   AND NOT EXISTS (SELECT 1 FROM delegation_attempts newer
+                       WHERE newer.delegation_id=delegation.id AND newer.attempt_number>attempt.attempt_number)",
+            )?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, rusqlite::Error>>()
+        }).map_err(|_| DelegationServiceError::Runtime)?
+          .map_err(|_| DelegationServiceError::Runtime)?;
+        for attempt_id in attempts {
+            if let Err(error) = self.cancel(&attempt_id) {
+                if !matches!(error, DelegationServiceError::CleanupPending(_)) {
+                    self.record_cleanup_pending(&attempt_id, &error.to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn release_recovered_delivery_admissions(
         &self,
         now: i64,
@@ -1699,10 +1743,7 @@ where
         limits: &ContractLimits,
     ) -> Result<(), DelegationServiceError> {
         self.ensure_running()?;
-        DeliveryInbox::submit(self.scheduler.runtime_mut(), &delivery, limits)
-            .map(|_| ())
-            .map_err(|_| DelegationServiceError::Inbox)?;
-        self.queue_review_for_delivery(&delivery)
+        self.receive_delivery_for_review(&delivery, limits)
     }
 
     fn decide_for_session(
@@ -2755,7 +2796,7 @@ mod tests {
             },
             delegated_runtime_factory::DelegatedRuntimeFactory,
             explorer_runtime_config::{ExplorerOptIn, ExplorerRuntimeDependencies},
-            tool::{ToolCall, ToolHandler},
+            tool::{ToolCall, ToolCancellation, ToolExecutionContext, ToolHandler},
             ToolRegistry,
         };
         use crate::llm::{
@@ -3155,13 +3196,15 @@ mod tests {
             ).unwrap();
             assert_eq!(states, ("awaiting_summary".into(), "submitted".into(), "sealed".into(), "revoked".into()), "the producer must lose access without discarding its pending result");
         }).unwrap();
-        let applied = main_tools.execute(
+        let applied = main_tools.execute_with_context(
             &ToolCall::new(
                 "materialize_delegated_change".into(),
                 json!({"delivery_id":delivery_id}),
             ),
             "confirmed-materialize",
             fixture.workspace.path(),
+            &ToolExecutionContext::new("confirmed-materialize", ToolCancellation::new())
+                .for_confirmation(None),
         );
         assert!(
             applied.result.success,
@@ -3169,13 +3212,15 @@ mod tests {
             applied.result.content
         );
         assert_eq!(std::fs::read_to_string(&target).unwrap(), CONTENT);
-        let repeated = main_tools.execute(
+        let repeated = main_tools.execute_with_context(
             &ToolCall::new(
                 "materialize_delegated_change".into(),
                 json!({"delivery_id":delivery_id}),
             ),
             "confirmed-materialize-again",
             fixture.workspace.path(),
+            &ToolExecutionContext::new("confirmed-materialize-again", ToolCancellation::new())
+                .for_confirmation(None),
         );
         assert!(
             repeated.result.success,
@@ -3450,7 +3495,7 @@ mod tests {
 
     #[test]
     fn declined_or_stopped_change_uses_the_same_persistent_terminal_cleanup() {
-        for termination in ["decline", "stop"] {
+        for termination in ["decline", "decline_before_cleanup", "stop"] {
             assert_reviewed_change_cleanup(termination);
         }
     }
@@ -3571,34 +3616,38 @@ mod tests {
         ));
         drop(service);
 
-        let (sandbox, cleanup_effects, provider) =
-            production_components_with_provider(db.clone(), fixture.app_data.path()).unwrap();
-        let runtime = DelegationRuntime::with_sandbox(
-            db.clone(),
-            Worker::default(),
-            Clock(Cell::new(now + 1)),
-            FixedAdmissionPolicy {
-                max_running_attempts: 2,
-            },
-            sandbox,
-            30,
-        )
-        .unwrap();
-        let scheduler = DelegatedAttemptScheduler::with_sandbox(runtime);
-        let cleanup = PersistentResourceCleanup::new(repository.clone(), cleanup_effects);
+        let rebuild = |clock_now| {
+            let (sandbox, cleanup_effects, provider) =
+                production_components_with_provider(db.clone(), fixture.app_data.path()).unwrap();
+            let runtime = DelegationRuntime::with_sandbox(
+                db.clone(),
+                Worker::default(),
+                Clock(Cell::new(clock_now)),
+                FixedAdmissionPolicy {
+                    max_running_attempts: 2,
+                },
+                sandbox,
+                30,
+            )
+            .unwrap();
+            DelegationService::with_cleanup(
+                db.clone(),
+                DelegatedAttemptScheduler::with_sandbox(runtime),
+                WorkspaceAdmission::new(),
+                PersistentResourceCleanup::new(repository.clone(), cleanup_effects),
+            )
+            .unwrap()
+            .with_review(
+                ReviewCoordinator::new(db.clone()),
+                Box::new(NoopReviewExecutor::default()),
+            )
+            .with_change_pipeline(crate::agent::change_pipeline::ChangePipeline::new(
+                db.clone(),
+                provider,
+            ))
+        };
         let reviews = ReviewCoordinator::new(db.clone());
-        let mut service = DelegationService::with_cleanup(
-            db.clone(),
-            scheduler,
-            WorkspaceAdmission::new(),
-            cleanup,
-        )
-        .unwrap()
-        .with_review(reviews.clone(), Box::new(NoopReviewExecutor::default()))
-        .with_change_pipeline(crate::agent::change_pipeline::ChangePipeline::new(
-            db.clone(),
-            provider,
-        ));
+        let mut service = rebuild(now + 1);
         service.start().unwrap();
         db.with_conn(|conn| {
             let attempt_status: String = conn
@@ -3688,6 +3737,32 @@ mod tests {
                     &limits,
                 )
                 .unwrap();
+        } else if termination == "decline_before_cleanup" {
+            let scope = service
+                .scope_for_session(&fixture.identity.session_id, delivery_id)
+                .unwrap();
+            let prepared = service
+                .change_pipeline
+                .as_ref()
+                .unwrap()
+                .prepare(&scope, delivery_id, now + 3)
+                .unwrap();
+            // Reproduce an older build losing power after the decision
+            // committed but before it linked the handoff or began cleanup.
+            db.with_conn_mut(|conn| {
+                crate::agent::work_package::WorkPackageRepository::confirm(
+                    conn,
+                    &prepared.scope,
+                    &prepared.change_set_id,
+                    false,
+                    3600,
+                    now + 3,
+                )
+            })
+            .unwrap()
+            .unwrap();
+            drop(service);
+            rebuild(now + 4).start().unwrap();
         } else {
             let scope = service
                 .scope_for_session(&fixture.identity.session_id, delivery_id)
@@ -3867,7 +3942,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 package_status,
-                if termination == "decline" {
+                if termination.starts_with("decline") {
                     "declined"
                 } else {
                     "cancelled"

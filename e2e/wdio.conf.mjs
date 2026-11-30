@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 
 async function boundedDiagnostic(operation) {
@@ -13,6 +14,7 @@ async function boundedDiagnostic(operation) {
 const appBinaryPath = process.env.ANGELBOT_DESKTOP_E2E_BINARY_PATH;
 const replyExportProbe = process.env.ANGELBOT_DESKTOP_E2E_REPLY_EXPORT === '1';
 const modelRecoveryProbe = Boolean(process.env.ANGELBOT_DESKTOP_E2E_MODEL_RECOVERY);
+const twoFileRecoveryProbe = Boolean(process.env.ANGELBOT_DESKTOP_E2E_TWO_FILE_RECOVERY);
 const projectRestoreProbe = Boolean(process.env.ANGELBOT_DESKTOP_E2E_PROJECT_RESTORE);
 const suite = process.env.ANGELBOT_DESKTOP_E2E_SUITE ?? 'journey';
 if (!appBinaryPath || !path.isAbsolute(appBinaryPath)) {
@@ -21,13 +23,18 @@ if (!appBinaryPath || !path.isAbsolute(appBinaryPath)) {
 if (suite !== 'smoke' && suite !== 'journey') {
   throw new Error(`Unknown desktop E2E suite: ${suite}`);
 }
+const scenario = projectRestoreProbe ? 'project-restore'
+  : twoFileRecoveryProbe ? 'two-file-recovery'
+  : modelRecoveryProbe ? 'model-recovery'
+  : replyExportProbe ? 'reply-export'
+  : suite === 'smoke' ? 'desktop-smoke' : 'first-run';
+// WDIO imports this config again in its worker, which inherits the launcher's environment.
+const runDirectory = (process.env.ANGELBOT_WDIO_RUN_ID ||= randomUUID()).replace(/[^\w-]/g, '_');
 
 export const config = {
   runner: 'local',
-  specs: [projectRestoreProbe ? './specs/project-restore.e2e.mjs'
-    : modelRecoveryProbe ? './specs/model-recovery.e2e.mjs'
-    : replyExportProbe ? './specs/reply-export.e2e.mjs'
-    : suite === 'smoke' ? './specs/desktop-smoke.e2e.mjs' : './specs/first-run.e2e.mjs'],
+  specs: [`./specs/${scenario}.e2e.mjs`],
+  outputDir: path.join(process.cwd(), 'logs', 'runs', 'desktop-e2e', scenario, runDirectory),
   maxInstances: 1,
   capabilities: [{
     browserName: 'tauri',
@@ -49,7 +56,7 @@ export const config = {
   async afterTest(test, _context, { passed, error, duration }) {
     // Only the scripted CI smoke and journey are publishable. Never collect from
     // local/manual/model-recovery profiles or upload their runtime databases.
-    if (passed || process.env.GITHUB_ACTIONS !== 'true' || replyExportProbe || modelRecoveryProbe || projectRestoreProbe) return;
+    if (passed || process.env.GITHUB_ACTIONS !== 'true' || replyExportProbe || modelRecoveryProbe || twoFileRecoveryProbe || projectRestoreProbe) return;
     const run = `${process.env.GITHUB_RUN_ID}-${process.env.GITHUB_RUN_ATTEMPT}`.replace(/[^\w-]/g, '_');
     const directory = path.join(process.cwd(), 'src-tauri', 'target', 'e2e', 'failure', suite, run);
     const report = { suite, title: String(test.title).slice(0, 200), duration,

@@ -2,6 +2,8 @@
  * Settings commands - typed wrappers around Tauri IPC
  */
 import { invoke } from '../invoke';
+import type { ThinkingCapability } from '$stores/thinkingEffort';
+import type { TraitConfig } from '$types';
 
 export const getAutostart = () => invoke<boolean>('get_autostart');
 export const setAutostart = (enabled: boolean) => invoke<void>('set_autostart', { enabled });
@@ -68,9 +70,38 @@ export async function getEnvConfig(): Promise<EnvProviderInfo | null> {
   return invoke<EnvProviderInfo | null>('get_env_config');
 }
 
-export async function matchPersonalityDirection(description: string): Promise<PersonalityMatchResult> {
-  return invoke<PersonalityMatchResult>('match_personality_direction', { description });
+export async function matchPersonalityDirection(description: string): Promise<PersonalityMatchResult | null> {
+  return invoke<PersonalityMatchResult | null>('match_personality_direction', { description });
 }
+
+export interface PersonalityCardProposal {
+  roleBackground?: string;
+  interactionHabits?: string;
+  dialogueExamples?: string;
+}
+
+export interface PersonalityCardModelDraft extends PersonalityCardProposal {
+  name?: string;
+  greeting?: string;
+  supplement?: string;
+  traits?: TraitConfig;
+}
+
+export interface PersonalityCardDiscussionMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export const draftPersonalityCard = (req: {
+  currentCard: PersonalityCardModelDraft;
+  messages: PersonalityCardDiscussionMessage[];
+  pendingProposal?: PersonalityCardProposal;
+}) => invoke<{ reply: string; proposal?: PersonalityCardProposal }>('draft_personality_card', { req });
+
+export const previewPersonalityCard = (req: {
+  currentCard: PersonalityCardModelDraft;
+  message: string;
+}) => invoke<{ reply: string }>('preview_personality_card', { req });
 
 export interface ApiProviderConfig {
   provider: string;
@@ -88,6 +119,8 @@ export interface ApiProviderConfig {
   plan_enabled?: boolean;
   plan_account_label?: string | null;
   plan_status_error?: string | null;
+  reasoning?: ThinkingCapability;
+  fast_mode_supported?: boolean;
 }
 
 export interface ChatgptPlanStatus {
@@ -98,7 +131,12 @@ export interface ChatgptPlanStatus {
   credentialRef: string | null;
 }
 
-export interface ChatgptPlanModel { id: string; name: string }
+export interface ChatgptPlanModel {
+  id: string;
+  name: string;
+  reasoning?: ThinkingCapability;
+  fast_mode_supported?: boolean;
+}
 
 export type ToolRoundTrip = 'verified' | 'notObserved' | 'invalidCall' | 'invalidResult' | 'requestFailed' | 'timedOut';
 export interface ModelConnectionReport { toolRoundTrip: ToolRoundTrip }

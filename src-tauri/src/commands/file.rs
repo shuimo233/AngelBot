@@ -1,7 +1,8 @@
 //! File service commands with sandboxing.
 //!
 //! Workspace sessions use only their project root or host-owned Daily results.
-//! Legacy sessions retain their work_dir, global setting and Documents fallback.
+//! Legacy sessions inherit the global directory only when no override is set.
+//! Documents is the default when neither directory has been configured.
 //! Missing or unknown workspace sessions fail closed instead of inheriting it.
 
 use crate::document_text::{DocumentFormat, MAX_DOCUMENT_BYTES};
@@ -9,6 +10,7 @@ use rusqlite::OptionalExtension;
 use std::io::Read;
 use std::path::Path;
 use tauri::command;
+mod atomic_save;
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -73,10 +75,6 @@ pub fn set_session_read_dirs_impl(
     session_id: &str,
     directories: &[String],
 ) -> Result<(), String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    require_legacy_file_configuration(&conn, session_id)?;
-    drop(conn);
-
     let mut normalized = Vec::new();
     for directory in directories {
         let path = std::fs::canonicalize(directory.trim())
@@ -91,6 +89,7 @@ pub fn set_session_read_dirs_impl(
     }
     let encoded = serde_json::to_string(&normalized).map_err(|e| e.to_string())?;
     let conn = state.db.lock().map_err(|e| e.to_string())?;
+    require_legacy_file_configuration(&conn, session_id)?;
     let updated = conn
         .execute(
             "UPDATE sessions SET additional_read_dirs = ?1, updated_at = ?2 WHERE id = ?3",
@@ -164,10 +163,11 @@ pub fn set_work_dir_impl(
         }
         path.to_string_lossy().to_string()
     };
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    require_legacy_file_configuration(&conn, session_id)?;
+    let mut conn = state.db.lock().map_err(|e| e.to_string())?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    require_legacy_file_configuration(&tx, session_id)?;
     let now = chrono::Utc::now().timestamp();
-    let updated = conn
+    let updated = tx
         .execute(
             "UPDATE sessions SET work_dir = ?1, updated_at = ?2 WHERE id = ?3",
             rusqlite::params![normalized_work_dir, now, session_id],
@@ -180,9 +180,9 @@ pub fn set_work_dir_impl(
     // directory. Future sessions without an explicit override resolve through
     // this setting, so AngelBot resumes where the user last worked.
     if !normalized_work_dir.is_empty() {
-        remember_work_dir(&conn, &normalized_work_dir, now)?;
+        remember_work_dir(&tx, &normalized_work_dir, now)?;
     }
-    Ok(())
+    tx.commit().map_err(|error| error.to_string())
 }
 
 /// Project and Personal workspaces own their file capability.  A session is
@@ -379,10 +379,7 @@ fn confirmed_project_root(root: Option<&str>) -> Result<std::path::PathBuf, Stri
     Ok(root)
 }
 
-/// Resolve the effective work directory.
-/// Workspace-owned sessions resolve only their workspace root. Legacy sessions
-/// retain the old fallback while data is being migrated. Personal result files
-/// are not a project root and never grant delegated workers project authority.
+/// Project delegation requires a confirmed root or an explicit legacy session directory.
 pub(crate) fn resolve_delegation_workspace_root(
     conn: &rusqlite::Connection,
     session_id: &str,
@@ -406,11 +403,7 @@ pub(crate) fn resolve_delegation_workspace_root(
             let work_dir = work_dir
                 .filter(|path| !path.is_empty())
                 .ok_or_else(|| "旧会话缺少可用于委派的工作目录。".to_owned())?;
-            let work_dir = std::path::PathBuf::from(work_dir);
-            work_dir
-                .exists()
-                .then_some(Some(work_dir))
-                .ok_or_else(|| "旧会话工作目录已不可访问。".to_owned())
+            configured_work_dir(&work_dir).map(Some)
         }
         None => Err("会话不存在，无法建立委派范围。".to_owned()),
     }
@@ -518,18 +511,7 @@ fn resolve_work_dir_from_connection(
             .filter(|path| !path.is_empty());
 
         if let Some(dir) = session_dir {
-            let p = std::path::PathBuf::from(&dir);
-            if p.exists() {
-                return Ok(p);
-            }
-            // Sessions created by older Windows builds may contain the
-            // extended-length representation (`\\?\C:\…`) returned by
-            // `canonicalize`. Reinterpret it as the ordinary user-facing path
-            // before falling back to the global directory.
-            let display_path = std::path::PathBuf::from(display_work_dir(&p));
-            if display_path.exists() {
-                return Ok(display_path);
-            }
+            return configured_work_dir(&dir);
         }
     }
 
@@ -540,19 +522,29 @@ fn resolve_work_dir_from_connection(
             [],
             |r| r.get(0),
         )
-        .ok()
+        .optional()
+        .map_err(|error| error.to_string())?
         .filter(|s: &String| !s.is_empty());
 
     if let Some(dir) = global_dir {
-        let p = std::path::PathBuf::from(&dir);
-        if p.exists() {
-            return Ok(p);
-        }
+        return configured_work_dir(&dir);
     }
 
     // 3. Fallback to Documents
     dirs::document_dir()
         .ok_or_else(|| "Work directory not configured and Documents folder not found".to_string())
+}
+
+fn configured_work_dir(dir: &str) -> Result<std::path::PathBuf, String> {
+    let path = Path::new(dir);
+    if path.is_dir() {
+        return Ok(path.to_owned());
+    }
+    let display = display_work_dir(path);
+    if display != dir && Path::new(&display).is_dir() {
+        return Ok(display.into());
+    }
+    Err(format!("工作目录不可用，请重新连接或选择文件夹：{display}"))
 }
 
 /// Core read function constrained to an explicit work directory.
@@ -663,30 +655,18 @@ pub fn write_file_core(work_dir: &Path, path: &str, content: &str) -> Result<(),
     if trimmed.is_empty() {
         return Err("write_file path cannot be empty".to_string());
     }
-    // Detect an obvious absolute-outside-work_dir target before delegating, so
-    // we can emit a guidance message instead of the bare `EscapesWorkDir` text.
     let target = Path::new(trimmed);
-    if target.is_absolute() {
-        let joined = target.to_path_buf();
-        // Canonicalize both sides when possible to compare like the sandbox does.
-        let canonical_target = std::fs::canonicalize(&joined).ok();
-        let canonical_work = std::fs::canonicalize(work_dir).ok();
-        let outside = match (canonical_target, canonical_work) {
-            (Some(t), Some(w)) => !t.starts_with(&w),
-            // If we can't canonicalize either side, fall through to the
-            // generic resolver below which will surface the precise failure.
-            _ => true,
-        };
-        if outside {
-            return Err(format!(
-                "write_file 仅允许写入工作目录（当前: {}）。如需写入 {}，请先把工作目录切换到该文件所在目录（设置 → 文件访问，或新建一个 session）。",
+    let resolved = resolve_in_existing_root(work_dir, target, false).map_err(|error| {
+        if target.is_absolute() && matches!(error, FileReadError::EscapesWorkDir) {
+            format!(
+                "write_file 仅允许写入工作目录（当前: {}）。如需写入 {}，请先在设置中选择对应工作目录。",
                 display_work_dir(work_dir),
-                joined.display(),
-            ));
+                target.display(),
+            )
+        } else {
+            error.to_string()
         }
-    }
-    let resolved =
-        resolve_and_validate(work_dir, Path::new(trimmed), false).map_err(|e| e.to_string())?;
+    })?;
     if DocumentFormat::from_path(Path::new(trimmed)).is_some()
         || DocumentFormat::from_path(&resolved).is_some()
     {
@@ -694,7 +674,7 @@ pub fn write_file_core(work_dir: &Path, path: &str, content: &str) -> Result<(),
             "DOCX、XLSX、PDF 只能读取文字快照。请将文本结果保存为 Markdown、TXT 或 CSV。".into(),
         );
     }
-    std::fs::write(&resolved, content).map_err(|e| e.to_string())
+    atomic_save::write(&resolved, content.as_bytes()).map_err(|e| e.to_string())
 }
 
 /// Create a directory inside the work directory. The parent must already
@@ -799,8 +779,7 @@ pub fn organize_workspace_item_core(
 
 #[command]
 pub fn read_file(state: tauri::State<'_, crate::AppState>, path: String) -> Result<String, String> {
-    let work_dir = resolve_work_dir(&state, None)?;
-    read_file_core(&work_dir, &path)
+    read_scoped_file(&state, None, &path)
 }
 
 /// Read a text file using the active session's work-directory boundary.
@@ -810,8 +789,15 @@ pub fn read_session_file(
     session_id: String,
     path: String,
 ) -> Result<String, String> {
-    let work_dir = resolve_work_dir(&state, Some(&session_id))?;
-    read_file_core(&work_dir, &path)
+    read_scoped_file(&state, Some(&session_id), &path)
+}
+
+pub(crate) fn read_scoped_file(
+    state: &crate::AppState,
+    session_id: Option<&str>,
+    path: &str,
+) -> Result<String, String> {
+    read_file_core(&resolve_work_dir(state, session_id)?, path)
 }
 
 /// Save a user-edited text file inside the session work directory.
@@ -824,8 +810,16 @@ pub fn write_session_file(
     path: String,
     content: String,
 ) -> Result<(), String> {
-    let work_dir = resolve_work_dir(&state, Some(&session_id))?;
-    write_file_core(&work_dir, &path, &content)
+    write_session_file_impl(&state, &session_id, &path, &content)
+}
+
+pub(crate) fn write_session_file_impl(
+    state: &crate::AppState,
+    session_id: &str,
+    path: &str,
+    content: &str,
+) -> Result<(), String> {
+    write_file_core(&resolve_work_dir(state, Some(session_id))?, path, content)
 }
 
 /// Browse the active session's work directory without granting write access.
@@ -1224,9 +1218,9 @@ mod tests {
     #[test]
     fn write_file_inside_work_dir_succeeds() {
         let work_dir = tempdir().unwrap();
-        write_file_core(work_dir.path(), "inside.txt", "ok").unwrap();
         let written = work_dir.path().join("inside.txt");
-        assert!(written.exists());
+        write_file_core(work_dir.path(), written.to_str().unwrap(), "first").unwrap();
+        write_file_core(work_dir.path(), "inside.txt", "ok").unwrap();
         assert_eq!(std::fs::read_to_string(&written).unwrap(), "ok");
     }
 

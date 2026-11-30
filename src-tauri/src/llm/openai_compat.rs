@@ -4,8 +4,9 @@
 //! All share the same /chat/completions endpoint format.
 
 use super::{
-    transport, LlmFailure, LlmFailureKind, LlmProvider, LlmResponse, Message, ProviderUsage,
-    StopReason, ThinkingEffort, ThinkingProtocol, ThinkingSettings, ToolCall, ToolSchema,
+    transport, LlmFailure, LlmFailureKind, LlmProvider, LlmResponse, Message, OpenAiChatTools,
+    ProviderUsage, StopReason, ThinkingEffort, ThinkingProtocol, ThinkingSettings, ToolCall,
+    ToolSchema,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,12 +38,14 @@ pub(crate) fn openai_compatible_request_headers(
 
 /// A generic provider for any OpenAI-compatible API endpoint
 pub struct OpenAiCompatibleProvider {
+    client: Result<reqwest::Client, &'static str>,
     /// Arc<Mutex<...>> allows `refresh_api_key` and `set_model` without &mut self.
     api_key: Arc<Mutex<String>>,
     model: Arc<Mutex<String>>,
     base_url: String,
     max_tokens: u32,
     temperature: f64,
+    service_tier: Option<&'static str>,
     /// Provider label for logging
     label: String,
     last_usage: Arc<Mutex<Option<ProviderUsage>>>,
@@ -58,14 +61,22 @@ impl OpenAiCompatibleProvider {
         label: String,
     ) -> Self {
         Self {
+            client: transport::model_http_client(std::time::Duration::from_secs(60))
+                .map_err(|_| "Cannot initialize Chat Completions connection"),
             api_key: Arc::new(Mutex::new(api_key)),
             model: Arc::new(Mutex::new(model)),
             base_url,
             max_tokens,
             temperature,
+            service_tier: None,
             label,
             last_usage: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub(super) fn with_service_tier(mut self, tier: Option<&'static str>) -> Self {
+        self.service_tier = tier;
+        self
     }
 
     /// Provider-specific transport headers for the shared OpenAI-compatible
@@ -93,8 +104,9 @@ impl OpenAiCompatibleProvider {
         thinking: Option<&ThinkingSettings>,
         stream: bool,
     ) -> Result<Value, String> {
+        let model = self.model.lock().unwrap().clone();
         let mut body = serde_json::json!({
-            "model": &*self.model.lock().unwrap(),
+            "model": &model,
             "messages": self.build_messages(messages),
             "max_tokens": self.max_tokens,
             "temperature": self.temperature,
@@ -103,20 +115,51 @@ impl OpenAiCompatibleProvider {
         if stream {
             body["stream"] = Value::Bool(true);
         }
+        if let Some(tier) = self
+            .service_tier
+            .filter(|_| super::openai_api_fast_model(&model.trim().to_ascii_lowercase()))
+        {
+            body["service_tier"] = serde_json::json!(tier);
+        }
+        if let Some((options, tool_support)) = (self.label == "openai")
+            .then(|| super::openai_native_chat_reasoning(&model, &self.base_url))
+            .flatten()
+        {
+            let has_tools = tools.is_some_and(|tools| !tools.is_empty());
+            if tool_support == OpenAiChatTools::ResponsesOnly
+                || (has_tools && tool_support == OpenAiChatTools::ResponsesRequired)
+            {
+                return Err(tool_support
+                    .notice()
+                    .expect("protocol restriction has a notice")
+                    .into());
+            }
+            let body_fields = body.as_object_mut().expect("completion body is an object");
+            body_fields.remove("max_tokens");
+            body_fields.remove("temperature");
+            body_fields.insert(
+                "max_completion_tokens".into(),
+                serde_json::json!(self.max_tokens),
+            );
+            let effort = if has_tools && tool_support == OpenAiChatTools::ReasoningOff {
+                Some(ThinkingEffort::None)
+            } else {
+                thinking
+                    .filter(|value| value.protocol == ThinkingProtocol::OpenAiChatCompletions)
+                    .map(|value| value.effort)
+                    .filter(|effort| options.contains(effort))
+            };
+            if let Some(effort) = effort {
+                body["reasoning_effort"] = serde_json::json!(effort.as_str());
+            }
+        }
         if let Some(t) = thinking {
             if t.protocol == ThinkingProtocol::DeepSeek && self.label == "deepseek" {
-                body["thinking"] = match t.effort {
-                    ThinkingEffort::Low => serde_json::json!({ "type": "disabled" }),
-                    ThinkingEffort::Medium | ThinkingEffort::High => {
-                        serde_json::json!({ "type": "enabled" })
-                    }
-                };
-                if t.effort != ThinkingEffort::Low {
-                    body["reasoning_effort"] = serde_json::json!(match t.effort {
-                        ThinkingEffort::Medium => "high",
-                        ThinkingEffort::High => "max",
-                        ThinkingEffort::Low => unreachable!(),
-                    });
+                let enabled = t.effort != ThinkingEffort::None;
+                body["thinking"] =
+                    serde_json::json!({ "type": if enabled { "enabled" } else { "disabled" } });
+                if enabled {
+                    body["reasoning_effort"] = serde_json::json!(t.effort.as_str());
                     body.as_object_mut()
                         .expect("completion body is an object")
                         .remove("temperature");
@@ -135,14 +178,8 @@ impl OpenAiCompatibleProvider {
         Ok(body)
     }
 
-    fn http_client(&self) -> Result<reqwest::Client, String> {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(std::time::Duration::from_secs(30))
-            .timeout(std::time::Duration::from_secs(60))
-            .build()
-            .map_err(|e| format!("[{}] Client build failed: {}", self.label, e))
+    fn http_client(&self) -> Result<&reqwest::Client, &str> {
+        self.client.as_ref().map_err(|error| *error)
     }
 
     /// Create from a ProviderConfig
@@ -1359,6 +1396,93 @@ mod tests {
             0.0,
             "test".to_string(),
         )
+    }
+
+    #[test]
+    fn deepseek_requests_use_each_native_reasoning_level() {
+        let config = crate::llm::ProviderConfig {
+            provider: "deepseek".into(),
+            model: "deepseek-v4-pro".into(),
+            ..crate::llm::ProviderConfig::default()
+        };
+        let provider = OpenAiCompatibleProvider::from_config(
+            &config.api_key,
+            &config.model,
+            "https://api.deepseek.com",
+            config.max_tokens,
+            config.temperature,
+            "deepseek",
+        );
+        for effort in ["none", "low", "high", "max"] {
+            let thinking = crate::llm::resolve_thinking_settings(&config, Some(effort)).unwrap();
+            let body = provider
+                .request_body(&[], None, thinking.as_ref(), false)
+                .unwrap();
+            assert_eq!(
+                body["thinking"]["type"],
+                if effort == "none" {
+                    "disabled"
+                } else {
+                    "enabled"
+                }
+            );
+            assert_eq!(
+                body["reasoning_effort"].as_str(),
+                (effort != "none").then_some(effort)
+            );
+        }
+    }
+
+    #[test]
+    fn official_openai_chat_reasoning_respects_tool_limits_and_omits_fields_for_relays() {
+        let tools = [crate::llm::ToolSchema {
+            name: "read".into(),
+            description: "fixture".into(),
+            parameters: json!({"type":"object"}),
+        }];
+        let make_config = |model: &str, base_url: &str| crate::llm::ProviderConfig {
+            provider: "openai".into(),
+            model: model.into(),
+            base_url: base_url.into(),
+            ..crate::llm::ProviderConfig::default()
+        };
+        let build = |config: &crate::llm::ProviderConfig,
+                     thinking: Option<&crate::llm::ThinkingSettings>| {
+            OpenAiCompatibleProvider::from_config(
+                "",
+                &config.model,
+                &config.base_url,
+                128,
+                0.5,
+                "openai",
+            )
+            .request_body(&[], Some(&tools), thinking, false)
+        };
+        let official = "https://api.openai.com/v1";
+        let gpt5 = make_config("gpt-5", official);
+        let effort = crate::llm::resolve_thinking_settings(&gpt5, Some("high")).unwrap();
+        let body = build(&gpt5, effort.as_ref()).unwrap();
+        assert_eq!(body["reasoning_effort"], "high");
+        assert_eq!(body["max_completion_tokens"], 128);
+        assert!(body.get("max_tokens").is_none());
+        assert!(body.get("temperature").is_none());
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+
+        let luna = make_config("gpt-6-luna", official);
+        assert_eq!(
+            build(&luna, effort.as_ref()).unwrap()["reasoning_effort"],
+            "none"
+        );
+        assert!(build(&make_config("gpt-6.2-sol", official), None)
+            .unwrap_err()
+            .contains("Responses"));
+        let relay = build(
+            &make_config("gpt-5", "https://relay.example/v1"),
+            effort.as_ref(),
+        )
+        .unwrap();
+        assert!(relay.get("reasoning_effort").is_none());
+        assert_eq!(relay["max_tokens"], 128);
     }
 
     async fn stream_fixture(body: String) -> (Result<LlmResponse, String>, Option<ProviderUsage>) {

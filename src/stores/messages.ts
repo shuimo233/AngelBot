@@ -6,6 +6,7 @@ import { isResultUnknown } from '$lib/tool-action-result';
 import { useWorkspaceActivityStore } from './workspaceActivity';
 import { saveComposerDraft, type ComposerDraft } from '$lib/commands/composer-draft';
 import { isSecureWebSearchSetupDraft } from '$lib/web-search-setup';
+import { composerQueue, type QueueAction, type QueuedFollowUp } from '$lib/commands/composer-queue';
 
 export type LiveToolStep = {
   callId: string;
@@ -140,7 +141,26 @@ interface MessagesState {
   unsubscribeFromAgentEvents: () => void;
 }
 
-export type QueuedFollowUp = { id: string; text: string; unconfirmed?: boolean };
+export type { QueuedFollowUp } from '$lib/commands/composer-queue';
+
+const queueRequests = new Map<string, Promise<QueuedFollowUp[]>>();
+
+export function changeFollowUps(sessionId: string, action: QueueAction): Promise<QueuedFollowUp[]> {
+  if ((action.kind === 'add' || action.kind === 'edit') && isSecureWebSearchSetupDraft(action.text)) {
+    return Promise.reject(new Error('联网搜索凭据请在当前任务结束后直接发送。'));
+  }
+  const previous = queueRequests.get(sessionId);
+  const apply = async () => {
+    const items = await composerQueue(sessionId, action);
+    useMessagesStore.setState((state) => ({ queuedFollowUps: { ...state.queuedFollowUps, [sessionId]: items } }));
+    return items;
+  };
+  const next = previous ? previous.then(apply, apply) : apply();
+  queueRequests.set(sessionId, next);
+  const settled = () => { if (queueRequests.get(sessionId) === next) queueRequests.delete(sessionId); };
+  void next.then(settled, settled);
+  return next;
+}
 
 let lastDraftRevision = 0;
 const pendingDraftWrites = new Map<string, number>();

@@ -174,6 +174,11 @@ impl SteeringState {
         })
     }
 
+    pub(crate) fn has_active_run(&self, session_id: &str) -> Result<bool, String> {
+        let active_runs = self.active_runs.lock().map_err(|error| error.to_string())?;
+        Ok(active_runs.contains(session_id))
+    }
+
     /// Reserve a slice and its fresh Running state together. A Stop after
     /// this call cancels this exact signal even while run setup is pending.
     pub fn try_start_running_run(

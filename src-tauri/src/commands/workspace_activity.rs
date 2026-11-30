@@ -10,6 +10,7 @@ use crate::agent::attention::{
 use crate::agent::supervision::delegation_activity_adapter::{
     get_for_session, DelegationProjection, PendingDecisionProjection,
 };
+pub mod detail;
 use crate::AppState;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -123,7 +124,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE projects (id TEXT PRIMARY KEY, active_session_id TEXT NOT NULL);
-             CREATE TABLE delegations (id TEXT PRIMARY KEY, session_id TEXT, objective TEXT, status TEXT, brief_json TEXT, updated_at INTEGER);",
+             CREATE TABLE delegations (id TEXT PRIMARY KEY, session_id TEXT, objective TEXT, status TEXT, brief_json TEXT, updated_at INTEGER, executor TEXT NOT NULL DEFAULT 'internal');",
         )
         .unwrap();
         conn.execute(
@@ -179,6 +180,7 @@ mod tests {
                    ('delegation-a', 'session-a', 'inspect project A', 'running', '{}', 10),
                    ('delegation-b', 'session-b', 'inspect project B', 'completed', '{}', 20);
                ALTER TABLE delegations ADD COLUMN work_package_id TEXT;
+               ALTER TABLE delegations ADD COLUMN executor TEXT NOT NULL DEFAULT 'internal';
                UPDATE delegations SET work_package_id='package-b' WHERE id='delegation-b';
                CREATE TABLE delegation_materialization_receipts (work_package_id TEXT,status TEXT,updated_at INTEGER);
                INSERT INTO delegation_attempts VALUES ('attempt-b','delegation-b',1,'sealed');

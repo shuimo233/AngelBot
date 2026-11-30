@@ -37,3 +37,6 @@
   .chat-header-workbench span { display: inline; }
   .chat-header-attention-count { min-width: auto; }
 }
+@media (max-width: 460px) {
+  .chat-header-right { gap: 3px; }
+}

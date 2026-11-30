@@ -8,25 +8,89 @@ describe('native conversation presentation contracts', () => {
     const evidence = process.env.ANGELBOT_DESKTOP_E2E_RECOVERY_EVIDENCE_DIR;
 
     if (phase === 'first') {
-      await browser.execute(() => window.dispatchEvent(new CustomEvent('open-settings', { detail: 'personality' })));
-      const settings = await browser.$('[role="dialog"][aria-modal="true"]');
-      const preview = await settings.$('.personality-preview');
-      const currentReply = await preview.$('.personality-preview-replies > div:first-child dd');
-      await currentReply.waitForDisplayed({ timeout: 5_000 });
-      const original = await currentReply.getText();
-      const editor = await settings.$('.personality-basic-fields textarea');
-      assert.equal(await editor.getValue(), '');
-      await settings.$('button=简洁协作').click();
-      assert.ok((await editor.getValue()).trim());
-      const draftReply = await preview.$('.personality-preview-draft dd');
-      await draftReply.waitForDisplayed({ timeout: 5_000 });
-      const expected = await draftReply.getText();
-      assert.notEqual(expected, original);
-      assert.equal(await currentReply.getText(), original);
+      const openPersonality = () => browser.execute(() => {
+        window.dispatchEvent(new CustomEvent('open-settings', { detail: 'personality' }));
+      });
+      const settingsDialog = () => browser.$('[role="dialog"][aria-modal="true"]');
+      const selectTab = async (dialog, label) => {
+        const tab = await dialog.$(`button=${label}`);
+        await tab.click();
+        assert.equal(await tab.getAttribute('aria-selected'), 'true');
+      };
+      const cardField = async (dialog, name) => {
+        const label = await dialog.$(`label=${name}`);
+        return dialog.$(`[id="${await label.getAttribute('for')}"]`);
+      };
+      await openPersonality();
+      const settings = await settingsDialog();
+      await settings.$('.personality-current-card').waitForDisplayed({ timeout: 5_000 });
+      const tabs = await settings.$$('.personality-tabs [role="tab"]');
+      assert.deepEqual(await tabs.map(tab => tab.getText()), ['基础人格', '人物卡', '自主学习']);
+      assert.equal(await tabs[0].getAttribute('aria-selected'), 'true');
+      assert.equal(await settings.$('.settings-save-btn').isEnabled(), false);
+      const originalProfile = await browser.execute(() => localStorage.getItem('angelbot_profile'));
+      const expected = {
+        角色底色: '说话从容，愿意听我把事情说明白。',
+        相处习惯: '先听我说完，再一起梳理。',
+        对话示例: '我说「今天有点累」，你说「那我们从最想说的那件事开始」。',
+      };
+      await (await cardField(settings, '角色底色')).setValue(expected.角色底色);
+      assert.equal(await settings.$('.settings-save-btn').isEnabled(), true);
+      await selectTab(settings, '人物卡');
+      const fileActions = settings.$('[role="group"][aria-label="人物卡文件"]');
+      await fileActions.$('button=导入人物卡').waitForDisplayed();
+      const chooseExternalCard = () => browser.execute(() => {
+        const input = document.querySelector('.personality-settings input[type="file"]');
+        const files = new DataTransfer();
+        const card = { name: '林溪', description: '先听对方把话说完。', first_mes: '今天想聊点什么？', scenario: '周日傍晚，街角的书店快关门了。' };
+        files.items.add(new File([JSON.stringify(card)], 'linxi.json', { type: 'application/json' }));
+        input.files = files.files;
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await chooseExternalCard();
+      const preview = await browser.$('[aria-label="导入预览"]');
+      await preview.waitForDisplayed();
+      assert.equal(await preview.$('h4=林溪').getText(), '林溪');
+      const previewText = await preview.getText();
+      assert.ok(previewText.includes('先听对方把话说完。'));
+      assert.ok(!previewText.includes('周日傍晚，街角的书店快关门了。'));
+      await browser.saveScreenshot(join(evidence, 'personality-preview.png'));
+      await browser.$('.ui-dialog').$('button=取消').click();
+      await preview.waitForDisplayed({ reverse: true });
+      await selectTab(settings, '基础人格');
+      assert.equal(await (await cardField(settings, '角色底色')).getValue(), expected.角色底色);
+      await settings.$('aria/管理学习偏好').click();
+      await settings.$('.personality-learning-toggle input[type="checkbox"]').waitForDisplayed({ timeout: 5_000 });
+      await selectTab(settings, '人物卡');
+      await settings.$('aria/试写人物卡').waitForDisplayed({ timeout: 5_000 });
+      for (const name of ['相处习惯', '对话示例']) await (await cardField(settings, name)).setValue(expected[name]);
+      await selectTab(settings, '基础人格');
+      assert.equal(await (await cardField(settings, '角色底色')).getValue(), expected.角色底色);
+      assert.equal(await browser.execute(() => localStorage.getItem('angelbot_profile')), originalProfile);
       await settings.$('.settings-save-btn').click();
-      await browser.waitUntil(async () => (await currentReply.getText()) === expected && !await draftReply.isExisting(), { timeout: 5_000 });
+      await settings.$('button=已保存').waitForDisplayed({ timeout: 5_000 });
       await browser.saveScreenshot(join(evidence, 'personality-settings.png'));
       await settings.$('button[aria-label="关闭"]').click();
+      await settings.waitForDisplayed({ reverse: true, timeout: 5_000 });
+      await openPersonality();
+      const reopened = await settingsDialog();
+      await reopened.waitForDisplayed({ timeout: 5_000 });
+      await reopened.$('.personality-current-card').waitForDisplayed({ timeout: 5_000 });
+      assert.equal(await (await cardField(reopened, '角色底色')).getValue(), expected.角色底色);
+      await selectTab(reopened, '人物卡');
+      for (const name of ['相处习惯', '对话示例']) assert.equal(await (await cardField(reopened, name)).getValue(), expected[name]);
+      await browser.saveScreenshot(join(evidence, 'personality-writing.png'));
+      await chooseExternalCard();
+      const importDialog = browser.$('.ui-dialog');
+      await importDialog.$('button=应用到草稿').waitForDisplayed();
+      await importDialog.$('button=应用到草稿').click();
+      await reopened.$('.settings-save-btn').click();
+      await reopened.$('button=已保存').waitForDisplayed();
+      const savedCard = await browser.execute(() => JSON.parse(localStorage.getItem('angelbot_profile')).characterCard);
+      assert.equal(savedCard.rawData.name, '林溪');
+      assert.equal(Object.hasOwn(savedCard, 'scenario'), false);
+      assert.equal(Object.hasOwn(savedCard.rawData, 'scenario'), false);
+      await reopened.$('button[aria-label="关闭"]').click();
 
       await sendMessage(browser, 'native-ui-idle：只用于验收排版，不执行操作。');
       await browser.waitUntil(async () => (await browser.$('.messages').getText()).includes('native-ui-idle-ok'), { timeout: 20_000 });

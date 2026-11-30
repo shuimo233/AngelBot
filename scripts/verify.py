@@ -6,6 +6,7 @@ Examples:
   python scripts/verify.py full
   python scripts/verify.py backend
   python scripts/verify.py frontend
+  python scripts/verify.py chat-handoff
   python scripts/verify.py native-storage  # Windows only; synthetic OS-vault entries
 """
 
@@ -32,6 +33,16 @@ class Check:
     name: str
     command: tuple[str, ...]
     minimum_rust_tests: int = 0
+    minimum_vitest_tests: int = 0
+
+
+CHAT_HANDOFF = Check(
+    "chat handoff journey",
+    ("node", "node_modules/vitest/vitest.mjs", "run", "src/components/ChatArea.test.tsx",
+     "--testNamePattern", "paginates a 2,000-message transcript through the typed IPC "
+     "and preserves old jumps and the live leaf$"),
+    minimum_vitest_tests=1,
+)
 
 
 CHECKS = {
@@ -44,6 +55,12 @@ CHECKS = {
     "frontend": (
         Check("frontend unit tests", ("npm", "test", "--", "--run")),
         Check("frontend production build", ("npm", "run", "build")),
+    ),
+    "memory": (
+        Check("Memory Bridge tests", (
+            "uv", "run", "--offline", "--frozen", "--no-sync", "--project", "packages/memory-bridge",
+            "python", "-m", "pytest", "-q", "packages/memory-bridge/tests",
+        )),
     ),
     "backend": (
         Check("Rust formatting", ("cargo", "fmt", "--manifest-path", TAURI_MANIFEST, "--check")),
@@ -64,13 +81,27 @@ CHECKS = {
     ),
 }
 
+if os.name == "nt":
+    CHECKS["backend"] += (
+        Check(
+            "Windows delegated change, approval and reopen",
+            ("cargo", "test", "--manifest-path", TAURI_MANIFEST, "--features", "desktop-e2e", "--lib",
+             "commands::foreground_model_factory::desktop_e2e::coding_wish_codex::rough_coding_wish_codex_review_apply_and_reopen",
+             "--", "--exact", "--ignored", "--test-threads=1"),
+            minimum_rust_tests=1,
+        ),
+    )
+
 PROFILES = {
     "quick": CHECKS["workspace"]
+    + (CHAT_HANDOFF,)
     + CHECKS["frontend"][1:]
     + CHECKS["backend"][:2],
     "frontend": CHECKS["frontend"],
+    "chat-handoff": (CHAT_HANDOFF,),
     "backend": CHECKS["backend"],
-    "full": CHECKS["workspace"] + CHECKS["frontend"] + CHECKS["backend"],
+    "memory": CHECKS["memory"],
+    "full": CHECKS["workspace"] + CHECKS["memory"] + CHECKS["frontend"] + CHECKS["backend"],
     # Explicit opt-in: never append native credential I/O to backend/full/CI.
     "native-storage": (
         Check("native Windows storage credentials", (
@@ -118,6 +149,7 @@ def run_check(check: Check, fail_fast: bool) -> bool:
 
     print(f"\n==> {check.name}\n    {' '.join(check.command)}")
     started = time.monotonic()
+    minimum_tests = check.minimum_rust_tests or check.minimum_vitest_tests
     try:
         with tempfile.TemporaryDirectory(prefix="angelbot-verify-config-") as config_root:
             env = {key: value for key, value in isolated_environment().items()
@@ -126,19 +158,25 @@ def run_check(check: Check, fail_fast: bool) -> bool:
             # Its lifecycle belongs to this parent, including failed checks.
             env["ANGELBOT_PRIVATE_VERIFY_CONFIG_DIR"] = config_root
             capture = (dict(stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
-                       if check.minimum_rust_tests else {})
+                       if minimum_tests else {})
             result = subprocess.run(platform_command(check.command), cwd=ROOT, check=False, env=env, **capture)
     except OSError as error:
         print(f"<== {check.name}: FAIL (could not execute or clean up: {error})")
         return False
     enough_tests = True
-    if check.minimum_rust_tests:
-        print(result.stdout or "", end="")
-        clean = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", result.stdout or "")
-        counts = re.findall(r"test result: ok\. (\d+) passed;", clean)
-        enough_tests = bool(counts) and int(counts[-1]) >= check.minimum_rust_tests
+    if minimum_tests:
+        output = result.stdout or ""
+        encoding = sys.stdout.encoding or "utf-8"
+        print(output.encode(encoding, errors="backslashreplace").decode(encoding), end="")
+        clean = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", output)
+        if check.minimum_rust_tests:
+            runner, summary = "Rust", r"test result: ok\. (\d+) passed;"
+        else:
+            runner, summary = "Vitest", r"(?m)^\s*Tests[ \t]+(\d+) passed\b"
+        counts = re.findall(summary, clean)
+        enough_tests = bool(counts) and int(counts[-1]) >= minimum_tests
         if result.returncode == 0 and not enough_tests:
-            print(f"[FAIL] {check.name}: expected at least {check.minimum_rust_tests} executed Rust test(s); no qualifying result.")
+            print(f"[FAIL] {check.name}: expected at least {minimum_tests} executed {runner} test(s); no qualifying result.")
     elapsed = time.monotonic() - started
     passed = result.returncode == 0 and enough_tests
     if passed:

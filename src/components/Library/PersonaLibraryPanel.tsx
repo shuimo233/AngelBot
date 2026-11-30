@@ -1,6 +1,6 @@
 import { useId, useMemo, useRef, useState } from 'react';
 import { useSettingsStore } from '$stores/settings';
-import { appendTavernNotes, PERSONA_NOTES_LIMIT, readTavernBook, type TavernBookEntry } from '$lib/tavern-card';
+import { appendTavernNotes, getPersonalityCardFields, PERSONA_NOTES_LIMIT, readTavernBook, type TavernBookEntry } from '$lib/tavern-card';
 
 const PAGE_SIZE = 20;
 
@@ -78,10 +78,13 @@ export function PersonaLibraryPanel() {
   const addExcerpt = (entry: TavernBookEntry, content: string) => {
     updateProfile({ personaNotes: appendTavernNotes(notes, [{ ...entry, content }]) });
   };
+  const { roleBackground, interactionHabits } = getPersonalityCardFields(profile);
+  const habits = interactionHabits.trim();
   const fields = [
     ['名字', displayName],
-    ['相处方式', profile.bio || '未单独设置'],
-    ...(profile.characterCard ? [['角色性格', profile.characterCard.personality || '未提供'], ['场景', profile.characterCard.scenario || '未提供']] : []),
+    ['角色底色', roleBackground.trim() || '未单独设置'],
+    ['相处习惯', habits || '未单独设置'],
+    ...(profile.characterCard ? [['角色性格', profile.characterCard.personality || '未提供']] : []),
     ['开场风格', profile.greeting || '未单独设置'],
   ];
   return <div className="library-persona">
@@ -90,8 +93,11 @@ export function PersonaLibraryPanel() {
       <button type="button" className="library-primary-action" onClick={manage}>管理人物卡与人设</button>
     </div>
     <h3 className="library-persona-name">{displayName}</h3>
-    <p className="library-catalog-note">{profile.characterCard ? '已导入人物卡' : '日常人设 · 未导入人物卡'} · {profile.bio.slice(0, 240) || '未单独设置相处方式'}{profile.bio.length > 240 && '…'}</p>
-    <details className="library-persona-overview"><summary>性格、场景与开场风格</summary><dl className="library-persona-facts">{fields.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value.slice(0, 1200)}{value.length > 1200 && '…（完整设定见性格设置）'}</dd></div>)}</dl></details>
+    <p className="library-catalog-note">{profile.characterCard ? '已导入人物卡' : '日常人设 · 未导入人物卡'} · {habits.slice(0, 240) || '未单独设置相处习惯'}{habits.length > 240 && '…'}</p>
+    <details className="library-persona-overview">
+      <summary>人物卡详情</summary>
+      <dl className="library-persona-facts">{fields.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value.slice(0, 1200)}{value.length > 1200 && '…（完整设定见性格设置）'}</dd></div>)}</dl>
+    </details>
     <section className="library-book" aria-label="随卡世界书">
       <div className="library-section-heading"><h3>人设补充</h3>{notesDirty && <button type="button" onClick={manage}>前往性格设置保存</button>}</div>
       <textarea className="library-persona-notes" rows={4} aria-label="人设补充草稿" aria-describedby={notesStatusId}

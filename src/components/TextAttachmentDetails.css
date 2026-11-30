@@ -15,7 +15,15 @@
 .text-attachment-details small {
   margin-left: 8px;
   color: var(--color-muted);
-  font-size: 11px;
+  font-size: 12px;
+}
+
+.text-attachment-details__note {
+  margin: 0;
+  padding: 4px 10px 8px;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 .text-attachment-details pre {
