@@ -52,9 +52,11 @@ docs/*
 !docs/desktop-trial-windows.md
 !docs/images/
 docs/images/*
-!docs/images/preview-0.2.0-appearance.jpg
-!docs/images/preview-0.2.0-conversation.jpg
-!docs/images/preview-0.2.0-projects.jpg
+!docs/images/appearance.png
+!docs/images/conversation.png
+!docs/images/project-workbench.png
+!docs/images/conversation-dark.png
+!docs/images/project-workbench-dark.png
 !docs/architecture-decisions.md
 !docs/delegated-agent-framework-spec.md
 !docs/delegated-network-capability-spec.md
