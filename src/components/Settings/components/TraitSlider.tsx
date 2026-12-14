@@ -1,6 +1,7 @@
 import { useId } from 'react';
 import type { TraitName } from '$types';
 import { TRAIT_LABELS } from '$lib/presets';
+import { SliderField } from './SliderField';
 
 interface TraitSliderProps {
   name: TraitName;
@@ -23,16 +24,14 @@ export function TraitSlider({ name, value, onChange }: TraitSliderProps) {
         <span className="trait-slider-current">{description}</span>
       </div>
       <div className="trait-slider-track-wrapper">
-        <input
+        <SliderField
           id={id}
-          type="range"
           aria-describedby={`${id}-directions`}
           aria-valuetext={`${description}（${value > 0 ? '+' : ''}${value}）`}
-          min="-5"
-          max="5"
-          step="1"
+          min={-5}
+          max={5}
           value={value}
-          onChange={(event) => onChange(event.currentTarget.valueAsNumber)}
+          onChange={onChange}
           className="trait-slider-input"
         />
         <div className="trait-slider-markers" aria-hidden="true">

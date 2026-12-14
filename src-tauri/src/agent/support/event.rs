@@ -7,7 +7,7 @@
 //! ```
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tauri::Emitter;
 
@@ -76,6 +76,15 @@ pub enum AgentEvent {
     },
     /// LLM started generating a message
     MessageStart { turn_id: String, message_id: String },
+    /// Discard only provisional text for this failed inference. Older tool
+    /// receipts and the durable reply identity are still current.
+    ModelRetry {
+        turn_id: String,
+        message_id: String,
+        iteration_id: u32,
+        attempt: u32,
+        retry_after_ms: u32,
+    },
     /// Streaming text delta received
     MessageDelta {
         turn_id: String,
@@ -434,29 +443,114 @@ impl AgentEventEmitter for DurableEventEmitter {
 /// window events directly.
 #[derive(Default)]
 pub struct DevEventStore {
-    events: Mutex<HashMap<String, Vec<AgentEvent>>>,
+    events: Mutex<HashMap<String, SessionEventWindow>>,
+}
+
+const MAX_EVENTS_PER_SESSION: usize = 512;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventCursor {
+    stream_id: uuid::Uuid,
+    sequence: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventPage {
+    pub events: Vec<AgentEvent>,
+    count: usize,
+    cursor: EventCursor,
+    gap: bool,
+    snapshot_message_id: Option<String>,
+}
+
+struct SessionEventWindow {
+    cursor: EventCursor,
+    events: VecDeque<AgentEvent>,
+    latest_message: Option<String>,
+    active: bool,
+}
+
+impl Default for SessionEventWindow {
+    fn default() -> Self {
+        Self {
+            cursor: EventCursor {
+                stream_id: uuid::Uuid::new_v4(),
+                sequence: 0,
+            },
+            events: VecDeque::new(),
+            latest_message: None,
+            active: false,
+        }
+    }
 }
 
 impl DevEventStore {
+    pub fn page(
+        &self,
+        session_id: &str,
+        after: Option<&EventCursor>,
+        tail_only: bool,
+    ) -> Result<EventPage, String> {
+        let mut windows = self.events.lock().map_err(|error| error.to_string())?;
+        let window = windows.entry(session_id.to_owned()).or_default();
+        let oldest = window.cursor.sequence - window.events.len() as u64;
+        let gap = after.is_some_and(|after| {
+            after.stream_id != window.cursor.stream_id
+                || !(oldest..=window.cursor.sequence).contains(&after.sequence)
+        });
+        let events = if tail_only || gap {
+            Vec::new()
+        } else {
+            let offset = after.map_or(0, |after| (after.sequence - oldest) as usize);
+            window.events.range(offset..).cloned().collect()
+        };
+        Ok(EventPage {
+            count: events.len(),
+            events,
+            cursor: window.cursor.clone(),
+            gap,
+            snapshot_message_id: if gap || (tail_only && window.active) {
+                window.latest_message.clone()
+            } else {
+                None
+            },
+        })
+    }
+
+    #[cfg(test)]
     pub fn events_for(&self, session_id: &str) -> Vec<AgentEvent> {
-        self.events
-            .lock()
-            .ok()
-            .and_then(|events| events.get(session_id).cloned())
-            .unwrap_or_default()
+        self.page(session_id, None, false).unwrap().events
     }
 }
 
 impl AgentEventEmitter for DevEventStore {
     fn emit(&self, session_id: &str, event: AgentEvent) {
         if let Ok(mut events) = self.events.lock() {
-            let session_events = events.entry(session_id.to_string()).or_default();
-            session_events.push(event);
-            const MAX_EVENTS_PER_SESSION: usize = 512;
-            if session_events.len() > MAX_EVENTS_PER_SESSION {
-                let excess = session_events.len() - MAX_EVENTS_PER_SESSION;
-                session_events.drain(..excess);
+            let window = events.entry(session_id.to_string()).or_default();
+            match &event {
+                AgentEvent::AgentStart { .. } => {
+                    window.active = true;
+                    window.latest_message = None;
+                }
+                AgentEvent::MessageStart { message_id, .. } => {
+                    window.active = true;
+                    window.latest_message = Some(message_id.clone());
+                }
+                AgentEvent::MessageEnd { message_id, .. } => {
+                    window.latest_message = Some(message_id.clone());
+                }
+                AgentEvent::AgentEnd { .. } => {
+                    window.active = false;
+                }
+                _ => {}
             }
+            if window.events.len() == MAX_EVENTS_PER_SESSION {
+                window.events.pop_front();
+            }
+            window.events.push_back(event);
+            window.cursor.sequence += 1;
         }
     }
 }
@@ -781,6 +875,53 @@ macro_rules! agent_event {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rolling_event_window_reads_only_the_suffix_or_requests_a_snapshot() {
+        let store = DevEventStore::default();
+        let start = store.page("A", None, true).unwrap();
+        store.emit("A", agent_event!(MessageStart, "turn", "reply"));
+        for n in 1..MAX_EVENTS_PER_SESSION {
+            store.emit("A", agent_event!(MessageDelta, "turn", "reply", n));
+        }
+        let full = store.page("A", Some(&start.cursor), false).unwrap();
+        assert!(!full.gap);
+        assert_eq!(full.events.len(), MAX_EVENTS_PER_SESSION);
+        for n in 0..8 {
+            store.emit("A", agent_event!(MessageDelta, "turn", "reply", n));
+        }
+        let suffix = store.page("A", Some(&full.cursor), false).unwrap();
+        assert!(!suffix.gap);
+        assert_eq!(suffix.events.len(), 8);
+        let empty = store.page("A", Some(&suffix.cursor), false).unwrap();
+        assert!(!empty.gap);
+        assert!(empty.events.is_empty());
+        let expired = store.page("A", Some(&start.cursor), false).unwrap();
+        assert!(expired.gap && expired.events.is_empty());
+        assert_eq!(expired.snapshot_message_id.as_deref(), Some("reply"));
+        let bootstrap = store.page("A", None, true).unwrap();
+        assert!(bootstrap.events.is_empty());
+        assert_eq!(bootstrap.snapshot_message_id.as_deref(), Some("reply"));
+        store.emit("A", agent_event!(AgentEnd, "A", None::<&str>, 1, 0));
+        assert!(store
+            .page("A", None, true)
+            .unwrap()
+            .snapshot_message_id
+            .is_none());
+        assert_eq!(
+            store.page("A", None, false).unwrap().count,
+            MAX_EVENTS_PER_SESSION
+        );
+        // A same-position cursor from a different session or restarted process
+        // is never a valid resume point.
+        assert!(store.page("B", Some(&start.cursor), false).unwrap().gap);
+        assert!(
+            DevEventStore::default()
+                .page("A", Some(&start.cursor), false)
+                .unwrap()
+                .gap
+        );
+    }
 
     #[test]
     fn test_event_channel() {

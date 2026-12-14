@@ -1,0 +1,32 @@
+/* A short message can stay compact while its editing surface uses the full reading column. */
+.chat-area .message-row.user .message-content:has(.message-inline-editor) {
+  max-width: 100%;
+}
+.chat-area .message-row.user .message-content:has(.message-inline-editor) > .message-bubble {
+  max-width: min(90%, 620px);
+}
+.chat-area .message-footer:has(.message-inline-editor) {
+  display: grid;
+  justify-content: stretch;
+  justify-items: end;
+  width: 100%;
+}
+.chat-area .message-inline-editor {
+  width: 100%;
+  margin-top: var(--ui-space-2);
+  padding: var(--ui-space-3);
+  border-radius: var(--ui-radius-control);
+}
+.chat-area .message-inline-editor-input {
+  field-sizing: content;
+  min-height: min(8rem, 35dvh);
+  max-height: min(24rem, 54dvh);
+  padding-inline: var(--ui-space-2);
+  line-height: var(--ui-leading-reading);
+}
+.chat-area .message-inline-editor-footer {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--ui-space-2);
+}
+.chat-area .message-inline-editor-hint { margin-inline-end: auto; }

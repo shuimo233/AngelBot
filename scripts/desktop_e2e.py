@@ -74,6 +74,13 @@ def run(command: list[str], env: dict[str, str]) -> None:
     subprocess.run(command, cwd=ROOT, env=env, check=True)
 
 
+def run_native_spec(root: Path, npx: str, env: dict[str, str], spec: str | None = None) -> None:
+    command = [npx, "wdio", "run", "e2e/wdio.conf.mjs"]
+    if spec:
+        command.extend(["--spec", f"e2e/specs/{spec}"])
+    subprocess.run(command, cwd=root, env=env, check=True)
+
+
 def prepare_desktop_binary(npx: str, env: dict[str, str], skip_build: bool) -> Path:
     """Keep test-feature artifacts separate from the normal desktop build."""
     target_dir = ROOT / "src-tauri" / "target" / "desktop-e2e"
@@ -635,15 +642,23 @@ def main() -> int:
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--keep-data", action="store_true")
     modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--suite", choices=("smoke", "journey"),
-                       help="Run the short desktop smoke or the full journey (default: journey).")
+    modes.add_argument("--suite", choices=("smoke", "journey", "library"),
+                       help="Run the desktop smoke, library or full journey (default: journey).")
     modes.add_argument("--reply-export", action="store_true")
     modes.add_argument("--manual-native", action="store_true",
                        help="Real saved ChatGPT model + owned native window; the user handles approvals.")
     modes.add_argument("--model-recovery", action="store_true",
                        help="Isolated native conversation: model failure, next message and application reopen.")
+    modes.add_argument("--conversation-presentation", action="store_true",
+                       help="Check character card preview, composer layout and typography across a restart.")
+    modes.add_argument("--composer-queue", action="store_true",
+                       help="Check queued follow-up messages across a restart.")
     modes.add_argument("--two-file-recovery", action="store_true",
                        help="Isolated native project: two-file task interrupted by a scripted disconnection.")
+    modes.add_argument("--restart-recovery", action="store_true",
+                       help="Exit while reconnecting, edit the first file, verify automatic continuation and stop.")
+    modes.add_argument("--project-delivery", action="store_true",
+                       help="Check command output, failed receipts and unknown results across two desktop launches.")
     modes.add_argument("--project-restore", action="store_true",
                        help="Isolated encrypted restore; a person must choose and approve project directories.")
     parser.add_argument("--inspect", action="store_true",
@@ -652,6 +667,10 @@ def main() -> int:
     if args.inspect and not args.model_recovery:
         parser.error("--inspect requires --model-recovery")
     skip_build, keep_data, reply_export = args.skip_build, args.keep_data, args.reply_export
+    if args.conversation_presentation or args.composer_queue:
+        from desktop_conversation_presentation import run_conversation_presentation
+        return run_conversation_presentation(ROOT, prepare_desktop_binary, configure_webdriver_port, skip_build,
+                                             composer_queue=args.composer_queue, keep_data=keep_data)
     if args.project_restore:
         from desktop_project_restore import run_project_restore
         return run_project_restore(ROOT, prepare_desktop_binary, configure_webdriver_port,
@@ -660,9 +679,13 @@ def main() -> int:
         from desktop_model_recovery import run_model_recovery
         return run_model_recovery(ROOT, prepare_desktop_binary, configure_webdriver_port,
                                   skip_build, keep_data, args.inspect)
-    if args.two_file_recovery:
+    if args.two_file_recovery or args.restart_recovery:
         from desktop_two_file_recovery import run_two_file_recovery
-        return run_two_file_recovery(ROOT, prepare_desktop_binary, configure_webdriver_port, skip_build, keep_data)
+        return run_two_file_recovery(ROOT, prepare_desktop_binary, configure_webdriver_port,
+                                     skip_build, keep_data, restart=args.restart_recovery)
+    if args.project_delivery:
+        from desktop_project_delivery import run_project_delivery
+        return run_project_delivery(ROOT, prepare_desktop_binary, configure_webdriver_port, skip_build, keep_data)
     if args.manual_native:
         from desktop_manual_acceptance import run_manual_native
         return run_manual_native(ROOT, prepare_desktop_binary, skip_build)
@@ -684,13 +707,17 @@ def main() -> int:
                 "text": "angelbot-ci-smoke-ok: 已收到测试消息。",
                 "expectUserContentIncludes": ["angelbot-ci-smoke: 请确认收到测试消息，只回复文字。"],
             }], ensure_ascii=False)
+        elif suite == "library":
+            skill = Path(env["ANGELBOT_DESKTOP_E2E_DATA_DIR"]) / "skills" / "local" / "weekly" / "SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text("# 周报整理\nDescription: 整理进展和待办。\n\n先列出已经完成的事项。\n", encoding="utf-8")
         else:
             configure_journey(env)
 
         prepare_desktop_binary(npx, env, skip_build)
         configure_webdriver_port(env)
         command = [npx, "wdio", "run", "e2e/wdio.conf.mjs"]
-        if suite == "smoke":
+        if suite != "journey":
             run(command, env)
         else:
             run_journey(command, env, runtime / "angelbot-data")

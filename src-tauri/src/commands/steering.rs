@@ -381,7 +381,44 @@ pub fn interrupt_agent(
     state: tauri::State<'_, crate::AppState>,
     session_id: String,
 ) -> Result<Option<Instruction>, String> {
-    interrupt_agent_impl(&state.steering, session_id)
+    interrupt_foreground(&state, session_id)
+}
+
+pub(crate) fn interrupt_foreground(
+    state: &crate::AppState,
+    session_id: String,
+) -> Result<Option<Instruction>, String> {
+    let result = interrupt_agent_impl(&state.steering, session_id.clone())?;
+    save_control(state, &session_id, Some("stop"))?;
+    Ok(result)
+}
+
+fn save_control(
+    state: &crate::AppState,
+    session: &str,
+    control: Option<&str>,
+) -> Result<(), String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    if super::foreground_history::table_exists(&conn, "task_runs")? {
+        super::foreground_run_store::restart::record_control(&conn, session, control)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn set_foreground_paused(
+    state: &crate::AppState,
+    session_id: String,
+    paused: bool,
+) -> Result<(), String> {
+    save_control(state, &session_id, paused.then_some("pause"))?;
+    state.steering.set_control_state(
+        session_id,
+        if paused {
+            AgentControlState::Paused
+        } else {
+            AgentControlState::Running
+        },
+    )
 }
 
 pub(crate) fn interrupt_agent_impl(
@@ -419,9 +456,7 @@ pub fn pause_agent(
     state: tauri::State<'_, crate::AppState>,
     session_id: String,
 ) -> Result<(), String> {
-    state
-        .steering
-        .set_control_state(session_id, AgentControlState::Paused)
+    set_foreground_paused(&state, session_id, true)
 }
 
 /// Resume the agent for a session
@@ -430,9 +465,7 @@ pub fn resume_agent(
     state: tauri::State<'_, crate::AppState>,
     session_id: String,
 ) -> Result<(), String> {
-    state
-        .steering
-        .set_control_state(session_id, AgentControlState::Running)
+    set_foreground_paused(&state, session_id, false)
 }
 
 /// Get agent control state for a session

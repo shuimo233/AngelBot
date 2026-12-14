@@ -60,6 +60,12 @@ pub struct Message {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub text_attachments: Vec<TextAttachment>,
+    #[serde(
+        default,
+        rename = "citedKnowledgeIds",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub cited_knowledge_ids: Vec<String>,
     #[serde(rename = "createdAt")]
     pub created_at: i64,
     #[serde(skip_serializing_if = "Option::is_none", rename = "parentId")]

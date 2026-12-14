@@ -1,7 +1,56 @@
-import { Fragment, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import type { WorkDirEntry } from '$lib/commands/file';
 
 const PAGE_SIZE = 80;
+
+const rowButton = '.workbench-root-folder, .file-item, .file-tree-more > button';
+
+export function navigateFileTree(event: KeyboardEvent<HTMLDivElement>) {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229) return;
+  const target = event.target;
+  const tree = event.currentTarget.querySelector('.workbench-tree-content:not([hidden]), .workbench-folder-tree > .file-tree');
+  if (!tree) return;
+
+  if (target instanceof HTMLInputElement && event.key === 'ArrowDown') {
+    const first = tree.querySelector<HTMLButtonElement>(rowButton);
+    if (first) { event.preventDefault(); first.focus(); }
+    return;
+  }
+  if (!(target instanceof HTMLButtonElement) || !target.matches(rowButton) || !tree.contains(target)) return;
+  switch (event.key) {
+    case 'ArrowRight': {
+      const expanded = target.getAttribute('aria-expanded');
+      if (expanded === 'false') {
+        target.click();
+      } else if (expanded === 'true') {
+        const folder = target.closest('.file-tree-node, .workbench-tree-content');
+        folder?.querySelector<HTMLButtonElement>(':scope > ul .file-item')?.focus();
+      }
+      break;
+    }
+    case 'ArrowLeft': {
+      if (target.getAttribute('aria-expanded') === 'true') {
+        target.click();
+      } else {
+        const folder = target.closest('ul')?.parentElement;
+        folder?.querySelector<HTMLButtonElement>(':scope > .file-tree-row > .file-item, :scope > .workbench-root-folder')?.focus();
+      }
+      break;
+    }
+    case 'ArrowUp':
+    case 'ArrowDown':
+    case 'Home':
+    case 'End': {
+      const rows = Array.from(tree.querySelectorAll<HTMLButtonElement>(rowButton));
+      const index = rows.indexOf(target);
+      const destinations = { Home: 0, End: rows.length - 1, ArrowUp: index - 1, ArrowDown: index + 1 };
+      rows[destinations[event.key]]?.focus();
+      break;
+    }
+    default: return;
+  }
+  event.preventDefault();
+}
 
 export function pathForChildLevel(path: string | undefined, parentPath = '') {
   if (!path) return undefined;

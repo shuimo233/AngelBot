@@ -21,6 +21,8 @@ const appMocks = vi.hoisted(() => ({
   },
   runDue: vi.fn(),
   workspaces: new Array<Workspace>(),
+  targets: new Array<ChatReplyTarget>(),
+  workspaceOpened: vi.fn(),
   activeWorkspaceId: '',
   openWorkspace: vi.fn(),
   setPage: vi.fn(),
@@ -32,16 +34,19 @@ const appMocks = vi.hoisted(() => ({
 // Keep the real App lifecycle, with deterministic children/stores and no IPC,
 // model, HTTP, local storage or operating-system notification dependencies.
 vi.mock('./components/Sidebar', () => ({
-  Sidebar: () => <aside className="sidebar">{useSettingsStore((state) => state.profile.name)}<button>布局测试入口</button></aside>,
+  Sidebar: ({ onWorkspaceOpened }: { onWorkspaceOpened: (id: string) => void }) => {
+    appMocks.workspaceOpened.mockImplementation(onWorkspaceOpened);
+    return <aside className="sidebar">{useSettingsStore((state) => state.profile.name)}<button>布局测试入口</button></aside>;
+  },
 }));
-vi.mock('./components/ChatArea', () => ({ ChatArea: ({ replyTarget, onOpenDelegation }: { replyTarget?: ChatReplyTarget; onOpenDelegation?: (id: string) => void }) =>
-  <main data-notification-reply={replyTarget?.messageId}><input aria-label="对话草稿" />
+vi.mock('./components/ChatArea', () => ({ ChatArea: ({ replyTarget, unreadReply, onOpenDelegation }: { replyTarget?: ChatReplyTarget; unreadReply?: ChatReplyTarget; onOpenDelegation?: (id: string) => void }) =>
+  <main data-notification-reply={replyTarget?.messageId} data-readable-reply={unreadReply?.messageId}><input aria-label="对话草稿" />
     <button data-delegation-id="fix-export" onClick={() => onOpenDelegation?.('fix-export')}>查看导出改动</button></main>,
 }));
 vi.mock('./lib/chat-reply-notification', () => ({
   listenForChatReplyActivation: appMocks.listenForReply,
   reportVisibleChatSession: appMocks.reportVisibleChat,
-  useUnreadChatReplies: () => ({ targets: [], markRead: vi.fn() }),
+  useUnreadChatReplies: () => ({ targets: appMocks.targets, markRead: vi.fn() }),
   announceDevChatRepliesUpdate: () => {},
 }));
 vi.mock('./components/WorkspaceActivityCapsule', () => ({ WorkspaceActivityCapsule: () => null }));
@@ -84,6 +89,7 @@ describe('App', () => {
     appMocks.reportVisibleChat.mockReset().mockResolvedValue(undefined);
     appMocks.openWorkspace.mockReset();
     appMocks.workspaces = [];
+    appMocks.targets = [];
     appMocks.activeWorkspaceId = '';
     useSessionsStore.setState({ sessions: [], activeSessionId: null, activeSession: null });
     vi.spyOn(window, 'setInterval');
@@ -117,9 +123,83 @@ describe('App', () => {
     expect(screen.getByRole('main')).not.toHaveAttribute('data-notification-reply', 'old-reply');
   });
 
+  it('prioritizes a pending decision only on deliberate navigation, never as a read receipt', () => {
+    appMocks.workspaces = [
+      { id: 'personal', name: '日常', kind: 'personal', createdAt: 1, updatedAt: 1, activeSessionId: 'personal-main' },
+      { id: 'project', name: '文稿', kind: 'project', createdAt: 1, updatedAt: 1, activeSessionId: 'project-main' },
+    ];
+    appMocks.activeWorkspaceId = 'personal';
+    useSessionsStore.setState({ activeSessionId: 'personal-main' });
+    const approval: ChatReplyTarget = { workspaceId: 'project', sessionId: 'project-main', messageId: 'request', kind: 'approval' };
+    const reply = { workspaceId: 'project', sessionId: 'project-main', messageId: 'previous' };
+    appMocks.targets = [{ ...approval, sessionId: 'old' }];
+    const view = render(<App />);
+    const menu = screen.getByRole('button', { name: '打开菜单' });
+    expect(menu).not.toHaveAttribute('data-pending-approval');
+    appMocks.targets = [approval, reply];
+    view.rerender(<App />);
+    expect(menu).toHaveTextContent('待确认');
+    expect(menu).toHaveAccessibleDescription('待确认');
+    expect(menu).not.toHaveAttribute('data-unread-reply');
+    expect(appMocks.openWorkspace).not.toHaveBeenCalled();
+    expect(appMocks.setPage).not.toHaveBeenCalled();
+    expect(screen.getByRole('main')).not.toHaveAttribute('data-notification-reply');
+
+    appMocks.activeWorkspaceId = 'project';
+    act(() => useSessionsStore.setState({ activeSessionId: 'project-main' }));
+    act(() => appMocks.workspaceOpened('project'));
+    expect(screen.getByRole('main')).toHaveAttribute('data-notification-reply', 'request');
+    expect(screen.getByRole('main')).toHaveAttribute('data-readable-reply', 'previous');
+    expect(menu).not.toHaveAttribute('data-pending-approval');
+    appMocks.activeWorkspaceId = 'personal';
+    act(() => useSessionsStore.setState({ activeSessionId: 'personal-main' }));
+    expect(menu).toHaveTextContent('待确认');
+    appMocks.targets = [reply];
+    view.rerender(<App />);
+    expect(menu).not.toHaveAttribute('data-pending-approval');
+    expect(menu).toHaveAccessibleDescription('有新回复');
+    appMocks.activeWorkspaceId = 'project';
+    act(() => useSessionsStore.setState({ activeSessionId: 'project-main' }));
+    act(() => appMocks.workspaceOpened('project'));
+    expect(screen.getByRole('main')).toHaveAttribute('data-notification-reply', 'previous');
+  });
+
+  it('reports reading the conversation again when a narrow menu becomes a wide sidebar', () => {
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    vi.stubGlobal('innerWidth', 800);
+    appMocks.activeWorkspaceId = 'personal';
+    useSessionsStore.setState({ activeSessionId: 'personal-main' });
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: '打开菜单' }));
+    expect(appMocks.reportVisibleChat).toHaveBeenLastCalledWith(null);
+
+    appMocks.reportVisibleChat.mockClear();
+    for (const width of [825, 900, 959, 960, 1050, 1200]) {
+      vi.stubGlobal('innerWidth', width);
+      fireEvent(window, new Event('resize'));
+    }
+    expect(appMocks.reportVisibleChat.mock.calls).toEqual([['personal-main']]);
+    vi.stubGlobal('innerWidth', 800);
+    fireEvent(window, new Event('resize'));
+    expect(appMocks.reportVisibleChat).toHaveBeenLastCalledWith(null);
+  });
+
   afterEach(() => {
     expect(globalThis.fetch).not.toHaveBeenCalled();
     vi.unstubAllGlobals();
+  });
+
+  it('synchronizes the active settings route with shortcuts and the legacy computer-control link', () => {
+    render(<App />);
+    fireEvent.keyDown(document.body, { key: ',', ctrlKey: true });
+    const latest = () => appMocks.settingsModal.mock.calls.at(-1)![0];
+    expect(latest()).toMatchObject({ isOpen: true, initialPage: 'notifications' });
+    act(() => latest().onPageChange('appearance'));
+    expect(latest().initialPage).toBe('appearance');
+    act(() => window.dispatchEvent(new CustomEvent('open-settings', { detail: 'desktop-control' })));
+    expect(latest().initialPage).toBe('desktopControl');
+    fireEvent.keyDown(document.body, { key: ',', ctrlKey: true });
+    expect(latest().initialPage).toBe('notifications');
   });
 
   it('routes connection recovery to the active editor and ordinary model entry to the overview', () => {
@@ -227,7 +307,7 @@ describe('App', () => {
     // links, App's locate handler, and the file reader are production components.
     function ReportReply() {
       const [done, setDone] = useState(false);
-      return done ? <ReplyFileDelivery files={[{ path, readBack: false }]} /> :
+      return done ? <ReplyFileDelivery files={[{ path, receipt: 'written' }]} /> :
         <ToolActionApproval toolName="write_file" arguments={{ path, content }} layout="compact"
           onResolve={(decision) => { if (decision === 'approved') { approve(); setDone(true); } }} />;
     }
@@ -264,10 +344,17 @@ describe('App', () => {
     expect(approve).not.toHaveBeenCalled();
     expect(readSessionFile).not.toHaveBeenCalled();
     fireEvent.click(approveButton);
-    fireEvent.click(reply.getByRole('button', { name: `在工作台中定位 ${path}` }));
+    const deliveredFile = reply.getByRole('button', { name: `在工作台中定位 ${path}` });
+    fireEvent.click(deliveredFile);
     const workbench = within(await screen.findByRole('complementary', { name: '工作侧栏' }));
     await waitFor(() => expect(readReport(workbench)?.textContent).toContain('资料整理已完成'));
     expect(readSessionFile).toHaveBeenCalledWith(sessionId, path);
+    const close = workbench.getByRole('button', { name: '关闭工作侧栏' });
+    close.focus();
+    if (path.endsWith('.md')) fireEvent.keyDown(close, { key: 'Escape' });
+    else fireEvent.click(close);
+    await waitFor(() => expect(deliveredFile).toHaveFocus());
+    expect(screen.queryByRole('complementary', { name: '工作侧栏' })).toBeNull();
     expect(approve).toHaveBeenCalledTimes(1);
   });
 

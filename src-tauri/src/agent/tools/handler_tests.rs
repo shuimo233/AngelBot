@@ -178,8 +178,59 @@ mod tests {
     }
 
     #[test]
+    fn edit_rejects_ambiguous_overlapping_and_stale_excerpts_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.md");
+        for (original, old, reason) in [
+            ("上午待办\n下午待办", "待办", "匹配多处"),
+            ("哈哈哈", "哈哈", "匹配多处"),
+            ("A\nB\nA\r\nB", "A\nB", "匹配多处"),
+            ("手改后", "旧内容", "未找到"),
+            ("保留", "", "不能为空"),
+        ] {
+            std::fs::write(&path, original).unwrap();
+            let result = EditFileHandler::default().execute(
+                &serde_json::json!({"path":"notes.md","old_string":old,"new_string":"改"}),
+                dir.path(),
+            );
+            assert!(
+                !result.success && result.content.contains(reason),
+                "{}",
+                result.content
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+        }
+    }
+
+    #[test]
+    fn edit_preserves_local_line_endings_indentation_and_unrelated_manual_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.md");
+        for (original, old, new, expected) in [
+            (
+                "\u{feff}手改  \r\n\r\n\t甲\r\n\t乙\r\n不动\n",
+                "\t甲\n\t乙",
+                "\t甲\n\t新\r\n\t丙",
+                "\u{feff}手改  \r\n\r\n\t甲\r\n\t新\r\n\t丙\r\n不动\n",
+            ),
+            ("A\r\n待办", "待办", "完成\n下一项", "A\r\n完成\r\n下一项"),
+            ("A\nB\n", "A\r\nB", "C\r\nD", "C\nD\n"),
+            ("保留\r\n删\r\n尾", "\n删\n", "\n", "保留\r\n尾"),
+            ("上午待办\n下午待办", "上午待办\n", "", "下午待办"),
+        ] {
+            std::fs::write(&path, original).unwrap();
+            let result = EditFileHandler::default().execute(
+                &serde_json::json!({"path":"notes.md","old_string":old,"new_string":new}),
+                dir.path(),
+            );
+            assert!(result.success, "{}", result.content);
+            assert_eq!(std::fs::read(&path).unwrap(), expected.as_bytes());
+        }
+    }
+
+    #[test]
     fn test_write_file_handler_invalid_args() {
-        let h = WriteFileHandler;
+        let h = WriteFileHandler::default();
         let result = h.execute(&serde_json::json!({"bad": "args"}), Path::new("."));
         assert!(!result.success);
     }
@@ -197,7 +248,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let h = WriteFileHandler;
+        let h = WriteFileHandler::default();
         let result = h.execute(
             &serde_json::json!({"path": "real.txt", "content": "hi"}),
             &dir,

@@ -2,17 +2,10 @@
 //!
 //! Provides Tauri commands to subscribe to agent events and manage event channels.
 
-use crate::agent::event::{AgentEvent, EventChannel};
+use crate::agent::event::{AgentEvent, EventChannel, EventCursor, EventPage};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
-
-/// Response from get_agent_events
-#[derive(Debug, Serialize, Deserialize)]
-pub struct AgentEventsResponse {
-    pub events: Vec<AgentEvent>,
-    pub count: usize,
-}
 
 /// Immutable lifecycle record for one durable Agent run.
 #[derive(Debug, Serialize, Deserialize)]
@@ -75,31 +68,34 @@ pub fn get_agent_run_events(
     get_agent_run_events_impl(&state, &session_id, &run_id, after_sequence)
 }
 
-/// Get all events from the dev event store for a session. The
-/// frontend polls this on the `channelId = "session-<id>"` form to
-/// recover events that arrived while no `TauriEventEmitter` listener
-/// was attached. This is the only agent-event command the frontend
-/// actually invokes; the `create_event_channel`,
-/// `subscribe_agent_events`, and `clear_agent_events` shims were
-/// removed as dead surface area (#101).
+pub(crate) fn get_agent_events_impl(
+    state: &crate::AppState,
+    channel_id: &str,
+    after: Option<&EventCursor>,
+    tail_only: bool,
+) -> Result<EventPage, String> {
+    let session_id = channel_id.strip_prefix("session-").unwrap_or(channel_id);
+    let store = state
+        .dev_event_store
+        .as_ref()
+        .ok_or("Event stream unavailable")?;
+    store.page(session_id, after, tail_only)
+}
+
+/// Without a cursor, existing clients can still request the entire retained window.
 #[tauri::command]
 pub fn get_agent_events(
     state: tauri::State<'_, crate::AppState>,
     channel_id: String,
-) -> Result<AgentEventsResponse, String> {
-    let session_id = channel_id.strip_prefix("session-").unwrap_or(&channel_id);
-    Ok(AgentEventsResponse {
-        events: state
-            .dev_event_store
-            .as_ref()
-            .map(|store| store.events_for(session_id))
-            .unwrap_or_default(),
-        count: state
-            .dev_event_store
-            .as_ref()
-            .map(|store| store.events_for(session_id).len())
-            .unwrap_or_default(),
-    })
+    after: Option<EventCursor>,
+    tail_only: Option<bool>,
+) -> Result<EventPage, String> {
+    get_agent_events_impl(
+        &state,
+        &channel_id,
+        after.as_ref(),
+        tail_only.unwrap_or(false),
+    )
 }
 
 /// Emit an agent event to the frontend

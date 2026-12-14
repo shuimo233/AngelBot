@@ -1,0 +1,44 @@
+.ui-dialog-overlay.image-viewer-overlay { background: color-mix(in srgb, var(--ui-overlay) 82%, var(--ui-text)); }
+.ui-dialog.image-viewer {
+  display: flex;
+  flex-direction: column;
+  width: min(1280px, 98%);
+  max-height: calc(100dvh - 40px);
+  padding: 0;
+  overflow: hidden;
+}
+.image-viewer .ui-dialog-header,
+.image-viewer-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--ui-space-1);
+}
+.image-viewer .ui-dialog-header { padding: 8px 10px 8px 16px; }
+.image-viewer .ui-dialog-title {
+  flex: 1;
+  margin: 0;
+  min-width: 0;
+  font-size: 1em;
+}
+.image-viewer .ui-dialog-title span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.image-viewer-count { font-variant-numeric: tabular-nums; font-size: 13px; color: var(--color-text-secondary); }
+.image-viewer-actions svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.55; stroke-linecap: round; stroke-linejoin: round; }
+.image-viewer-stage {
+  display: flex;
+  overflow: auto;
+  min-height: 0;
+  background: var(--ui-subtle);
+  overscroll-behavior: contain;
+}
+.image-viewer-stage:focus-visible { outline: 2px solid var(--color-accent-border); outline-offset: -2px; }
+.image-viewer-stage img {
+  margin: auto;
+  flex: none;
+  max-width: 100%;
+  max-height: calc(100dvh - 102px);
+  width: auto;
+  height: auto;
+  object-fit: contain;
+}
+.image-viewer-stage[data-original="true"] img { max-width: none; max-height: none; }
+.image-viewer-stage [role="status"] { margin: auto; padding: 56px 16px; }

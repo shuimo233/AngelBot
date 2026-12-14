@@ -112,6 +112,7 @@ pub fn delete_embedding(conn: &Connection, rowid: i64) -> Result<(), String> {
 }
 
 /// Get the number of vectors currently stored.
+#[cfg(test)]
 pub fn vector_count(conn: &Connection) -> Result<usize, String> {
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM memory_vectors", [], |r| r.get(0))
@@ -120,6 +121,7 @@ pub fn vector_count(conn: &Connection) -> Result<usize, String> {
 }
 
 /// Ensure the memory_vector_map table exists for ID mapping.
+#[cfg(test)]
 pub fn ensure_rowid_mapping(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS memory_vector_map (

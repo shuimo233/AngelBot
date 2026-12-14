@@ -106,6 +106,9 @@ describe('App theme synchronization', () => {
     expect(document.documentElement.style.getPropertyValue('--ui-chat-font-family')).toBe('"KaiTi", var(--ui-font-sans)');
     expect(useAppearanceStore.getState().bgImage).toBe('data:image/png;base64,example');
     expect(document.documentElement.style.getPropertyValue('--bg-opacity')).toBe('0.4');
+    const backdrop = document.querySelector('.app-shell > .app-backdrop');
+    expect(backdrop).toHaveAttribute('src', 'data:image/png;base64,example');
+    expect(backdrop).toHaveAttribute('aria-hidden', 'true');
     expect(document.documentElement).toHaveAttribute('data-reduced-motion');
   });
 });

@@ -47,6 +47,28 @@ describe('NotificationsSettings', () => {
     });
   });
 
+  it('keeps quiet results opt-in, independent of reminders, and remembers the filter while task alerts are off', async () => {
+    const user = userEvent.setup();
+    const view = render(<NotificationsSettings />);
+    await waitFor(() => expect(screen.getByLabelText('只提醒异常')).toBeEnabled());
+    expect(screen.getByLabelText('只提醒异常')).not.toBeChecked();
+    await user.click(screen.getByLabelText('只提醒异常'));
+    const saved = { chat_reply: true, reminder: true, task_complete: true, task_issues_only: true, file_change: false, system: true };
+    expect(saveNotificationSettings).toHaveBeenLastCalledWith(saved);
+    expect(screen.getByLabelText('只提醒异常')).toBeChecked();
+    await user.click(screen.getByLabelText('任务结果'));
+    expect(screen.queryByLabelText('只提醒异常')).toBeNull();
+    expect(saveNotificationSettings).toHaveBeenLastCalledWith({ ...saved, task_complete: false });
+    expect(screen.getByLabelText('定时任务提醒')).toBeChecked();
+    view.unmount();
+    vi.mocked(getNotificationSettings).mockResolvedValueOnce({ ...saved, task_complete: false });
+    render(<NotificationsSettings />);
+    await waitFor(() => expect(screen.getByLabelText('任务结果')).not.toBeChecked());
+    await user.click(screen.getByLabelText('任务结果'));
+    expect(screen.getByLabelText('只提醒异常')).toBeChecked();
+    expect(saveNotificationSettings).toHaveBeenLastCalledWith(saved);
+  });
+
   it('blocks default writes while reading and offers a safe retry after a failed read', async () => {
     let rejectRead!: (reason: Error) => void;
     vi.mocked(getNotificationSettings).mockReturnValueOnce(new Promise((_resolve, reject) => { rejectRead = reject; }));

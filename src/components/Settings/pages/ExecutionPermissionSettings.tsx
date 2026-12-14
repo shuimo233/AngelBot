@@ -16,12 +16,12 @@ export function ExecutionPermissionSettings() {
   const savePermission = useExecutionPermissionStore((state) => state.save);
 
   useEffect(() => {
-    void loadPermission();
+    void loadPermission(true);
   }, [loadPermission]);
 
   return (
     <div className="settings-page-content">
-      <SettingsSection title="全局执行方式" description="适用于所有工作区，各自授权照常生效。">
+      <SettingsSection title="默认执行权限" description="只用于跟随默认的会话。单独设置的会话不受影响。">
         {permission === null ? <div className="permission-inline-state" aria-live="polite">
           <p>{loading ? '正在读取当前执行权限…' : '当前执行权限不可用，请重试。'}</p>
           {!loading && <Button size="small" onClick={() => void loadPermission()}>重试读取</Button>}

@@ -21,6 +21,39 @@ pub(crate) struct PersistedTurnOutcome {
     pub private_diagnostic: Option<String>,
 }
 
+pub(crate) fn project_steps(
+    steps: &[crate::agent::AgentStep],
+) -> (Vec<ToolCallInfo>, Vec<ToolResultInfo>) {
+    let tool_calls = steps
+        .iter()
+        .map(|step| ToolCallInfo {
+            id: step.call_id.clone(),
+            name: step.tool_name.clone(),
+            arguments: step.arguments.to_string(),
+        })
+        .collect::<Vec<_>>();
+    let tool_results = steps
+        .iter()
+        .map(|step| {
+            let pending = ToolResult::confirmation_status_from_output(step.success, &step.output)
+                == Some("pending");
+            ToolResultInfo {
+                call_id: step.call_id.clone(),
+                tool_name: step.tool_name.clone(),
+                success: step.success,
+                output: step.output.clone(),
+                error: (!step.success).then(|| step.output.clone()),
+                confirmation_required: step.confirmation_required || pending,
+                confirmation_status: step
+                    .confirmation_status
+                    .clone()
+                    .or_else(|| pending.then(|| "pending".to_string())),
+            }
+        })
+        .collect::<Vec<_>>();
+    (tool_calls, tool_results)
+}
+
 pub(crate) fn project_agent_response(
     goal: &str,
     response: AgentResponse,
@@ -38,34 +71,7 @@ pub(crate) fn project_agent_response(
         }),
         AgentResponse::TextWithToolCalls { text, steps }
         | AgentResponse::Paused { text, steps } => {
-            let tool_calls = steps
-                .iter()
-                .map(|step| ToolCallInfo {
-                    id: step.call_id.clone(),
-                    name: step.tool_name.clone(),
-                    arguments: step.arguments.to_string(),
-                })
-                .collect::<Vec<_>>();
-            let tool_results = steps
-                .iter()
-                .map(|step| {
-                    let pending =
-                        ToolResult::confirmation_status_from_output(step.success, &step.output)
-                            == Some("pending");
-                    ToolResultInfo {
-                        call_id: step.call_id.clone(),
-                        tool_name: step.tool_name.clone(),
-                        success: step.success,
-                        output: step.output.clone(),
-                        error: (!step.success).then(|| step.output.clone()),
-                        confirmation_required: step.confirmation_required || pending,
-                        confirmation_status: step
-                            .confirmation_status
-                            .clone()
-                            .or_else(|| pending.then(|| "pending".to_string())),
-                    }
-                })
-                .collect::<Vec<_>>();
+            let (tool_calls, tool_results) = project_steps(&steps);
             Ok(PersistedTurnOutcome {
                 content: text,
                 goal: goal.to_string(),

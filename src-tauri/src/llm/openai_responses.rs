@@ -312,7 +312,7 @@ impl OpenAiResponsesProvider {
                 .credentials
                 .bearer_token()
                 .await
-                .map_err(super::auth::credential_notice)?;
+                .map_err(|failure| super::auth::credential_notice(failure, self.auth_mode))?;
             if token.trim().is_empty() {
                 return Err(
                     LlmFailure::from("Responses 缺少有效登录凭据；本次请求未发送。")

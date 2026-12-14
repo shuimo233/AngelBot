@@ -41,7 +41,7 @@ def desktop_runtime_directory(prefix: str, keep_data: bool = False) -> Iterator[
     owned_path = runtime.resolve()
 
     def cleanup() -> None:
-        # WebView2 can release its profile lock shortly after the app exits.
+        # WebView2 may release a lock or finish writing a profile file just after exit.
         deadline = time.monotonic() + 5
         while True:
             try:
@@ -49,8 +49,8 @@ def desktop_runtime_directory(prefix: str, keep_data: bool = False) -> Iterator[
                     raise OSError("Owned desktop runtime path changed before cleanup.")
                 directory.cleanup()
                 return
-            except PermissionError as error:
-                if getattr(error, "winerror", None) != 32:
+            except OSError as error:
+                if getattr(error, "winerror", None) not in (32, 145):
                     raise
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:

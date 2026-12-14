@@ -1,5 +1,4 @@
 //! MCP server commands — includes CRUD, connection testing, and process management
-use crate::llm::DEEPSEEK_DEFAULT_MODEL;
 use crate::mcp_client::{McpProcessManager, McpServerStatus, McpTool};
 use crate::mcp_credentials::{self, KeyringMcpCredentialStore, McpEnvVar};
 use crate::AppState;
@@ -29,6 +28,14 @@ pub struct McpServer {
     pub catalog_ready: bool,
     #[serde(rename = "catalogError", default)]
     pub catalog_error: Option<String>,
+    #[serde(rename = "catalogTools", default, skip_deserializing)]
+    pub catalog_tools: Vec<CatalogToolSummary>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CatalogToolSummary {
+    name: String,
+    description: String,
 }
 
 #[derive(Serialize)]
@@ -313,6 +320,7 @@ pub fn get_mcp_servers(
                     enabled_workspace_ids: Vec::new(),
                     catalog_ready: false,
                     catalog_error: None,
+                    catalog_tools: Vec::new(),
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -323,7 +331,17 @@ pub fn get_mcp_servers(
         let store = KeyringMcpCredentialStore::new(&app);
         for server in &mut servers {
             match super::mcp_catalog::load(&conn, &server.id) {
-                Ok(catalog) => server.catalog_ready = catalog.is_some(),
+                Ok(Some(catalog)) => {
+                    server.catalog_ready = true;
+                    server.catalog_tools = catalog
+                        .into_iter()
+                        .map(|tool| CatalogToolSummary {
+                            name: tool.name,
+                            description: tool.description,
+                        })
+                        .collect();
+                }
+                Ok(None) => {}
                 Err(error) => server.catalog_error = Some(error),
             }
             server.enabled_workspace_ids = enabled_workspace_ids_for_server(&conn, &server.id)?;
@@ -815,94 +833,26 @@ mod tests {
 
 #[tauri::command]
 pub fn get_env_config() -> Result<Option<EnvProviderInfo>, String> {
-    let providers = vec![
-        (
-            "OPENAI_API_KEY",
-            "openai",
-            "https://api.openai.com/v1",
-            "gpt-4o",
-            false,
-            "$$$",
-        ),
-        (
-            "ANTHROPIC_API_KEY",
-            "anthropic",
-            "https://api.anthropic.com",
-            "claude-sonnet-4-20250514",
-            false,
-            "$$$",
-        ),
-        (
-            "GEMINI_API_KEY",
-            "google",
-            "https://generativelanguage.googleapis.com/v1beta",
-            "gemini-2.0-flash-exp",
-            false,
-            "$$$",
-        ),
-        (
-            "DEEPSEEK_API_KEY",
-            "deepseek",
-            "https://api.deepseek.com",
-            DEEPSEEK_DEFAULT_MODEL,
-            false,
-            "$$$",
-        ),
-        (
-            "GROQ_API_KEY",
-            "groq",
-            "https://api.groq.com/openai/v1",
-            "llama-3.3-70b-versatile",
-            false,
-            "$$$",
-        ),
-        ("AZURE_OPENAI_KEY", "azure", "", "gpt-4o", false, "$$"),
-        (
-            "MISTRAL_API_KEY",
-            "mistral",
-            "https://api.mistral.ai/v1",
-            "mistral-large-latest",
-            false,
-            "$$",
-        ),
-        (
-            "TOGETHER_API_KEY",
-            "together",
-            "https://api.together.xyz/v1",
-            "meta-llama/Llama-3.3-70B-Instruct-Turbo",
-            false,
-            "$$",
-        ),
-        (
-            "XAI_API_KEY",
-            "xai",
-            "https://api.x.ai/v1",
-            "grok-2",
-            false,
-            "$$$",
-        ),
-        (
-            "OPENROUTER_API_KEY",
-            "openrouter",
-            "https://openrouter.ai/api/v1",
-            "openai/gpt-4o",
-            false,
-            "$$$",
-        ),
-    ];
-
-    for (env_key, provider, base_url, default_model, is_local, cost_tier) in providers {
-        if let Ok(api_key) = env::var(env_key) {
-            if !api_key.is_empty() {
-                return Ok(Some(EnvProviderInfo {
-                    provider: provider.to_string(),
-                    model: default_model.to_string(),
-                    base_url: base_url.to_string(),
-                    has_api_key: true,
-                    is_local,
-                    cost_tier: cost_tier.to_string(),
-                }));
-            }
+    if cfg!(any(feature = "desktop-e2e", feature = "desktop-trial")) {
+        return Ok(None);
+    }
+    for preset in crate::llm::provider_presets::REMOTE {
+        if env::var(preset.key).is_ok_and(|value| !value.trim().is_empty()) {
+            let cost_tier = match preset.id {
+                "azure" | "mistral" | "together" => "$$",
+                "openai" | "anthropic" | "google" | "deepseek" | "groq" | "xai" | "openrouter" => {
+                    "$$$"
+                }
+                _ => "",
+            };
+            return Ok(Some(EnvProviderInfo {
+                provider: preset.id.to_owned(),
+                model: preset.model.to_owned(),
+                base_url: preset.url.to_owned(),
+                has_api_key: true,
+                is_local: false,
+                cost_tier: cost_tier.to_owned(),
+            }));
         }
     }
 

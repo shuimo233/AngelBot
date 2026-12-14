@@ -7,27 +7,11 @@ import { useSettingsStore } from '$stores/settings';
 import { defaultTraits } from '$lib/presets';
 import { exportTavernCard } from '$lib/tavern-card';
 import { draftPersonalityCard, previewPersonalityCard } from '$lib/commands/settings';
-import {
-  acceptEvolutionProposal,
-  dismissLearnedPreference,
-  getEvolutionProposals,
-  getMemories,
-  getLearnedPreferences,
-  initializeMemoryControls,
-  rejectEvolutionProposal,
-  saveMemoryControls,
-} from '$lib/commands/memory';
+import { getEvolutionProposals, getLearnedPreferences } from '$lib/commands/memory';
 
 vi.mock('$lib/commands/memory', () => ({
-  acceptEvolutionProposal: vi.fn(),
   getEvolutionProposals: vi.fn(),
-  getMemories: vi.fn(),
   getLearnedPreferences: vi.fn(),
-  dismissLearnedPreference: vi.fn(),
-  initializeMemoryControls: vi.fn(),
-  rejectEvolutionProposal: vi.fn(),
-  saveMemoryControls: vi.fn(),
-  setMemoryPermanent: vi.fn(),
 }));
 
 vi.mock('$lib/commands/settings', async importOriginal => ({
@@ -69,11 +53,6 @@ describe('PersonalitySettings', () => {
     localStorage.clear();
     useSettingsStore.getState().loadProfile();
     usePreferencesStore.setState({ preferences: defaultPreferences });
-    vi.mocked(initializeMemoryControls).mockImplementation(async (legacy) => legacy);
-    vi.mocked(saveMemoryControls).mockImplementation(async (update) => {
-      const { habits, evolutionEnabled } = usePreferencesStore.getState().preferences;
-      return { useLongTermMemory: habits.useLongTermMemory ?? true, evolutionEnabled, ...update };
-    });
     useSettingsStore.setState({
       profile: {
         name: 'AngelBot',
@@ -88,53 +67,6 @@ describe('PersonalitySettings', () => {
         speechBubble: 'default',
       },
     });
-    vi.mocked(getMemories).mockResolvedValue([]);
-    vi.mocked(getLearnedPreferences).mockResolvedValue([]);
-    vi.mocked(dismissLearnedPreference).mockResolvedValue(undefined);
-    vi.mocked(getEvolutionProposals).mockResolvedValue([
-      {
-        id: 'proposal-1',
-        proposalType: 'memory',
-        sessionId: null,
-        category: 'preference',
-        content: '用户喜欢 Rust',
-        importance: 8,
-        preferencesJson: null,
-        summary: '学到用户喜欢 Rust',
-        source: 'manual_evolution_review',
-        status: 'pending',
-        createdAt: 1,
-        reviewedAt: null,
-      },
-    ]);
-    vi.mocked(acceptEvolutionProposal).mockResolvedValue({
-      id: 'proposal-1',
-      proposalType: 'memory',
-      sessionId: null,
-      category: 'preference',
-      content: '用户喜欢 Rust',
-      importance: 8,
-      preferencesJson: null,
-      summary: '学到用户喜欢 Rust',
-      source: 'manual_evolution_review',
-      status: 'accepted',
-      createdAt: 1,
-      reviewedAt: 2,
-    });
-    vi.mocked(rejectEvolutionProposal).mockResolvedValue({
-      id: 'proposal-1',
-      proposalType: 'memory',
-      sessionId: null,
-      category: 'preference',
-      content: '用户喜欢 Rust',
-      importance: 8,
-      preferencesJson: null,
-      summary: '学到用户喜欢 Rust',
-      source: 'manual_evolution_review',
-      status: 'rejected',
-      createdAt: 1,
-      reviewedAt: 2,
-    });
   });
 
   it('opens the current card first and preserves edits from all tabs across saving and reopening', async () => {
@@ -144,7 +76,8 @@ describe('PersonalitySettings', () => {
       traits: { ...defaultTraits, humor: 4 }, characterCard,
     });
     usePreferencesStore.setState({ preferences: { ...defaultPreferences, habits: { ...defaultPreferences.habits, useLongTermMemory: false } } });
-    const { unmount } = render(<PersonalitySettings />);
+    const onNavigateMemory = vi.fn();
+    const { unmount } = render(<PersonalitySettings onNavigateMemory={onNavigateMemory} />);
 
     const everyday = screen.getByRole('tabpanel', { name: '基础人格' });
     expect(within(everyday).getByRole('heading', { name: '当前人物卡' })).toBeVisible();
@@ -158,8 +91,11 @@ describe('PersonalitySettings', () => {
 
     expect(within(everyday).queryByLabelText('相处习惯')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '试写人物卡' })).not.toBeInTheDocument();
-    await user.click(within(everyday).getByRole('button', { name: '管理学习偏好' }));
-    expect(screen.getByRole('tabpanel', { name: '自主学习' })).toBeVisible();
+    const learn = within(everyday).getByRole('button', { name: '记忆与学习' });
+    expect(learn).toHaveAccessibleDescription('偏好学习已暂停');
+    await user.click(learn);
+    expect(onNavigateMemory).toHaveBeenCalledTimes(1);
+    expect(getEvolutionProposals).not.toHaveBeenCalled();
     await user.click(screen.getByRole('tab', { name: '人物卡' }));
     await user.clear(screen.getByLabelText('相处习惯'));
     await user.type(screen.getByLabelText('相处习惯'), '自然一点，先说结论');
@@ -180,8 +116,8 @@ describe('PersonalitySettings', () => {
     const humor = screen.getByRole('slider', { name: '幽默感' });
     expect(humor).toHaveValue('4');
     fireEvent.change(humor, { target: { value: '2' } });
-    await user.click(screen.getByRole('tab', { name: '自主学习' }));
-    expect(screen.getByRole('checkbox', { name: '启用偏好学习' })).toBeVisible();
+    await user.click(screen.getByRole('tab', { name: '基础人格' }));
+    expect(screen.queryByRole('tab', { name: '自主学习' })).not.toBeInTheDocument();
     await user.click(screen.getByRole('tab', { name: '人物卡' }));
     expect(screen.getByLabelText('相处习惯')).toHaveValue('自然一点，先说结论');
     expect(screen.queryByRole('button', { name: '保存所有设置' })).not.toBeInTheDocument();
@@ -207,16 +143,16 @@ describe('PersonalitySettings', () => {
     const tabs = within(screen.getByRole('tablist', { name: '性格设置分类' }));
     const daily = tabs.getByRole('tab', { name: '基础人格' });
     const card = tabs.getByRole('tab', { name: '人物卡' });
-    const learning = tabs.getByRole('tab', { name: '自主学习' });
+    expect(tabs.getAllByRole('tab')).toHaveLength(2);
     expect(daily).toHaveAttribute('tabindex', '0');
     expect(card).toHaveAttribute('tabindex', '-1');
     await user.tab();
     expect(daily).toHaveFocus();
     settingsBody.scrollTop = 340;
     await user.keyboard('{ArrowLeft}');
-    expect(learning).toHaveFocus();
+    expect(card).toHaveFocus();
     expect(settingsBody.scrollTop).toBe(0);
-    expect(learning).toHaveAttribute('aria-selected', 'true');
+    expect(card).toHaveAttribute('aria-selected', 'true');
     await user.keyboard('{Home}{ArrowRight}');
     expect(card).toHaveFocus();
     const panel = screen.getByRole('tabpanel', { name: '人物卡' });
@@ -224,8 +160,10 @@ describe('PersonalitySettings', () => {
     await user.tab();
     expect(panel).toHaveFocus();
     await user.tab({ shift: true });
+    await user.keyboard('{Home}');
+    expect(daily).toHaveFocus();
     await user.keyboard('{End}');
-    expect(learning).toHaveFocus();
+    expect(card).toHaveFocus();
     expect(screen.queryByRole('tabpanel', { name: '基础人格' })).not.toBeInTheDocument();
   });
 
@@ -524,89 +462,5 @@ describe('PersonalitySettings', () => {
     } finally {
       click.mockRestore();
     }
-  });
-
-  it('shows pending proposals and accepts edited memory proposals', async () => {
-    render(<PersonalitySettings />);
-
-    await userEvent.click(screen.getByRole('tab', { name: '自主学习' }));
-
-    expect(screen.getByText(/使用当前模型额度/)).toBeInTheDocument();
-    expect(screen.queryByText('当前设定的偏好')).not.toBeInTheDocument();
-    expect(screen.queryByText('我学到的关于你')).not.toBeInTheDocument();
-    expect(await screen.findByText('待确认的建议')).toBeInTheDocument();
-    const contentInput = await screen.findByDisplayValue('用户喜欢 Rust');
-    await userEvent.clear(contentInput);
-    expect(screen.getByRole('button', { name: '加入长期记忆' })).toBeDisabled();
-    await userEvent.type(contentInput, '用户非常喜欢 Rust');
-    await userEvent.click(screen.getByLabelText('永久保留'));
-    await userEvent.click(screen.getByRole('button', { name: '加入长期记忆' }));
-
-    await waitFor(() => {
-      expect(acceptEvolutionProposal).toHaveBeenCalledWith({
-        id: 'proposal-1',
-        content: '用户非常喜欢 Rust',
-        importance: 8,
-        permanent: true,
-      });
-    });
-  });
-
-  it('keeps learning status aligned with both switches without changing the saved choice or hiding owner controls', async () => {
-    const user = userEvent.setup();
-    const habit = { id: 'ready-habit', content: '喜欢先说结论', ready: true, updatedAt: 1 };
-    vi.mocked(getLearnedPreferences).mockResolvedValue([
-      habit,
-      { id: 'pending-habit', content: '喜欢简短问候', ready: false, updatedAt: 2 },
-    ]);
-    vi.mocked(getEvolutionProposals).mockResolvedValue([]);
-    render(<PersonalitySettings />);
-    await user.click(screen.getByRole('tab', { name: '自主学习' }));
-    expect(await screen.findByText('可作为回应参考')).toBeInTheDocument();
-    expect(screen.getByText('还在了解')).toBeInTheDocument();
-
-    const setMemory = (enabled: boolean) => act(() => usePreferencesStore.setState((state) => ({
-      preferences: { ...state.preferences, habits: { ...state.preferences.habits, useLongTermMemory: enabled } },
-    })));
-    const learning = screen.getByRole('checkbox', { name: '启用偏好学习' });
-    setMemory(false);
-    expect(learning).toBeChecked();
-    expect(learning).toBeEnabled();
-    expect(screen.getByText(/长期记忆已关闭，偏好学习暂停/)).toBeInTheDocument();
-    expect(screen.getAllByText('已暂停沿用')).toHaveLength(2);
-    expect(screen.queryByText('可作为回应参考')).not.toBeInTheDocument();
-
-    await user.click(learning);
-    await waitFor(() => expect(learning).not.toBeChecked());
-    expect(saveMemoryControls).toHaveBeenLastCalledWith({ evolutionEnabled: false });
-    expect(screen.getByText(/偏好学习已关闭/)).toBeInTheDocument();
-    setMemory(true);
-    expect(learning).not.toBeChecked();
-    expect(screen.getAllByText('已暂停沿用')).toHaveLength(2);
-    await user.click(learning);
-    expect(await screen.findByText('可作为回应参考')).toBeInTheDocument();
-    expect(saveMemoryControls).toHaveBeenLastCalledWith({ evolutionEnabled: true });
-    expect(screen.getByText('还在了解')).toBeInTheDocument();
-    expect(screen.getByText(/使用当前模型额度/)).toBeInTheDocument();
-    expect(getLearnedPreferences).toHaveBeenCalledTimes(1);
-
-    setMemory(false);
-    await user.click(screen.getByRole('button', { name: `不再沿用：${habit.content}` }));
-    await waitFor(() => expect(dismissLearnedPreference).toHaveBeenCalledWith(habit.id));
-    expect(screen.queryByText(habit.content)).not.toBeInTheDocument();
-    expect(screen.getByText('喜欢简短问候')).toBeInTheDocument();
-    expect(screen.getByText('已暂停沿用')).toBeInTheDocument();
-  });
-
-  it('rejects pending proposals', async () => {
-    render(<PersonalitySettings />);
-
-    await userEvent.click(screen.getByRole('tab', { name: '自主学习' }));
-    await screen.findByDisplayValue('用户喜欢 Rust');
-    await userEvent.click(screen.getByRole('button', { name: '忽略' }));
-
-    await waitFor(() => {
-      expect(rejectEvolutionProposal).toHaveBeenCalledWith('proposal-1');
-    });
   });
 });

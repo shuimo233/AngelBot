@@ -1,0 +1,26 @@
+.general-shortcuts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: var(--ui-space-2) var(--ui-space-7);
+  margin: 0;
+  padding-inline: var(--ui-space-4);
+  color: var(--ui-text-secondary);
+  font-size: var(--ui-size-sm);
+}
+
+.general-shortcuts > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--ui-space-3);
+}
+
+.general-shortcuts dd {
+  margin: 0;
+  white-space: nowrap;
+}
+
+.general-shortcuts kbd {
+  color: var(--color-text);
+  font-size: var(--ui-size-sm);
+}

@@ -11,6 +11,7 @@ export interface DialogProps extends Omit<HTMLAttributes<HTMLDivElement>, 'title
   initialFocusSelector?: string;
   overlayClassName?: string;
   titleClassName?: string;
+  headerActions?: ReactNode;
 }
 
 export function Dialog({
@@ -21,6 +22,7 @@ export function Dialog({
   initialFocusSelector,
   overlayClassName = '',
   titleClassName = '',
+  headerActions,
   className = '',
   children,
   ...props
@@ -36,6 +38,8 @@ export function Dialog({
   });
 
   if (!open) return null;
+
+  const heading = <h3 className={`ui-dialog-title ${titleClassName}`.trim()} id={titleId}>{title}</h3>;
 
   return createPortal(
     <div
@@ -54,7 +58,7 @@ export function Dialog({
         aria-labelledby={titleId}
         tabIndex={-1}
       >
-        <h3 className={`ui-dialog-title ${titleClassName}`.trim()} id={titleId}>{title}</h3>
+        {headerActions ? <header className="ui-dialog-header">{heading}{headerActions}</header> : heading}
         {children}
       </div>
     </div>,

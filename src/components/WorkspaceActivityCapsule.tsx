@@ -3,8 +3,10 @@ import { dismissWorkspaceTaskReminders, type WorkspaceActivityItem } from '$lib/
 import { useMessagesStore } from '$stores/messages';
 import { useWorkspacesStore } from '$stores/workspaces';
 import { useWorkspaceActivityStore } from '$stores/workspaceActivity';
+import { Button } from '../ui';
 import { CompletedFileTask, latestCompletedFileTask } from './CompletedFileTask';
 import { latestResultToReview } from './ChatArea/pendingResultReview';
+import { latestConversationMessage, savedMainActivity } from './ChatArea/mainTaskActivity';
 
 export function WorkspaceActivityCapsule({
   mode = 'capsule',
@@ -14,6 +16,7 @@ export function WorkspaceActivityCapsule({
   workbenchOpen = false,
   onOpenTasks,
   onOpenDelegation,
+  onOpenFiles,
 }: {
   mode?: 'capsule' | 'panel';
   onReturnToConversation?: () => void;
@@ -22,10 +25,13 @@ export function WorkspaceActivityCapsule({
   workbenchOpen?: boolean;
   onOpenTasks?: () => void;
   onOpenDelegation?: (id: string) => void;
+  onOpenFiles?: () => void;
 }) {
   const workspaceId = useWorkspacesStore((state) => state.activeWorkspaceId);
-  const sessionId = useWorkspacesStore((state) => state.workspaces.find((item) => item.id === workspaceId)?.activeSessionId);
+  const workspace = useWorkspacesStore((state) => state.workspaces.find((item) => item.id === workspaceId));
+  const sessionId = workspace?.activeSessionId;
   const messages = useMessagesStore((state) => mode === 'panel' ? state.messages : null);
+  const liveTurn = useMessagesStore((state) => mode === 'panel' && state.liveTurn?.sessionId === sessionId ? state.liveTurn : null);
   const completedFileTask = useMemo(
     () => messages && sessionId ? latestCompletedFileTask(messages, sessionId) : null,
     [messages, sessionId],
@@ -42,7 +48,7 @@ export function WorkspaceActivityCapsule({
   const error = useWorkspaceActivityStore((state) => state.error);
   const visibleError = scopeMatches ? error : null;
   const [dismissing, setDismissing] = useState(false);
-  const [dismissError, setDismissError] = useState<{ workspaceId: string; text: string } | null>(null);
+  const [dismissError, setDismissError] = useState<{ sessionId: string; text: string } | null>(null);
 
   useEffect(() => {
     if (workspaceId && sessionId) return observe(workspaceId, sessionId);
@@ -72,7 +78,7 @@ export function WorkspaceActivityCapsule({
       await dismissWorkspaceTaskReminders(workspaceId, sessionId, retryReminderIds);
       await refresh(workspaceId);
     } catch (reason) {
-      setDismissError({ workspaceId, text: reason instanceof Error ? reason.message
+      setDismissError({ sessionId, text: reason instanceof Error ? reason.message
         : typeof reason === 'string' ? reason : '无法关闭任务提醒，请重试。' });
     } finally {
       setDismissing(false);
@@ -108,11 +114,11 @@ export function WorkspaceActivityCapsule({
   if (mode === 'capsule' && unsettledWork.length === 0 && pending === 0 && !visibleError) return null;
 
   const label = pending > 0
-    ? `AngelBot 有 ${pending} 项需要和你确认`
-    : active > 0 ? `AngelBot 正在处理 ${active} 项工作`
-      : blocked > 0 ? `AngelBot 有 ${blocked} 项工作需要继续处理`
-        : unknown > 0 ? `AngelBot 有 ${unknown} 项工作状态未确认`
-          : `AngelBot 有 ${attentionCount} 项工作需要继续处理`;
+    ? `${pending} 项待你确认`
+    : active > 0 ? `正在处理 ${active} 项任务`
+      : blocked > 0 ? `${blocked} 项待处理`
+        : unknown > 0 ? `${unknown} 项任务状态待核对`
+          : `${attentionCount} 项待处理`;
 
   function taskButton(id: string, goal: string, stage: string) {
     return <button type="button" data-delegation-id={id} className="delegation-task-link" title={goal} onClick={() => onOpenDelegation?.(id)}>
@@ -123,20 +129,63 @@ export function WorkspaceActivityCapsule({
   }
 
   if (mode === 'panel') {
-    const shownDetails = new Map(work.slice(0, 8).map((item) => [
+    const latest = messages && sessionId ? latestConversationMessage(messages, sessionId) : undefined;
+    const mainActivity = liveTurn && liveTurn.messageId === latest?.id
+      ? { ...liveTurn, state: liveTurn.pending ? 'pending' : 'running', goal: undefined }
+      : latest?.id !== resultToCheck?.id ? savedMainActivity(latest) : null;
+    const personal = workspace?.kind === 'personal';
+    const idle = workspace && !visibleError && !isLoading && !mainActivity && work.length === 0
+      && pending === 0 && !attention && !completedFileTask && !resultToCheck;
+    const lastGoal = latest?.role === 'assistant' && latest.taskRun?.status === 'completed' && latest.content.trim()
+      ? latest.taskRun.goal.trim().slice(0, 160) : '';
+    const needsReview = (item: WorkspaceActivityItem) =>
+      decisionIds.has(item.id) || item.status === 'needsDecision' || item.status === 'awaitingConfirmation';
+    const sortedWork = [...work].sort((a, b) => Number(needsReview(b)) - Number(needsReview(a))
+      || Number(isTerminalWorkStatus(a.status)) - Number(isTerminalWorkStatus(b.status)));
+    const listedWork = onOpenDelegation ? sortedWork : sortedWork.slice(0, 8);
+    const shownDetails = new Map(listedWork.map((item) => [
       item.id, workDetailLabel(item.status, item.reviewerStatus, item.activity, item.summary),
     ]));
-    const listedWork = onOpenDelegation ? work : work.slice(0, 8);
+    const currentWork = listedWork.filter(item => !isTerminalWorkStatus(item.status) || needsReview(item));
+    const history = listedWork.filter(item => isTerminalWorkStatus(item.status) && !needsReview(item));
     const separateDecisions = onOpenDelegation
       ? pendingDecisions.filter((decision) => !listedWork.some((item) => item.id === decision.workId))
       : pendingDecisions;
+    const workList = (items: WorkspaceActivityItem[], label: string) => items.length > 0 && (
+      <ol className="workspace-activity-panel__list" aria-label={label}>
+        {items.map((item) => (
+          <li key={item.id} className={`is-${item.status}`} data-decision={needsReview(item) || undefined}>
+            {onOpenDelegation ? taskButton(item.id, item.goal, decisionIds.has(item.id) ? '待处理' : rowStage(item)) : <>
+              <div className="workspace-activity-panel__item-head">
+                <strong>{item.goal}</strong>
+                <span>{workStageLabel(item.status, item.reviewerStatus, 'compact')}</span>
+              </div>
+              <p>{workDetailLabel(item.status, item.reviewerStatus, item.activity, item.summary)}</p>
+              {item.status === 'needsDecision' && item.reviewerStatus === 'passed' && (
+                <div className="workspace-activity-panel__reminder-actions">
+                  <span>此前独立审校已通过</span>
+                  {onReturnToConversation && <Button variant="ghost" size="small" onClick={onReturnToConversation}>回到对话核对</Button>}
+                </div>
+              )}
+            </>}
+            {(item.milestonesTotal > 0 || item.verificationsTotal > 0) && (
+              <div className="workspace-activity-panel__evidence">
+                {item.milestonesTotal > 0 && <span>步骤 {item.milestonesCompleted}/{item.milestonesTotal}</span>}
+                {item.verificationsTotal > 0 && <span>验证 {item.verificationsPassed}/{item.verificationsTotal}</span>}
+                {item.evidenceCount > 0 && <span>证据 {item.evidenceCount}</span>}
+              </div>
+            )}
+          </li>
+        ))}
+      </ol>
+    );
     return (
       <section className="workspace-activity-panel" aria-label="任务与委派">
         <div className="workspace-activity-panel__header">
           <h2>任务与委派</h2>
-          <button type="button" onClick={() => workspaceId && void refresh(workspaceId)} disabled={!workspaceId || isLoading}>
+          <Button variant="ghost" size="small" onClick={() => workspaceId && void refresh(workspaceId)} disabled={!workspaceId || isLoading}>
             {isLoading ? '刷新中…' : '刷新'}
-          </button>
+          </Button>
         </div>
         {!workspaceId && (
           <div className="workspace-activity-panel__empty">
@@ -146,60 +195,54 @@ export function WorkspaceActivityCapsule({
         {workspaceId && visibleError && (
           <div className="workspace-activity-panel__error" role="alert">
             <strong>无法读取任务状态</strong>
-            <span>{visibleError}；以下如有内容，仅为上次记录，不代表任务仍在执行。</span>
-            <button type="button" onClick={() => void refresh(workspaceId)}>重新检查</button>
+            <span>{visibleError}{visibleProjection && '（仅显示上次记录）'}</span>
+            <Button size="small" onClick={() => void refresh(workspaceId)}>重新检查</Button>
           </div>
         )}
-        {workspaceId && !visibleError && !isLoading && work.length === 0 && pending === 0 && attentionCount === 0 && !completedFileTask && !(resultToCheck && onReturnToResultReview) && (
+        {idle && (
           <div className="workspace-activity-panel__empty">
-            <strong>当前没有进行中的工作</strong>
+            {latest && lastGoal && onReturnToResultReview ? <>
+              <strong>{personal ? '上次聊到' : '上次任务'}</strong>
+              <Button variant="ghost" size="small" onClick={() => onReturnToResultReview(latest.id)}>回看回复</Button>
+              <p title={lastGoal}>{lastGoal}</p>
+            </> : <strong>暂无进行中的任务</strong>}
+            {onOpenFiles && <Button variant="ghost" size="small" onClick={onOpenFiles}>
+              {personal ? '查看日常结果文件' : '浏览项目文件'}
+            </Button>}
           </div>
         )}
-        {resultToCheck && onReturnToResultReview && (
+        {mainActivity && (
+          <div className="workspace-activity-panel__main" data-state={mainActivity.state}>
+            <span>主对话</span>
+            <strong>{mainActivity.label}</strong>
+            {mainActivity.goal && <p title={mainActivity.goal}>{mainActivity.goal}</p>}
+            {mainActivity.state !== 'running' && onReturnToResultReview && (
+              <Button size="small" onClick={() => onReturnToResultReview(mainActivity.messageId)}>
+                {mainActivity.state === 'pending' ? '回对话确认' : '查看原回复'}
+              </Button>
+            )}
+          </div>
+        )}
+        {resultToCheck && (
           <div className="workspace-activity-panel__attention">
+            <h3>结果待核对</h3>
             {resultToCheck.taskRun?.goal.trim() && <p>{resultToCheck.taskRun.goal.trim().slice(0, 160)}</p>}
-            <button type="button" onClick={() => onReturnToResultReview(resultToCheck.id)}>回对话核对结果</button>
+            {onReturnToResultReview && <Button size="small" onClick={() => onReturnToResultReview(resultToCheck.id)}>回对话核对结果</Button>}
           </div>
         )}
         {workspaceId && attention && (
           <div className="workspace-activity-panel__attention" role="status">
             <h3>{retriesOnly ? '执行失败提醒' : '需要继续处理'}（{attention.openCount}）</h3>
-            <p>{retriesOnly ? '这些任务此前执行失败。可以回到对话查看记录。' : attention.message}</p>
+            {retriesOnly
+              ? !onReturnToConversation && <p>运行记录可在原对话查看。</p>
+              : <p>{attention.message}</p>}
             <div className="workspace-activity-panel__reminder-actions">
-              {onReturnToConversation && <button type="button" onClick={onReturnToConversation}>回到对话</button>}
-              {!visibleError && retryReminderIds.length > 0 && <button type="button" disabled={dismissing || isLoading}
-                onClick={() => void dismissReminders()}>{dismissing ? '正在关闭提醒…' : retryReminderIds.length > 1 ? '关闭这批失败提醒' : '不再提醒'}</button>}
+              {onReturnToConversation && <Button size="small" onClick={onReturnToConversation}>{retriesOnly ? '回对话看记录' : '回到对话'}</Button>}
+              {!visibleError && retryReminderIds.length > 0 && <Button variant="ghost" size="small" disabled={dismissing || isLoading}
+                onClick={() => void dismissReminders()}>{dismissing ? '正在关闭提醒…' : retryReminderIds.length > 1 ? '关闭这批失败提醒' : '不再提醒'}</Button>}
             </div>
-            {dismissError?.workspaceId === workspaceId && <p role="alert">{dismissError.text}</p>}
+            {dismissError && dismissError.sessionId === sessionId && <p role="alert">{dismissError.text}</p>}
           </div>
-        )}
-        {workspaceId && work.length > 0 && (
-          <ol className="workspace-activity-panel__list">
-            {listedWork.map((item) => (
-              <li key={item.id} className={`is-${item.status}`}>
-                {onOpenDelegation ? taskButton(item.id, item.goal, decisionIds.has(item.id) ? '待处理' : rowStage(item)) : <>
-                <div className="workspace-activity-panel__item-head">
-                  <strong>{item.goal}</strong>
-                  <span>{workStageLabel(item.status, item.reviewerStatus, 'compact')}</span>
-                </div>
-                <p>{workDetailLabel(item.status, item.reviewerStatus, item.activity, item.summary)}</p>
-                {item.status === 'needsDecision' && item.reviewerStatus === 'passed' && (
-                  <div className="workspace-activity-panel__reminder-actions">
-                    <span>此前独立审校已通过</span>
-                    {onReturnToConversation && <button type="button" onClick={onReturnToConversation}>回到对话核对</button>}
-                  </div>
-                )}
-                </>}
-                {(item.milestonesTotal > 0 || item.verificationsTotal > 0) && (
-                  <div className="workspace-activity-panel__evidence">
-                    {item.milestonesTotal > 0 && <span>步骤 {item.milestonesCompleted}/{item.milestonesTotal}</span>}
-                    {item.verificationsTotal > 0 && <span>验证 {item.verificationsPassed}/{item.verificationsTotal}</span>}
-                    {item.evidenceCount > 0 && <span>证据 {item.evidenceCount}</span>}
-                  </div>
-                )}
-              </li>
-            ))}
-          </ol>
         )}
         {workspaceId && separateDecisions.length > 0 && (
           <div className="workspace-activity-panel__decisions">
@@ -214,7 +257,12 @@ export function WorkspaceActivityCapsule({
             ))}
           </div>
         )}
-        {completedFileTask && <CompletedFileTask key={completedFileTask.id} task={completedFileTask} />}
+        {workList(currentWork, '委派进展')}
+        {completedFileTask && <CompletedFileTask key={`${sessionId}:${completedFileTask.id}`} task={completedFileTask} />}
+        {history.length > 0 && <section className="workspace-activity-panel__history">
+          <h3>委派记录</h3>
+          {workList(history, '委派记录')}
+        </section>}
       </section>
     );
   }
@@ -251,9 +299,9 @@ export function WorkspaceActivityCapsule({
     <section className="workspace-activity-capsule" role="status" aria-live="polite">
       {(pending > 0 || active > 0) && <span className="workspace-activity-capsule__dot" aria-hidden="true" />}
       <div className="workspace-activity-capsule__body">
-        {visibleError && <strong role="alert">任务状态暂未更新；以下为上次记录，不代表仍在执行。</strong>}
-        <span>{visibleError ? `上次记录：${label}` : label}</span>
-        {unknown > 0 && (pending > 0 || active > 0) && !compactReview && <span>另有 {unknown} 项工作状态未确认</span>}
+        {visibleError && <strong role="alert">状态更新失败，以下为上次记录。</strong>}
+        <span>{label}</span>
+        {unknown > 0 && (pending > 0 || active > 0) && !compactReview && <span>另有 {unknown} 项状态待核对</span>}
         {unknown + blocked > 0 && onOpenTasks && !visibleError && <button className="workspace-activity-capsule__retry" type="button" onClick={onOpenTasks}>查看任务状态（{unknown + blocked} 项）</button>}
         {visibleError && workspaceId && <button type="button" onClick={() => void refresh(workspaceId)}>重新检查</button>}
         {unsettledWork.filter((item) => !compactReview || visibleError || item.status !== 'unknown').slice(0, 3).map((item) => (

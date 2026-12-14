@@ -22,7 +22,7 @@ use crate::child_process_tree::{
     capture_stream, join_capture, CapturedStream, ProcessTree, ProcessTreeSpawnError,
 };
 use crate::commands::file::{
-    create_directory_core, list_work_dir_core, organize_workspace_item_core, read_file_core,
+    create_directory_core, list_work_dir_core, organize_workspace_item_core,
     read_file_snapshot_core, write_file_core,
 };
 use rusqlite::{params, Connection};
@@ -115,9 +115,71 @@ impl ToolHandler for ReadFileHandler {
 
 // ─── Edit File Handler (diff-based) ────────────────────────────────────────────
 
-pub struct EditFileHandler;
+#[path = "delivered_text.rs"]
+mod delivered_text;
+pub(crate) use delivered_text::same_path as same_delivery_path;
+use delivered_text::DeliveryHistory;
+
+#[derive(Default)]
+pub struct EditFileHandler(Option<DeliveryHistory>);
+
+fn replace_unique_excerpt(text: &mut String, old: &str, new: &str) -> Result<(), &'static str> {
+    // Only normalize for comparison. Keep the original bytes on both sides of the edit.
+    let normalized = old
+        .contains(['\r', '\n'])
+        .then(|| text.replace("\r\n", "\n"));
+    let source = normalized.as_deref().unwrap_or(text);
+    let old = old.replace("\r\n", "\n");
+    let Some(mut start) = source.find(&old) else {
+        return Err("old_string 在文件中未找到。请用 read_file 重读最新内容后再修改。");
+    };
+    // A forward iterator of non-overlapping matches misses e.g. 'aa' in 'aaa'.
+    if source.rfind(&old) != Some(start) {
+        return Err(
+            "old_string 匹配多处，未修改。请用 read_file 重读并补充前后文，确保只匹配一处。",
+        );
+    }
+    let mut end = start + old.len();
+    if normalized.is_some() {
+        // Restore each removed CR before the corresponding byte boundary.
+        for (at, _) in text.match_indices("\r\n") {
+            if at >= end {
+                break;
+            }
+            if at < start {
+                start += 1;
+            }
+            end += 1;
+        }
+    }
+
+    // Match the edited line's ending, falling back to the preceding line at EOF.
+    let line_end = text[start..]
+        .find('\n')
+        .map(|i| start + i)
+        .or_else(|| text[..start].rfind('\n'));
+    let use_crlf = line_end.map_or_else(|| new.contains("\r\n"), |i| text[..i].ends_with('\r'));
+    let mut replacement = new.replace("\r\n", "\n");
+    if use_crlf {
+        replacement = replacement.replace('\n', "\r\n");
+    }
+    text.replace_range(start..end, &replacement);
+    Ok(())
+}
 
 impl ToolHandler for EditFileHandler {
+    fn execute_with_context(
+        &self,
+        arguments: &serde_json::Value,
+        work_dir: &Path,
+        context: &ToolExecutionContext,
+    ) -> ToolResult {
+        if context.is_confirmation_approval() {
+            return Self::default().execute(arguments, work_dir);
+        }
+        self.execute(arguments, work_dir)
+    }
+
     fn name(&self) -> &str {
         "edit_file"
     }
@@ -135,15 +197,32 @@ impl ToolHandler for EditFileHandler {
         if args.old_string.is_empty() {
             return ToolResult::error("edit_file", "old_string 不能为空");
         }
-        let content = match read_file_core(work_dir, &args.path) {
-            Ok(c) => c,
+        let current = match read_file_snapshot_core(work_dir, &args.path) {
+            Ok(snapshot) if snapshot.document_format.is_some() => {
+                return ToolResult::error("edit_file", crate::commands::file::DOCUMENT_READ_ONLY);
+            }
+            Ok(snapshot) => snapshot.content,
             Err(e) => return ToolResult::error("edit_file", format!("读取文件失败: {}", e)),
         };
-        if !content.contains(&args.old_string) {
-            return ToolResult::error("edit_file", "old_string 在文件中未找到");
+        let guard = self
+            .0
+            .as_ref()
+            .filter(|_| args.old_string.trim().contains('\n'));
+        let original = guard.map(|_| current.clone());
+        let mut content = current;
+        if let Err(error) = replace_unique_excerpt(&mut content, &args.old_string, &args.new_string)
+        {
+            return ToolResult::error("edit_file", error);
         }
-        let new_content = content.replace(&args.old_string, &args.new_string);
-        match write_file_core(work_dir, &args.path, &new_content) {
+        if let Some(history) = guard {
+            match history.would_drop_changes(work_dir, &args.path, original.as_deref(), &content) {
+                Ok(true) => return ToolResult::precondition_rejected("edit_file","new_string",
+                    "未写入：大段替换会删改交付后的手改行。保留 path 和 old_string，只修正 new_string，完整保留无关手改后重试。"),
+                Err(error) => return ToolResult::error("edit_file",error),
+                Ok(false) => (),
+            }
+        }
+        match write_file_core(work_dir, &args.path, &content) {
             Ok(()) => {
                 // Issue #102: post-call disk check. `write_file_core` already
                 // returns Err on failure, but a misconfigured work_dir could
@@ -169,9 +248,22 @@ impl ToolHandler for EditFileHandler {
 
 // ─── Write File Handler ────────────────────────────────────────────────────────
 
-pub struct WriteFileHandler;
+#[derive(Default)]
+pub struct WriteFileHandler(Option<DeliveryHistory>);
 
 impl ToolHandler for WriteFileHandler {
+    fn execute_with_context(
+        &self,
+        arguments: &serde_json::Value,
+        work_dir: &Path,
+        context: &ToolExecutionContext,
+    ) -> ToolResult {
+        if context.is_confirmation_approval() {
+            return Self::default().execute(arguments, work_dir);
+        }
+        self.execute(arguments, work_dir)
+    }
+
     fn name(&self) -> &str {
         "write_file"
     }
@@ -185,6 +277,14 @@ impl ToolHandler for WriteFileHandler {
             Ok(a) => a,
             Err(e) => return ToolResult::error("write_file", format!("参数解析失败: {}", e)),
         };
+        if let Some(history) = &self.0 {
+            match history.would_drop_changes(work_dir, &args.path, None, &args.content) {
+                Ok(true) => return ToolResult::precondition_rejected("write_file","content",
+                    "未写入：整篇覆盖会删改交付后的手改行。请用 read_file 重读，保留 path，只修正 content，完整保留无关手改后重试。"),
+                Err(error) => return ToolResult::error("write_file",error),
+                Ok(false) => (),
+            }
+        }
         match write_file_core(work_dir, &args.path, &args.content) {
             Ok(()) => {
                 // Issue #102: post-call disk check. write_file_core should
@@ -879,97 +979,6 @@ impl ToolHandler for CompleteGoalHandler {
     }
 }
 
-// ─── Knowledge Graph Tools (Phase 4) ────────────────────────────────────────────
-
-pub struct ExtractEntitiesHandler;
-
-impl ToolHandler for ExtractEntitiesHandler {
-    fn name(&self) -> &str {
-        "extract_entities"
-    }
-    fn execute(&self, arguments: &serde_json::Value, _work_dir: &Path) -> ToolResult {
-        let text = arguments.get("text").and_then(|t| t.as_str()).unwrap_or("");
-        if text.is_empty() {
-            return ToolResult::success("extract_entities", "未发现实体。");
-        }
-        // Return structured entities for the LLM to use
-        ToolResult::success(
-            "extract_entities",
-            format!(
-                "从文本中提取实体: 请分析以下文本中的关键实体（人物、主题、项目、事件）：\n{}",
-                text
-            ),
-        )
-    }
-}
-
-pub struct TraverseGraphHandler {
-    pub db: Option<Arc<Mutex<Connection>>>,
-}
-
-impl ToolHandler for TraverseGraphHandler {
-    fn name(&self) -> &str {
-        "traverse_graph"
-    }
-    fn execute(&self, arguments: &serde_json::Value, _work_dir: &Path) -> ToolResult {
-        let db = match &self.db {
-            Some(d) => d.lock().map_err(|e| format!("DB: {}", e)),
-            None => return ToolResult::error("traverse_graph", "数据库不可用"),
-        };
-        let db = match db {
-            Ok(d) => d,
-            Err(e) => return ToolResult::error("traverse_graph", e),
-        };
-        let entity = arguments
-            .get("entity")
-            .and_then(|t| t.as_str())
-            .unwrap_or("");
-        let hops = arguments.get("hops").and_then(|h| h.as_i64()).unwrap_or(2);
-        // Recursive CTE traversal up to N hops
-        let sql = format!(
-            "WITH RECURSIVE graph_walk AS (
-                SELECT n.id, n.entity_type, n.label, e.predicate, e.target_id, 1 as hop
-                FROM knowledge_nodes n
-                LEFT JOIN knowledge_edges e ON n.id = e.source_id
-                WHERE n.label LIKE '%' || ?1 || '%'
-                UNION ALL
-                SELECT n2.id, n2.entity_type, n2.label, e2.predicate, e2.target_id, gw.hop + 1
-                FROM graph_walk gw
-                JOIN knowledge_edges e2 ON gw.target_id = e2.source_id
-                JOIN knowledge_nodes n2 ON e2.target_id = n2.id
-                WHERE gw.hop < {}
-            )
-            SELECT DISTINCT entity_type, label, predicate, hop FROM graph_walk ORDER BY hop",
-            hops
-        );
-        let mut stmt = match db.prepare(&sql) {
-            Ok(s) => s,
-            Err(_) => return ToolResult::success("traverse_graph", "知识图谱为空，没有相关节点。"),
-        };
-        let rows: Vec<String> = stmt
-            .query_map(params![entity], |r| {
-                Ok(format!(
-                    "[{}] {} --{}--> (hop {})",
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                    r.get::<_, i32>(3)?
-                ))
-            })
-            .unwrap()
-            .filter_map(|r| r.ok())
-            .collect();
-        if rows.is_empty() {
-            ToolResult::success(
-                "traverse_graph",
-                format!("未找到与 '{}' 相关的知识图谱节点。", entity),
-            )
-        } else {
-            ToolResult::success("traverse_graph", rows.join("\n"))
-        }
-    }
-}
-
 // ─── Verify Result Tool ─────────────────────────────────────────────────────────
 
 /// Issue #104: `verify_result` previously used a raw `actual.contains(expectation)`
@@ -1357,6 +1366,18 @@ pub fn register_builtin_handlers(registry: &mut ToolRegistry) {
 
 /// Tools that can only operate when the foreground session owns a project root.
 pub fn register_workspace_file_handlers(registry: &mut ToolRegistry) {
+    register_file_handlers(registry, None);
+}
+
+pub(crate) fn register_session_file_handlers(
+    registry: &mut ToolRegistry,
+    db: Arc<Mutex<Connection>>,
+    session_id: String,
+) {
+    register_file_handlers(registry, Some(DeliveryHistory::new(db, session_id)));
+}
+
+fn register_file_handlers(registry: &mut ToolRegistry, history: Option<DeliveryHistory>) {
     registry.register_workspace_tool(
         Tool::new(
             "read_file",
@@ -1371,13 +1392,13 @@ pub fn register_workspace_file_handlers(registry: &mut ToolRegistry) {
     registry.register_workspace_tool(
         Tool::new(
             "edit_file",
-            "基于 diff 编辑文本文件。提供 old_string（必须精确匹配）和 new_string（替换内容）。DOCX、XLSX、PDF 只支持读取文字快照。",
+            "局部编辑文本文件。old_string 须非空且精确匹配唯一一处（LF 与 CRLF 等价），用 new_string 替换，传空串可删除。续改时分开修改不相邻的行，追加时保留锚点和手改备注。DOCX、XLSX、PDF 只读。",
             schemas::edit_file(),
         )
         .with_category(ToolCategory::Core)
         .with_confirmation(true)
         .with_post_call_verifier(Arc::new(FileExistenceVerifier)),
-        Arc::new(EditFileHandler),
+        Arc::new(EditFileHandler(history.clone())),
     );
     registry.register_workspace_tool(
         Tool::new(
@@ -1388,8 +1409,8 @@ pub fn register_workspace_file_handlers(registry: &mut ToolRegistry) {
         .with_category(ToolCategory::Core)
         .with_confirmation(true)
         .with_post_call_verifier(Arc::new(FileExistenceVerifier))
-        .with_prompt_snippet("write_file 用于新建或完整覆盖，局部修改用 edit_file。"),
-        Arc::new(WriteFileHandler),
+        .with_prompt_snippet("write_file 用于新建或完整覆盖。续改本会话已成功交付的文件时，沿用交付路径，无需用户重复引用。本轮先用 read_file 读最新内容，保留手改，优先用 edit_file 局部修改。多份产物无法确定时才简短询问；文件找不到时不重建。"),
+        Arc::new(WriteFileHandler(history)),
     );
     registry.register_workspace_tool(
         Tool::new(

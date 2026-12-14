@@ -46,6 +46,13 @@ pub struct WorkspaceSupervisor {
     db: SharedDb,
 }
 
+const QUEUED_FOLLOW_UP_WORKSPACES: &str =
+    "SELECT project.id
+     FROM projects project JOIN sessions session ON session.id = project.active_session_id
+     WHERE EXISTS (SELECT 1 FROM workspace_supervisor_inputs input
+                   WHERE input.workspace_id = project.id AND input.status = 'queued' AND input.kind = 'follow_up')
+     ORDER BY project.id";
+
 impl WorkspaceSupervisor {
     pub fn new(db: SharedDb) -> Self {
         Self { db }
@@ -287,21 +294,21 @@ impl WorkspaceSupervisor {
         })?
     }
 
-    /// Return Workspaces that have durable automation-compatible follow-ups
-    /// ready for their primary Main Agent.  It is intentionally a compact
-    /// recovery/wake surface; dispatch remains responsible for claiming each
-    /// item with a CAS token.
+    pub(crate) fn has_queued_follow_up(&self) -> Result<bool, SupervisorError> {
+        self.db.with_conn(|connection| {
+            connection
+                .prepare_cached(QUEUED_FOLLOW_UP_WORKSPACES)
+                .and_then(|mut statement| statement.exists([]))
+                .map_err(storage)
+        })?
+    }
+
+    /// Return workspaces with follow-ups ready for their primary Main Agent.
+    /// Dispatch claims each item with a CAS token.
     pub fn queued_follow_up_workspace_ids(&self) -> Result<Vec<String>, SupervisorError> {
         self.db.with_conn(|connection| {
             let mut statement = connection
-                .prepare(
-                    "SELECT DISTINCT input.workspace_id
-                     FROM workspace_supervisor_inputs input
-                     JOIN projects project ON project.id = input.workspace_id
-                     JOIN sessions session ON session.id = project.active_session_id
-                     WHERE input.kind = 'follow_up' AND input.status = 'queued'
-                     ORDER BY input.workspace_id ASC",
-                )
+                .prepare_cached(QUEUED_FOLLOW_UP_WORKSPACES)
                 .map_err(storage)?;
             let workspace_ids = statement
                 .query_map([], |row| row.get::<_, String>(0))

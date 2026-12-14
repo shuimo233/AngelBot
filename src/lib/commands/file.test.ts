@@ -8,6 +8,7 @@ vi.mock('../invoke', () => ({
 import {
   getSessionFileAccess,
   getWorkDir,
+  readSessionPng,
   setSessionReadDirs,
   setWorkDir,
   saveSessionFile,
@@ -38,6 +39,23 @@ describe('file command IPC contract', () => {
       directories: ['D:/Projects/read-only'],
     });
     expect(invoke).toHaveBeenNthCalledWith(5, 'save_session_file', { sessionId: 'session-1', path: '清单.csv' });
+  });
+
+  it('only accepts a bounded inline PNG and propagates native failures as errors', async () => {
+    const preview = {
+      dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+      width: 1, height: 1,
+    };
+    const read = () => readSessionPng('s1', '图表/结果.png');
+    vi.mocked(invoke).mockResolvedValueOnce(preview);
+    await expect(read()).resolves.toEqual(preview);
+    expect(invoke).toHaveBeenCalledWith('read_session_png', { sessionId: 's1', path: '图表/结果.png' });
+    for (const change of [{ dataUrl: 'https://example.invalid/remote.png' }, { width: 0 }, { width: 8192, height: 8192 }]) {
+      vi.mocked(invoke).mockResolvedValueOnce({ ...preview, ...change });
+      await expect(read()).rejects.toThrow('未收到有效的 PNG');
+    }
+    vi.mocked(invoke).mockRejectedValueOnce('图片超过 16 MiB，无法预览。');
+    await expect(read()).rejects.toThrow('图片超过 16 MiB');
   });
 
   it('rejects invalid save receipts without retrying a possibly completed export', async () => {

@@ -2,12 +2,27 @@ import { create } from 'zustand';
 import type { Persona, ApiConfig } from '$types';
 import { loadApiConfig as loadApiConfigCmd, saveApiConfig as saveApiConfigCmd, type ApiProviderConfig } from '$lib/commands/settings';
 import { getProviderMeta } from '$lib/providers';
-import { withoutTavernScenario } from '$lib/tavern-card';
+import { getPersonalityCardFields, withoutTavernScenario } from '$lib/tavern-card';
+
+interface LibraryPersona {
+  id: string;
+  profile: Persona;
+  draft?: Persona;
+}
+export interface LibraryPersonaEdits {
+  name: string;
+  roleBackground: string;
+  interactionHabits: string;
+}
 
 interface SettingsState {
   /** Editable settings form. The active copy changes only after a successful save. */
   profile: Persona;
   activeProfile: Persona;
+  personaAlternatives: LibraryPersona[];
+  addLibraryPersona: (profile: Partial<Persona>) => void;
+  saveLibraryPersona: (id: string, edits: LibraryPersonaEdits) => void;
+  equipLibraryPersona: (id: string) => void;
   /** Settings form draft; never use this to label or bind running conversations. */
   apiConfig: ApiConfig;
   activeApiConfig: ApiConfig;
@@ -52,7 +67,7 @@ const defaultProfile: Persona = {
 
 const defaultApiConfig: ApiConfig = {
   provider: 'anthropic',
-  model: 'claude-sonnet-4-20250514',
+  model: 'claude-sonnet-4-6',
   baseUrl: 'https://api.anthropic.com',
   apiKey: '',
   hasApiKey: false,
@@ -61,25 +76,54 @@ const defaultApiConfig: ApiConfig = {
   temperature: 0.7,
 };
 
-function loadStoredProfile(): Persona {
+function loadStoredProfile(): { profile: Persona; personaAlternatives: LibraryPersona[] } {
   let profile = defaultProfile;
+  let personaAlternatives: LibraryPersona[] = [];
   try {
     const stored = localStorage.getItem(STORAGE_KEY_PROFILE);
     if (stored) {
-      const saved = JSON.parse(stored);
+      const { libraryAlternatives, ...saved } = JSON.parse(stored);
+      if (Array.isArray(libraryAlternatives)) {
+        personaAlternatives = libraryAlternatives.filter(entry => typeof entry?.id === 'string' && typeof entry.profile?.name === 'string')
+          .map(({ id, profile: savedProfile }) => ({ id, profile: { ...defaultProfile, ...savedProfile } }));
+      }
       profile = { ...defaultProfile, ...saved };
       if (profile.characterCard) {
         const card = withoutTavernScenario(profile.characterCard);
         if (card !== profile.characterCard) {
           profile.characterCard = card;
-          localStorage.setItem(STORAGE_KEY_PROFILE, JSON.stringify({ ...saved, characterCard: card }));
+          localStorage.setItem(STORAGE_KEY_PROFILE, JSON.stringify({ ...saved, characterCard: card, libraryAlternatives }));
         }
       }
     }
   } catch {
     // A blocked migration write still leaves the loaded profile usable.
   }
-  return profile;
+  return { profile, personaAlternatives };
+}
+
+function storePersonas(profile: Persona, alternatives: LibraryPersona[]) {
+  localStorage.setItem(STORAGE_KEY_PROFILE, JSON.stringify({
+    ...profile,
+    ...(alternatives.length > 0 && { libraryAlternatives: alternatives.map(({ id, profile }) => ({ id, profile })) }),
+  }));
+}
+
+function editedPersona(profile: Persona, edits: LibraryPersonaEdits): Persona {
+  return { ...profile, name: edits.name, bio: edits.roleBackground, interactionHabits: edits.interactionHabits };
+}
+
+// Preserve any edits still open in Settings. A field untouched there follows the newly saved value.
+function rebasePersonaDraft(draft: Persona, old: Persona, next: Persona) {
+  if (draft === old) return next;
+  const previous = getPersonalityCardFields(old);
+  const pending = getPersonalityCardFields(draft);
+  const saved = getPersonalityCardFields(next);
+  return editedPersona(draft, {
+    name: draft.name === old.name ? next.name : draft.name,
+    roleBackground: pending.roleBackground === previous.roleBackground ? saved.roleBackground : pending.roleBackground,
+    interactionHabits: pending.interactionHabits === previous.interactionHabits ? saved.interactionHabits : pending.interactionHabits,
+  });
 }
 
 // Map Rust snake_case config → TS camelCase
@@ -154,16 +198,19 @@ let apiConfigRequest = 0;
 const initialProfile = loadStoredProfile();
 
 export const useSettingsStore = create<SettingsState>((set, get) => ({
-  profile: initialProfile,
-  activeProfile: initialProfile,
+  ...initialProfile,
+  activeProfile: initialProfile.profile,
   apiConfig: defaultApiConfig,
   activeApiConfig: defaultApiConfig,
   apiConfigLoaded: false,
   apiConfigLoadError: null,
 
   loadProfile: () => {
-    const profile = loadStoredProfile();
-    set({ profile, activeProfile: profile });
+    const { profile, personaAlternatives } = loadStoredProfile();
+    const previous = get().personaAlternatives;
+    set({ profile, activeProfile: profile, personaAlternatives: personaAlternatives.map(entry => ({
+      ...entry, draft: previous.find(candidate => candidate.id === entry.id)?.draft,
+    })) });
   },
 
   updateProfile: (partial) => {
@@ -172,9 +219,44 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   },
 
   persistProfile: () => {
-    const { profile } = get();
-    localStorage.setItem(STORAGE_KEY_PROFILE, JSON.stringify(profile));
+    const { profile, personaAlternatives } = get();
+    storePersonas(profile, personaAlternatives);
     set({ activeProfile: profile });
+  },
+
+  addLibraryPersona: partial => {
+    const { activeProfile, personaAlternatives } = get();
+    const next = [...personaAlternatives, { id: crypto.randomUUID(), profile: { ...defaultProfile, ...partial } }];
+    storePersonas(activeProfile, next);
+    set({ personaAlternatives: next });
+  },
+
+  saveLibraryPersona: (id, edits) => {
+    const { activeProfile, profile, personaAlternatives } = get();
+    if (id === 'active') {
+      const next = editedPersona(activeProfile, edits);
+      storePersonas(next, personaAlternatives);
+      set({ activeProfile: next, profile: rebasePersonaDraft(profile, activeProfile, next) });
+      return;
+    }
+    const next = personaAlternatives.map(entry => {
+      if (entry.id !== id) return entry;
+      const updated = editedPersona(entry.profile, edits);
+      return { ...entry, profile: updated, draft: entry.draft && rebasePersonaDraft(entry.draft, entry.profile, updated) };
+    });
+    storePersonas(activeProfile, next);
+    set({ personaAlternatives: next });
+  },
+
+  equipLibraryPersona: (id) => {
+    const { activeProfile, profile, personaAlternatives } = get();
+    const target = personaAlternatives.find(entry => entry.id === id);
+    if (!target) return;
+    const next = personaAlternatives.map(entry => entry === target
+      ? { id: entry.id, profile: activeProfile, draft: profile !== activeProfile ? profile : undefined }
+      : entry);
+    storePersonas(target.profile, next);
+    set({ activeProfile: target.profile, profile: target.draft ?? target.profile, personaAlternatives: next });
   },
 
   loadApiConfig: async () => {

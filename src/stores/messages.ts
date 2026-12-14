@@ -1,12 +1,15 @@
 import { create } from 'zustand';
 import type { Message, ToolResult } from '$types';
 import { useSessionsStore } from './sessions';
-import { agentEventManager } from '$lib/commands/agent-event';
+import { agentEventManager, contentBlocksFromDurableEvents, discardInterruptedText, getDurableAgentRunEvents } from '$lib/commands/agent-event';
+import { getMessagePage } from '$lib/commands/message';
 import { isResultUnknown } from '$lib/tool-action-result';
 import { useWorkspaceActivityStore } from './workspaceActivity';
 import { saveComposerDraft, type ComposerDraft } from '$lib/commands/composer-draft';
 import { isSecureWebSearchSetupDraft } from '$lib/web-search-setup';
 import { composerQueue, type QueueAction, type QueuedFollowUp } from '$lib/commands/composer-queue';
+
+export const MODEL_RETRY_STATUS = '连接中断，正在自动重连…';
 
 export type LiveToolStep = {
   callId: string;
@@ -113,6 +116,8 @@ interface MessagesState {
   liveBlocks: LiveBlock[];
   /** Persisted assistant message ID reported by the active event stream. */
   liveMessageId: string | null;
+  /** Scoped to the foreground controls. Raw tool events can outlive a turn. */
+  liveTurn: { sessionId: string; messageId: string; label: string; pending: boolean } | null;
   loadMessages: (messages: Message[]) => void;
   appendMessage: (message: Message) => void;
   removeMessage: (messageId: string) => void;
@@ -205,6 +210,7 @@ export const useMessagesStore = create<MessagesState>((set, get) => ({
   liveToolSteps: {},
   liveBlocks: [],
   liveMessageId: null,
+  liveTurn: null,
 
   loadMessages: (messages) => set({ messages }),
   appendMessage: (message) => set((state) => ({ messages: [...state.messages, message] })),
@@ -281,7 +287,7 @@ export const useMessagesStore = create<MessagesState>((set, get) => ({
       draftSaveErrors,
     };
   }),
-  clearMessages: () => set({ messages: [], streamingText: '', liveStatus: '', liveBlocks: [], liveMessageId: null }),
+  clearMessages: () => set({ messages: [], streamingText: '', liveStatus: '', liveBlocks: [], liveMessageId: null, liveTurn: null }),
 
   setToolExecuting: (executing, tool) =>
     set({ toolExecuting: executing, executingTool: tool ?? null }),
@@ -355,6 +361,10 @@ export const useMessagesStore = create<MessagesState>((set, get) => ({
 
   subscribeToAgentEvents: async (sessionId) => {
     agentEventManager.destroy();
+    let recoveredRow: string | null = null;
+    // MessageDelta has no iteration field. Its rollback point is the start
+    // of the current inference, not the start of the whole reply.
+    let textBeforeAttempt = '';
     const { setToolExecuting, setToolProgress, clearToolProgress, updateStreamingText, setLiveStatus } = get();
 
     agentEventManager.on('AgentStart', () => {
@@ -369,10 +379,15 @@ export const useMessagesStore = create<MessagesState>((set, get) => ({
     });
 
     agentEventManager.on('MessageStart', (data) => {
+      recoveredRow = null;
       // A confirmation can start another durable reply before its IPC returns.
       // Its block indexes restart at zero; never carry the prior approval into
       // that new message. Repeated starts within one reply are model iterations.
-      set((state) => state.liveMessageId === data.message_id ? state : {
+      const previous = get();
+      const sameReply = previous.liveMessageId === data.message_id;
+      textBeforeAttempt = sameReply ? previous.streamingText : '';
+      if (sameReply && previous.liveStatus === MODEL_RETRY_STATUS) return;
+      set((state) => sameReply ? state : {
         liveMessageId: data.message_id,
         liveBlocks: [],
         streamingText: '',
@@ -382,6 +397,14 @@ export const useMessagesStore = create<MessagesState>((set, get) => ({
         executingTool: null,
       });
       setLiveStatus('正在规划下一步');
+    });
+
+    agentEventManager.on('ModelRetry', (data) => {
+      set((state) => state.liveMessageId !== data.message_id ? state : {
+        liveStatus: MODEL_RETRY_STATUS,
+        streamingText: textBeforeAttempt,
+        liveBlocks: discardInterruptedText(state.liveBlocks, data.iteration_id),
+      });
     });
 
     // Subscribe to tool execution events
@@ -500,7 +523,7 @@ export const useMessagesStore = create<MessagesState>((set, get) => ({
             };
             if (insertAt < 0) blocks.push(entry);
             else blocks.splice(insertAt, 0, entry);
-            return { liveBlocks: blocks };
+            return { liveBlocks: blocks, liveStatus: state.liveStatus === MODEL_RETRY_STATUS ? '' : state.liveStatus };
           }
           case 'ToolCallResult': {
             // Find the running tool_call with matching callId and update its status
@@ -550,15 +573,55 @@ export const useMessagesStore = create<MessagesState>((set, get) => ({
     });
 
     agentEventManager.on('MessageEnd', (data) => {
+      if (data.message_id === recoveredRow) {
+        set((state) => ({ messages: state.messages.map((row) => row.id === recoveredRow
+          ? { ...row, content: data.full_text } : row), streamingText: '', liveStatus: '正在整理结果' }));
+        return;
+      }
       set({ streamingText: data.full_text, liveStatus: '正在整理结果' });
     });
 
     const refreshActivity = () => useWorkspaceActivityStore.getState().invalidate(sessionId);
-    agentEventManager.on('AgentEnd', refreshActivity);
-    agentEventManager.on('Error', refreshActivity);
+    const settleActivity = () => {
+      if (get().liveStatus === MODEL_RETRY_STATUS) setLiveStatus('');
+      refreshActivity();
+    };
+    agentEventManager.on('AgentEnd', settleActivity);
+    agentEventManager.on('Error', settleActivity);
 
     // Start listening to session events
-    await agentEventManager.subscribeToSession(sessionId);
+    await agentEventManager.subscribeToSession(sessionId, async (snapshotId, current) => {
+      refreshActivity();
+      // A subscription may attach midway through a reply or miss both its
+      // start and end. Resolve the exact saved reply without replaying actions.
+      setLiveStatus('正在同步已保存的回复');
+      const messageId = snapshotId ?? get().liveMessageId;
+      if (!messageId) {
+        get().clearLiveActivity();
+        setLiveStatus('等待完整回复');
+        return;
+      }
+      const page = await getMessagePage(sessionId, { aroundId: messageId });
+      if (!current()) return;
+      const saved = page.messages.find((row) => row.id === messageId && row.sessionId === sessionId && row.role === 'assistant');
+      let text = saved?.content ?? '';
+      if (!text) {
+        const journal = await getDurableAgentRunEvents(sessionId, messageId);
+        if (!current()) return;
+        text = contentBlocksFromDurableEvents(journal, saved?.toolResults)
+          .flatMap((block) => block.kind === 'text' ? [block.content] : []).join('');
+      }
+      get().clearLiveActivity();
+      recoveredRow = saved ? messageId : null;
+      set((state) => ({
+        liveMessageId: messageId,
+        liveStatus: '已同步保存的进度',
+        streamingText: saved?.content ? '' : text,
+        messages: !saved ? state.messages : state.messages.some((row) => row.id === messageId)
+          ? state.messages.map((row) => row.id === messageId ? saved : row)
+          : [...state.messages, saved],
+      }));
+    });
   },
 
   unsubscribeFromAgentEvents: () => {

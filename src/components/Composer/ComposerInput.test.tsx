@@ -1,11 +1,14 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { createRef, useState } from 'react';
 import userEvent from '@testing-library/user-event';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ComposerInput, type ComposerInputProps, type ComposerInputHandle, type ComposerSendResult } from './ComposerInput';
 import {
   chatgptPlanModels,
   getAgentExecutionPermission,
+  getSessionExecutionPermission,
+  setSessionExecutionPermission,
+  type AgentExecutionPermission,
   setAgentExecutionPermission,
 } from '$lib/commands/settings';
 import { useThinkingEffortStore } from '$stores/thinkingEffort';
@@ -21,16 +24,28 @@ vi.mock('$lib/commands/message', () => ({ extractDocumentText: vi.fn() }));
 vi.mock('$lib/commands/settings', () => ({
   chatgptPlanModels: vi.fn(),
   getAgentExecutionPermission: vi.fn(),
+  getSessionExecutionPermission: vi.fn(),
+  setSessionExecutionPermission: vi.fn(),
   setAgentExecutionPermission: vi.fn(),
 }));
 
+const sessionRead = vi.mocked(getSessionExecutionPermission);
+const sessionWrite = vi.mocked(setSessionExecutionPermission);
 const getPermissionMock = vi.mocked(getAgentExecutionPermission);
 const setPermissionMock = vi.mocked(setAgentExecutionPermission);
 
 describe('ComposerInput execution permission', () => {
+  const originalSettings = useSettingsStore.getState();
+  afterEach(() => {
+    useSettingsStore.setState(originalSettings);
+    useExecutionPermissionStore.setState(useExecutionPermissionStore.getInitialState());
+  });
   beforeEach(() => {
     vi.clearAllMocks();
     vi.stubEnv('MODE', 'development');
+    useExecutionPermissionStore.setState({ sessions: {} });
+    sessionRead.mockResolvedValue(null);
+    sessionWrite.mockImplementation(async (_, option) => option);
     setPermissionMock.mockImplementation(async (permission) => permission);
     useThinkingEffortStore.setState({ effort: 'medium', legacyEffort: false });
     useConversationModelOptionsStore.setState({ defaultFastMode: undefined, conversations: {} });
@@ -48,7 +63,7 @@ describe('ComposerInput execution permission', () => {
       .mockResolvedValue('full_access');
 
     render(
-      <ComposerInput
+      <ComposerInput sessionId="startup"
         value=""
         onChange={vi.fn()}
         onSend={vi.fn()}
@@ -59,7 +74,8 @@ describe('ComposerInput execution permission', () => {
     );
 
     await waitFor(() => expect(getPermissionMock).toHaveBeenCalledTimes(2), { timeout: 3_000 });
-    await userEvent.setup().click(screen.getByRole('button', { name: '对话选项 完全访问' }));
+    await userEvent.setup().click(screen.getByRole('button', { name: /^对话选项 .*完全访问$/ }));
+    await userEvent.setup().click(screen.getByRole('button', { name: '更改执行权限 · 完全访问' }));
     const permission = within(screen.getByRole('group', { name: '执行权限' }));
     const fullAccess = permission.getByRole('button', { name: '完全访问' });
     expect(fullAccess).toHaveAttribute('aria-pressed', 'true');
@@ -84,12 +100,21 @@ describe('ComposerInput execution permission', () => {
     );
 
     expect(screen.queryByRole('button', { name: '深入' })).not.toBeInTheDocument();
-    const options = screen.getByRole('button', { name: '对话选项' });
+    const options = screen.getByRole('button', { name: /^对话选项 / });
     expect(screen.queryByText('请求批准')).not.toBeInTheDocument();
     await user.click(options);
     expect(screen.getByRole('button', { name: '深入' })).toBeInTheDocument();
     expect(screen.queryByRole('group', { name: '可用工具' })).not.toBeInTheDocument();
+    const permissions = screen.getByRole('button', { name: '更改执行权限 · 请求批准' });
+    expect(screen.queryByRole('button', { name: '完全访问' })).not.toBeInTheDocument();
+    await user.click(permissions);
     expect(screen.getByRole('button', { name: '请求批准' })).toHaveAttribute('aria-pressed', 'true');
+    await user.keyboard('{Escape}');
+    expect(screen.getByRole('button', { name: '更改执行权限 · 请求批准' })).toHaveFocus();
+    const slider = screen.getByRole('slider', { name: '思考强度' });
+    expect(slider).toHaveAttribute('aria-valuetext', '平衡');
+    fireEvent.change(slider, { target: { value: '3' } });
+    expect(slider).toHaveAttribute('aria-valuetext', '深入');
 
     await user.click(screen.getByRole('button', { name: '超高' }));
     expect(useConversationModelOptionsStore.getState().conversations['configured-session']?.thinkingEffort).toBe('xhigh');
@@ -121,27 +146,168 @@ describe('ComposerInput execution permission', () => {
     } }));
     useConversationModelOptionsStore.setState({ defaultFastMode: true });
     const { rerender } = render(<AttachmentComposer sessionId="session-one" scopeKey="session-one" />);
-    await user.click(screen.getByRole('button', { name: '对话选项' }));
+    await user.click(screen.getByRole('button', { name: /^对话选项 / }));
     const models = screen.getByRole('combobox', { name: '会话模型' });
     await waitFor(() => expect(models).toBeEnabled());
     await user.selectOptions(models, 'gpt-6-sol');
     await user.click(screen.getByRole('button', { name: '极高' }));
-    await user.click(within(screen.getByRole('group', { name: '快速模式' })).getByRole('button', { name: '标准' }));
+    const speed = screen.getByRole('switch', { name: '快速模式' });
+    expect(speed).toBeChecked();
+    await user.click(speed);
+    expect(speed).not.toBeChecked();
     expect(screen.getByRole('button', { name: '极高' })).toHaveAttribute('aria-pressed', 'true');
     expect(useConversationModelOptionsStore.getState().conversations['session-one']).toMatchObject({
       model: { id: 'gpt-6-sol' }, thinkingEffort: 'ultra', fastMode: false,
     });
+    await user.click(screen.getByRole('button', { name: '恢复默认快速模式' }));
+    expect(speed).toBeChecked();
+    expect(speed).toHaveFocus();
     await user.selectOptions(models, 'known-without-controls');
     expect(screen.queryByRole('group', { name: '思考强度' })).not.toBeInTheDocument();
     expect(screen.queryByRole('group', { name: '快速模式' })).not.toBeInTheDocument();
     await user.selectOptions(models, 'gpt-6-sol');
     expect(screen.getByRole('button', { name: '极高' })).toHaveAttribute('aria-pressed', 'true');
     rerender(<AttachmentComposer sessionId="session-two" scopeKey="session-two" />);
-    await user.click(screen.getByRole('button', { name: '对话选项' }));
+    await user.click(screen.getByRole('button', { name: /^对话选项 / }));
     expect(screen.getByRole('combobox', { name: '会话模型' })).toHaveValue('');
-    expect(screen.getByRole('button', { name: '默认 · 快速' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('switch', { name: '快速模式' })).toBeChecked();
+    expect(within(screen.getByRole('group', { name: '快速模式' })).getByText('跟随默认')).toBeInTheDocument();
     expect(useSettingsStore.getState().activeApiConfig.model).toBe('gpt-6-luna');
     expect(setPermissionMock).not.toHaveBeenCalled();
+  });
+
+  it('shows the provider model name and one control per supported effort, keeping the draft on setup', async () => {
+    const user = userEvent.setup();
+    getPermissionMock.mockResolvedValue('workspace_auto');
+    useSettingsStore.setState(state => ({ activeApiConfig: {
+      ...state.activeApiConfig, provider: 'anthropic', model: 'claude-sonnet-4-20250514',
+      reasoning: { options: ['low', 'medium'], default_effort: 'medium' },
+    } }));
+    render(<AttachmentComposer sessionId="sonnet" />);
+    const draft = screen.getByRole('textbox');
+    await user.type(draft, '保留草稿');
+    await user.click(await screen.findByRole('button', { name: '对话选项 Claude Sonnet 4 工作区自动' }));
+    const group = within(screen.getByRole('group', { name: '思考强度' }));
+    expect(group.getAllByRole('button')).toHaveLength(2);
+    expect(group.getByRole('button', { name: '平衡' })).toHaveAttribute('aria-pressed', 'true');
+    await user.click(group.getByRole('button', { name: '低' }));
+    await user.click(group.getByRole('button', { name: '恢复默认思考强度' }));
+    expect(group.getByRole('button', { name: '平衡' })).toHaveAttribute('aria-pressed', 'true');
+    expect(group.getByRole('button', { name: '平衡' })).toHaveFocus();
+    expect(useConversationModelOptionsStore.getState().conversations.sonnet?.thinkingEffort).toBeUndefined();
+    const opened = vi.fn();
+    window.addEventListener('open-settings', opened);
+    try {
+      await user.click(screen.getByRole('button', { name: '更改模型 Claude Sonnet 4' }));
+      expect(opened).toHaveBeenCalledWith(expect.objectContaining({ detail: { page: 'api', connection: 'current' } }));
+      expect(screen.queryByRole('group', { name: '思考强度' })).not.toBeInTheDocument();
+      expect(draft).toHaveValue('保留草稿');
+    } finally {
+      window.removeEventListener('open-settings', opened);
+    }
+  });
+
+  it('keeps the previous permission selected on a failed save and returns after retry', async () => {
+    const user = userEvent.setup();
+    getPermissionMock.mockResolvedValue('ask');
+    sessionWrite.mockRejectedValueOnce(new Error('busy'));
+    render(<AttachmentComposer sessionId="permissions" />);
+    await user.click(screen.getByRole('button', { name: /^对话选项 / }));
+    await user.click(await screen.findByRole('button', { name: '更改执行权限 · 请求批准' }));
+    expect(screen.getByText('仅此会话')).toBeVisible();
+    const choice = screen.getByRole('button', { name: '工作区自动' });
+    await user.click(choice);
+    expect(screen.getByRole('alert')).toHaveTextContent('未能保存');
+    expect(screen.getByRole('button', { name: '请求批准' })).toHaveAttribute('aria-pressed', 'true');
+    await user.click(choice);
+    expect(await screen.findByRole('button', { name: '更改执行权限 · 工作区自动' })).toHaveFocus();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(sessionWrite).toHaveBeenCalledTimes(2);
+    expect(sessionWrite).toHaveBeenLastCalledWith('permissions', 'workspace_auto');
+    expect(setPermissionMock).not.toHaveBeenCalled();
+  });
+
+  it('isolates overrides, pins an explicit choice and can return to the changing default', async () => {
+    const user = userEvent.setup();
+    const stored = new Map<string, AgentExecutionPermission>();
+    sessionRead.mockImplementation(async id => stored.get(id) ?? null);
+    sessionWrite.mockImplementation(async (id, value) => {
+      if (value) stored.set(id, value);
+      else stored.delete(id);
+      return value;
+    });
+    let defaultPermission: AgentExecutionPermission = 'ask';
+    getPermissionMock.mockImplementation(async () => defaultPermission);
+    setPermissionMock.mockImplementation(async next => {
+      defaultPermission = next;
+      return next;
+    });
+    const renderSession = (id: string) => <AttachmentComposer sessionId={id} scopeKey={id} />;
+    const { rerender } = render(renderSession('daily'));
+    const open = async (mode: string) => {
+      await user.click(screen.getByRole('button', { name: /^对话选项 / }));
+      await user.click(await screen.findByRole('button', { name: '更改执行权限 · ' + mode }));
+    };
+    await open('请求批准');
+    await user.click(screen.getByRole('button', { name: '完全访问' }));
+    expect(stored.get('daily')).toBe('full_access');
+    expect(setPermissionMock).not.toHaveBeenCalled();
+    rerender(renderSession('project'));
+    await open('请求批准');
+    await user.click(screen.getByRole('button', { name: '请求批准' }));
+    expect(stored.get('project')).toBe('ask');
+    await act(() => useExecutionPermissionStore.getState().save('workspace_auto'));
+    expect(screen.getByRole('button', { name: '更改执行权限 · 请求批准' })).toBeEnabled();
+    rerender(renderSession('daily'));
+    await open('完全访问');
+    await user.click(screen.getByRole('button', { name: '恢复默认 · 工作区自动' }));
+    expect(sessionWrite).toHaveBeenLastCalledWith('daily', null);
+    expect(screen.getByRole('button', { name: '更改执行权限 · 工作区自动' })).toHaveFocus();
+    await act(() => useExecutionPermissionStore.getState().save('ask'));
+    expect(screen.getByRole('button', { name: '更改执行权限 · 请求批准' })).toBeEnabled();
+    expect(stored.has('daily')).toBe(false);
+  });
+
+  it('isolates late replies and never presents a failed session read as inherited access', async () => {
+    const user = userEvent.setup();
+    getPermissionMock.mockResolvedValue('full_access');
+    let release!: (permission: AgentExecutionPermission) => void;
+    sessionRead.mockReturnValueOnce(new Promise(resolve => { release = resolve; }))
+      .mockRejectedValueOnce(new Error('missing session')).mockResolvedValue('ask');
+    const { rerender } = render(<AttachmentComposer sessionId="slow" />);
+    rerender(<AttachmentComposer sessionId="offline" />);
+    await user.click(screen.getByRole('button', { name: /^对话选项 / }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('无法读取会话权限');
+    expect(screen.getByRole('button', { name: '更改执行权限 · 未读取' })).toBeDisabled();
+    expect(screen.queryByText('完全访问')).toBeNull();
+    await user.click(screen.getByRole('button', { name: '重新读取' }));
+    await act(async () => release('full_access'));
+    expect(await screen.findByRole('button', { name: '更改执行权限 · 请求批准' })).toBeEnabled();
+    expect(sessionWrite).not.toHaveBeenCalled();
+  });
+
+  it('does not send a draft until the active session permission has been saved', async () => {
+    const user = userEvent.setup();
+    getPermissionMock.mockResolvedValue('full_access');
+    let finish!: (p: AgentExecutionPermission) => void;
+    sessionWrite.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const send = vi.fn(() => 'accepted' as const);
+    useSettingsStore.setState(state => ({
+      apiConfigLoaded: true, activeApiConfig: { ...state.activeApiConfig, hasApiKey: true },
+    }));
+    render(<AttachmentComposer sessionId="save" onSend={send} />);
+    const draft = screen.getByRole('textbox');
+    await user.type(draft, '等权限保存完');
+    await user.click(screen.getByRole('button', { name: /^对话选项 / }));
+    await user.click(await screen.findByRole('button', { name: '更改执行权限 · 完全访问' }));
+    await user.click(screen.getByRole('button', { name: '请求批准' }));
+    await user.click(draft);
+    await user.keyboard('{Enter}');
+    expect(send).not.toHaveBeenCalled();
+    expect(draft).toHaveValue('等权限保存完');
+    await act(async () => finish('ask'));
+    await user.keyboard('{Enter}');
+    expect(send).toHaveBeenCalledOnce();
   });
 
   it('updates the composer when the shared settings page commits a permission change', async () => {
@@ -161,7 +327,7 @@ describe('ComposerInput execution permission', () => {
 
     await waitFor(() => expect(useExecutionPermissionStore.getState().permission).toBe('ask'));
     await user.click(screen.getByRole('button', { name: '完全访问' }));
-    await screen.findByRole('button', { name: '对话选项 完全访问' });
+    await screen.findByRole('button', { name: /^对话选项 .*完全访问$/ });
   });
 });
 
@@ -178,6 +344,7 @@ it('keeps the first draft while opening model setup', async () => {
   try {
     render(<AttachmentComposer onSend={send} />);
     const draft = screen.getByRole('textbox', { name: '消息输入' });
+    expect(screen.getByRole('button', { name: '发送' })).toHaveAccessibleDescription('先打开模型设置，保留草稿');
     await userEvent.setup().type(draft, '整理一下今天的安排{Enter}');
     expect(opened).toHaveBeenCalledWith(expect.objectContaining({ detail: 'api' }));
     expect(send).not.toHaveBeenCalled();
@@ -262,24 +429,62 @@ describe('ComposerInput text files', () => {
     render(<AttachmentComposer onSend={onSend} />);
     await user.upload(screen.getByLabelText('选择文本附件'), new File(['one,two\n1,2'], 'tasks.csv'));
     expect(await screen.findByText('tasks.csv')).toBeInTheDocument();
-    expect(screen.getByText('普通附件的文字随消息发给模型。')).toBeVisible();
-    expect(screen.getByLabelText('附件文字 tasks.csv')).not.toBeVisible();
-    await user.click(screen.getByText('tasks.csv'));
+    expect(screen.getByText('正文随消息发给模型。')).toBeVisible();
+    expect(screen.queryByLabelText('附件文字 tasks.csv')).not.toBeInTheDocument();
+    const trigger = screen.getByRole('button', { name: '预览附件 tasks.csv' });
+    expect(trigger).toHaveAccessibleDescription('CSV 文本 · 11 B');
+    trigger.focus();
+    await user.keyboard('{Enter}');
+    const dialog = screen.getByRole('dialog', { name: 'tasks.csv' });
+    expect(dialog).toBeVisible();
     expect(screen.getByLabelText('附件文字 tasks.csv')).toBeVisible();
+    await waitFor(() => expect(within(dialog).getByLabelText('附件文字 tasks.csv')).toHaveFocus());
     expect(screen.getByLabelText('附件文字 tasks.csv').textContent).toBe('one,two\n1,2');
     expect(onSend).not.toHaveBeenCalled();
-    await user.click(screen.getByText('tasks.csv'));
-    await waitFor(() => expect(screen.getByLabelText('附件文字 tasks.csv')).not.toBeVisible());
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByLabelText('附件文字 tasks.csv')).not.toBeInTheDocument());
+    expect(trigger).toHaveFocus();
     await user.click(screen.getByRole('button', { name: '发送' }));
     expect(onSend).toHaveBeenCalledWith('', [{ name: 'tasks.csv', text: 'one,two\n1,2' }]);
     expect(screen.queryByText('tasks.csv')).not.toBeInTheDocument();
     await act(async () => accept('unknown'));
     expect(screen.getByRole('alert')).toHaveTextContent('附件仍保留');
     expect(screen.getByText('tasks.csv')).toBeInTheDocument();
-    expect(screen.getByLabelText('附件文字 tasks.csv')).not.toBeVisible();
+    expect(screen.queryByLabelText('附件文字 tasks.csv')).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '发送' }));
     await act(async () => accept('accepted'));
     expect(screen.queryByText('tasks.csv')).not.toBeInTheDocument();
+  });
+
+  it('copies only the exact reference snapshot and keeps the preview open if the clipboard fails', async () => {
+    const user = userEvent.setup();
+    const text = '列一,列二\r\n<原文>,  保留空格  ';
+    const copied = vi.spyOn(navigator.clipboard, 'writeText')
+      .mockRejectedValueOnce(new Error('clipboard unavailable'))
+      .mockResolvedValueOnce(undefined);
+    const onSend = vi.fn(() => 'accepted' as const);
+    try {
+      const composerRef = createRef<ComposerInputHandle>();
+      render(<AttachmentComposer composerRef={composerRef} onSend={onSend} />);
+      act(() => composerRef.current?.restoreFiles([{ name: '原文.csv', text, referenceOnly: true }]));
+      const trigger = screen.getByRole('button', { name: '预览附件 原文.csv' });
+      await user.click(trigger);
+      const preview = within(screen.getByRole('dialog', { name: '原文.csv' }));
+      expect(preview.getByText(/只读快照.*按需读取/)).toBeVisible();
+      const copy = preview.getByRole('button', { name: '复制原文' });
+      await user.click(copy);
+      expect(copy).toHaveTextContent('复制失败，重试');
+      await user.click(copy);
+      expect(copy).toHaveTextContent('已复制');
+      expect(copied).toHaveBeenCalledTimes(2);
+      expect(copied).toHaveBeenLastCalledWith(text);
+      await user.click(preview.getByRole('button', { name: '关闭' }));
+      expect(trigger).toHaveFocus();
+      expect(screen.getByRole('checkbox', { name: '按需读取 原文.csv' })).toBeChecked();
+      expect(onSend).not.toHaveBeenCalled();
+      await user.click(trigger);
+      expect(screen.getByRole('button', { name: '复制原文' })).toHaveTextContent('复制原文');
+    } finally { copied.mockRestore(); }
   });
 
   it('keeps an opted-in attachment as a reference through a rejected send and a memory setting change', async () => {
@@ -305,7 +510,7 @@ describe('ComposerInput text files', () => {
       setReader(false);
       expect(reference).toBeChecked();
       expect(inline).toBeDisabled();
-      expect(screen.getByText(/按需附件只提供引用，模型无法读取正文/)).toBeVisible();
+      expect(screen.getByText(/普通附件正文随消息发给模型。.*按需附件仅有引用，正文不可读/)).toBeVisible();
 
       await user.click(screen.getByRole('button', { name: '发送' }));
       expect(onSend).toHaveBeenNthCalledWith(1, '', [
@@ -349,7 +554,7 @@ describe('ComposerInput text files', () => {
       else if (source === 'drop') fireEvent.drop(input, { dataTransfer: { files } });
       else fireEvent.paste(input, { clipboardData: { items: files.map((file) => ({ kind: 'file', getAsFile: () => file })) } });
       await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('无法添加“budget.xlsx”：XLSX 含公式'));
-      expect(screen.getByRole('alert')).toHaveTextContent('本次选择未添加任何附件，已有附件和输入文字未改变');
+      expect(screen.getByRole('alert')).toHaveTextContent('本次附件未添加，原有附件和草稿已保留');
       expect(screen.getByText('existing.txt')).toBeInTheDocument();
       expect(screen.queryByText('good.txt')).not.toBeInTheDocument();
       expect(screen.queryByText('budget.xlsx')).not.toBeInTheDocument();
@@ -380,11 +585,13 @@ describe('ComposerInput text files', () => {
       expect(screen.getByText(/正在读取文件文字/)).toBeVisible();
       const snapshot = { name, text: `【${extension.toUpperCase()} 文字快照】\n正文` };
       await act(async () => finish(snapshot));
-      expect(screen.getByText('普通附件的文字随消息发给模型。')).toBeVisible();
-      expect(screen.getByText(notice)).not.toBeVisible();
+      expect(screen.getByText('正文随消息发给模型。')).toBeVisible();
+      expect(screen.queryByText(notice)).not.toBeInTheDocument();
       await user.click(screen.getByText(name));
       expect(screen.getByText(notice)).toBeVisible();
       expect(screen.getByLabelText(`附件文字 ${name}`)).toHaveAccessibleDescription(notice);
+      await user.click(within(screen.getByRole('dialog', { name })).getByRole('button', { name: '关闭' }));
+      expect(screen.getByRole('button', { name: '预览附件 ' + name })).toHaveFocus();
       await user.click(screen.getByRole('button', { name: '发送' }));
       expect(onSend).toHaveBeenCalledWith('', [snapshot]);
       expect(screen.getByRole('alert')).toHaveTextContent('附件仍保留');
@@ -412,9 +619,8 @@ describe('ComposerInput text files', () => {
     expect(input).toHaveValue('下一条');
     expect(onSteer).not.toHaveBeenCalled();
     expect(onFollowUp).not.toHaveBeenCalled();
-    expect(screen.getByRole('button', { name: '加入队列' })).toBeDisabled();
-    await user.selectOptions(screen.getByRole('combobox', { name: '指令发送方式' }), 'steer');
-    expect(screen.getByRole('button', { name: '引导本轮' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '排队' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '引导' })).toBeDisabled();
     await act(async () => accept('accepted'));
     expect(screen.queryByText('first.txt')).not.toBeInTheDocument();
     expect(screen.getByText('next.txt')).toBeInTheDocument();
@@ -433,7 +639,7 @@ describe('ComposerInput text files', () => {
     rerender(<AttachmentComposer onSend={onSend} onSteer={onSteer} isStreaming />);
     expect(screen.queryByText(/附件已暂存/)).not.toBeInTheDocument();
     await user.type(screen.getByRole('textbox'), '先给简短结果');
-    expect(screen.getByRole('button', { name: '引导本轮' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '引导' })).toBeEnabled();
     await user.keyboard('{Enter}');
     expect(onSteer).toHaveBeenCalledWith('先给简短结果');
     expect(onSend).toHaveBeenCalledWith('', [{ name: 'submitted.txt', text: 'submitted' }]);
@@ -442,16 +648,18 @@ describe('ComposerInput text files', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('附件仍保留');
   });
 
-  it('queues with Enter by default and can steer without changing the preferred mode', async () => {
+  it('shows running send actions only for a draft and keeps Enter, Shift+Enter, and Ctrl+Shift+Enter distinct', async () => {
     const user = userEvent.setup();
     const onSteer = vi.fn();
     const onFollowUp = vi.fn();
-    render(<AttachmentComposer isStreaming onSteer={onSteer} onFollowUp={onFollowUp} />);
+    const onStop = vi.fn();
+    render(<AttachmentComposer isStreaming runAction={<button type="button">暂停</button>}
+      onSteer={onSteer} onFollowUp={onFollowUp} onStop={onStop} />);
     const input = screen.getByRole('textbox');
-    const mode = screen.getByRole('combobox', { name: '指令发送方式' });
-    expect(mode).toHaveValue('queue');
-    expect(input).toHaveAttribute('placeholder', '排到下一轮…');
-    expect(screen.getByRole('button', { name: '加入队列' })).toBeDisabled();
+    const stop = screen.getByRole('button', { name: '停止运行' });
+    expect(screen.getByRole('button', { name: '暂停' }).nextElementSibling).toBe(stop);
+    expect(screen.queryByRole('button', { name: '排队' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '引导' })).not.toBeInTheDocument();
 
     await user.type(input, '先检查{Shift>}{Enter}{/Shift}再总结');
     expect(input).toHaveValue('先检查\n再总结');
@@ -461,18 +669,80 @@ describe('ComposerInput text files', () => {
     expect(onFollowUp).toHaveBeenCalledWith('先检查\n再总结');
     expect(onSteer).not.toHaveBeenCalled();
     expect(input).toHaveValue('');
+    expect(screen.queryByRole('button', { name: '排队' })).not.toBeInTheDocument();
 
     await user.type(input, '先补充资料');
     await user.keyboard('{Control>}{Shift>}{Enter}{/Shift}{/Control}');
     expect(onSteer).toHaveBeenCalledWith('先补充资料');
-    expect(mode).toHaveValue('queue');
     expect(input).toHaveValue('');
 
-    await user.selectOptions(mode, 'steer');
-    expect(input).toHaveAttribute('placeholder', '补充本轮指令…');
-    await user.type(input, '修改当前步骤{Enter}');
+    await user.type(input, '修改当前步骤');
+    await user.click(screen.getByRole('button', { name: '引导' }));
     expect(onSteer).toHaveBeenLastCalledWith('修改当前步骤');
     expect(onFollowUp).toHaveBeenCalledTimes(1);
+    expect(input).toHaveFocus();
+    await user.keyboard('生成明细');
+    await user.click(screen.getByRole('button', { name: '排队' }));
+    expect(onFollowUp).toHaveBeenLastCalledWith('生成明细');
+    expect(input).toHaveFocus();
+    expect(screen.getByRole('button', { name: '停止运行' })).toBe(stop);
+    await user.click(stop);
+    expect(onStop).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps stop available while a queued draft is pending and respects a later focus change', async () => {
+    const user = userEvent.setup();
+    let settle!: () => void;
+    render(<><AttachmentComposer isStreaming onFollowUp={() => new Promise<void>(resolve => { settle = resolve; })} onStop={() => {}} />
+      <button type="button">查看工作台</button></>);
+    const input = screen.getByRole('textbox');
+    await user.type(input, '处理下一项');
+    const queue = screen.getByRole('button', { name: '排队' });
+    // The embedded WebView driver focuses the target after dispatching the click.
+    act(() => { queue.click(); queue.focus(); });
+    await waitFor(() => expect(input).toHaveFocus());
+    expect(screen.getByRole('button', { name: '停止运行' })).toBeEnabled();
+    const other = screen.getByRole('button', { name: '查看工作台' });
+    await user.click(other);
+    await act(async () => settle());
+    expect(input).toHaveValue('');
+    expect(other).toHaveFocus();
+  });
+
+  it('follows the running Enter preference, with the alternate shortcut and a single-action fallback', async () => {
+    const user = userEvent.setup();
+    const onSteer = vi.fn();
+    const onFollowUp = vi.fn();
+    const previous = usePreferencesStore.getState().runningEnterAction;
+    try {
+      const { rerender } = render(<AttachmentComposer isStreaming onSteer={onSteer} onFollowUp={onFollowUp} />);
+      const input = screen.getByRole('textbox');
+      await user.type(input, '先看日志');
+      const steer = screen.getByRole('button', { name: '引导' });
+      const queue = screen.getByRole('button', { name: '排队' });
+      expect(queue).toHaveAttribute('aria-keyshortcuts', 'Enter');
+      act(() => usePreferencesStore.setState({ runningEnterAction: 'steer' }));
+      expect(steer).toHaveAttribute('aria-keyshortcuts', 'Enter');
+      expect(steer).toHaveTextContent('↵');
+      expect(queue).not.toHaveTextContent('↵');
+      expect(queue).toHaveAttribute('aria-keyshortcuts', 'Control+Shift+Enter Meta+Shift+Enter');
+      await user.keyboard('{Enter}');
+      expect(onSteer).toHaveBeenCalledWith('先看日志');
+      await user.type(input, '生成周报{Meta>}{Shift>}{Enter}{/Shift}{/Meta}');
+      expect(onFollowUp).toHaveBeenCalledWith('生成周报');
+      await user.type(input, '整理附件');
+      await user.click(screen.getByRole('button', { name: '排队' }));
+      expect(onFollowUp).toHaveBeenLastCalledWith('整理附件');
+
+      rerender(<AttachmentComposer isStreaming onFollowUp={onFollowUp} />);
+      await user.type(input, '仅排队');
+      expect(screen.getByRole('button', { name: '排队' })).toHaveAttribute('aria-keyshortcuts', 'Enter');
+      await user.keyboard('{Enter}');
+      expect(onFollowUp).toHaveBeenLastCalledWith('仅排队');
+      expect(onSteer).toHaveBeenCalledTimes(1);
+    } finally {
+      act(() => usePreferencesStore.setState({ runningEnterAction: previous }));
+    }
   });
 
   it('retains an unacknowledged steering draft when the run ends', async () => {
@@ -483,7 +753,7 @@ describe('ComposerInput text files', () => {
     const input = screen.getByRole('textbox');
     await user.type(input, '换个方向{Enter}');
     expect(input).toHaveValue('换个方向');
-    expect(screen.getByRole('button', { name: '引导本轮' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '引导' })).toBeDisabled();
     await act(async () => reject(new Error('当前轮已结束。')));
     expect(screen.getByRole('alert')).toHaveTextContent('草稿已保留');
     expect(input).toHaveValue('换个方向');
@@ -525,7 +795,7 @@ describe('ComposerInput text files', () => {
     await user.clear(input);
     await user.type(input, '继续');
     rerender(<AttachmentComposer onSend={onSend} onSteer={onSteer} isStreaming />);
-    expect(screen.getByRole('button', { name: '引导本轮' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '引导' })).toBeEnabled();
     await act(async () => accept('accepted'));
     expect(input).toHaveValue('继续');
     await user.keyboard('{Enter}');
@@ -545,13 +815,13 @@ describe('ComposerInput text files', () => {
     await user.click(screen.getByRole('button', { name: '移除附件 one.txt' }));
     expect(screen.queryByText('one.txt')).not.toBeInTheDocument();
     expect(screen.getByText('two.txt')).toBeInTheDocument();
-    expect(screen.getByLabelText('附件文字 two.txt')).not.toBeVisible();
+    expect(screen.queryByLabelText('附件文字 two.txt')).not.toBeInTheDocument();
     await user.click(screen.getByText('two.txt'));
     expect(screen.getByLabelText('附件文字 two.txt')).toBeVisible();
     fireEvent.change(input, { target: { files: [new File(['<img src=x onerror="throw 1">\n**plain text**'], 'two.txt')] } });
-    await waitFor(() => expect(screen.getAllByText('two.txt')).toHaveLength(2));
+    await waitFor(() => expect(within(screen.getByLabelText('待发送文本附件')).getAllByText('two.txt')).toHaveLength(2));
     await user.click(screen.getAllByRole('button', { name: '移除附件 two.txt' })[0]);
-    expect(screen.getByLabelText('附件文字 two.txt')).not.toBeVisible();
+    expect(screen.queryByLabelText('附件文字 two.txt')).not.toBeInTheDocument();
     await user.click(screen.getByText('two.txt'));
     expect(screen.getByLabelText('附件文字 two.txt').textContent).toBe('<img src=x onerror="throw 1">\n**plain text**');
     expect(screen.queryByRole('img')).not.toBeInTheDocument();

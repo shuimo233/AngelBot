@@ -1,12 +1,16 @@
-import type { SettingsPage, SettingsRegistry } from './types';
+import type { OpenLibrary, SettingsPage, SettingsRegistry } from './types';
 import type { ReactNode } from 'react';
 import { settingsNavItems } from './components/SettingsIcons';
 import { PersonalitySettings } from './pages/PersonalitySettings';
-import { MemoryGovernanceSettings } from './pages/MemoryGovernanceSettings';
+import { MemorySettings, type ProposalEdits } from './pages/MemorySettings';
+import { useNavigationStore } from '$stores/navigation';
+import { useSettingsStore } from '$stores/settings';
+import { SettingsRow, SettingsSection } from './components/SettingsSection';
+import { Button } from '../../ui';
 import { ApiSettings } from './pages/ApiSettings';
 import { AppearanceSettings } from './pages/AppearanceSettings';
 import { McpServersSettings } from './pages/McpServersSettings';
-import { NotificationsSettings } from './pages/NotificationsSettings';
+import { GeneralSettings } from './pages/GeneralSettings';
 import { DataSettings } from './pages/DataSettings';
 import { FileAccessSettings } from './pages/FileAccessSettings';
 import { ExecutionPermissionSettings } from './pages/ExecutionPermissionSettings';
@@ -15,11 +19,13 @@ import { DefaultWorkModeSettings } from './pages/DefaultWorkModeSettings';
 import { WebSearchSettings } from './pages/WebSearchSettings';
 import { ProjectNetworkApprovalsSettings } from './pages/ProjectNetworkApprovalsSettings';
 import { ChannelsPage } from '../Channels/ChannelsPage';
-import { SettingsNav } from './components/SettingsNav';
+import { parentOf, SettingsNav, SettingsSectionNav } from './components/SettingsNav';
 
 interface SettingsRouterProps {
   activePage: SettingsPage;
   onNavigate: (page: SettingsPage) => void;
+  onOpenLibrary?: OpenLibrary;
+  proposalEdits?: ProposalEdits;
   apiSaveAction?: ReactNode;
   apiSaveError?: string;
   apiSaving?: boolean;
@@ -33,15 +39,15 @@ export const settingsRegistry: SettingsRegistry = {
   navItems: settingsNavItems,
   pages: {
     personality: { title: '性格', component: PersonalitySettings },
-    memory: { title: '记忆', component: MemoryGovernanceSettings },
+    memory: { title: '记忆与学习', component: MemorySettings },
     api: { title: '模型与 API', component: ApiSettings },
     webSearch: { title: '联网搜索', component: WebSearchSettings },
     projectNetwork: { title: '项目联网权限', component: ProjectNetworkApprovalsSettings },
-    workMode: { title: '默认工作方式', component: DefaultWorkModeSettings },
+    workMode: { title: '对话', component: DefaultWorkModeSettings },
     appearance: { title: '外观', component: AppearanceSettings },
     mcp: { title: 'MCP 服务', component: McpServersSettings },
-    notifications: { title: '通知', component: NotificationsSettings },
-    data: { title: '数据', component: DataSettings },
+    notifications: { title: '常规', component: GeneralSettings },
+    data: { title: '数据管理', component: DataSettings },
     executionPermission: { title: '执行权限', component: ExecutionPermissionSettings },
     fileAccess: { title: '文件访问', component: FileAccessSettings },
     desktopControl: { title: '电脑操作', component: DesktopControlSettings },
@@ -69,7 +75,23 @@ export function registerSettingsPage(
   settingsRegistry.pages[id] = page;
 }
 
-function SettingsPageFrame({ title, navigation, children }: {
+function ConversationSettings({ onOpenLibrary, onEdit }: { onOpenLibrary: OpenLibrary; onEdit: () => void }) {
+  const name = useSettingsStore(state => state.activeProfile.name.trim() || 'AngelBot');
+  return <div className="settings-page-content">
+    <DefaultWorkModeSettings />
+    <SettingsSection title="性格">
+      <div className="settings-rows">
+        <SettingsRow title={name}>
+          <Button size="small" onClick={onEdit}>编辑设定</Button>
+          <Button size="small" onClick={() => onOpenLibrary('persona')}>人物卡与试答</Button>
+        </SettingsRow>
+      </div>
+    </SettingsSection>
+  </div>;
+}
+
+function SettingsPageFrame({ title, navigation, children, page }: {
+  page: string;
   title?: string;
   navigation?: ReactNode;
   children: ReactNode;
@@ -77,34 +99,39 @@ function SettingsPageFrame({ title, navigation, children }: {
   return <>
     {title !== undefined && <div className={`settings-page-header${navigation ? ' settings-page-header--navigation' : ''}`}>
       {navigation ? <div className="settings-page-layout settings-page-heading">
-        <h2 className="settings-page-title">{title}</h2>
+        <h2 tabIndex={-1} className="settings-page-title">{title}</h2>
         {navigation}
-      </div> : <h2 className="settings-page-title settings-page-layout">{title}</h2>}
+      </div> : <h2 tabIndex={-1} className="settings-page-title settings-page-layout">{title}</h2>}
     </div>}
-    <div className="settings-page-body">
+    <div className="settings-page-body" key={page}>
       <div className="settings-page-layout">{children}</div>
     </div>
   </>;
 }
 
 export function SettingsRouter({ activePage, onNavigate, apiSaveAction, apiSaveError, apiSaving, openCurrentConnection,
-  onCurrentConnectionHandled, onApiEditorClosed }: SettingsRouterProps) {
+  onCurrentConnectionHandled, onApiEditorClosed, proposalEdits, onOpenLibrary = useNavigationStore.getState().openLibrary }: SettingsRouterProps) {
+  const group = parentOf(activePage);
   const page = settingsRegistry.pages[activePage];
   const PageComponent = page?.component;
 
   return (
     <div className="settings-router">
       <SettingsNav activePage={activePage} onNavigate={onNavigate} />
-      <div className="settings-content" key={activePage}>
+      <div className="settings-content">
         {PageComponent === PersonalitySettings ? (
-          <PersonalitySettings renderFrame={(contents, navigation) => (
-            <SettingsPageFrame title={page.title} navigation={navigation}>{contents}</SettingsPageFrame>
+          <PersonalitySettings onNavigateMemory={() => onNavigate('memory')} renderFrame={(contents, navigation) => (
+            <SettingsPageFrame page={activePage} title={page.title} navigation={navigation}>{contents}</SettingsPageFrame>
           )} />
         ) : (
-          <SettingsPageFrame title={page?.title}>
+          <SettingsPageFrame page={activePage} title={group?.title ?? page?.title}
+            navigation={group && <SettingsSectionNav activePage={activePage} onNavigate={onNavigate} />}>
             {activePage === 'api' && PageComponent === ApiSettings ? <ApiSettings saveAction={apiSaveAction} saveError={apiSaveError}
               saving={apiSaving} openCurrentConnection={openCurrentConnection} onCurrentConnectionHandled={onCurrentConnectionHandled}
               onEditorClosed={onApiEditorClosed} />
+              : PageComponent === DefaultWorkModeSettings ? <ConversationSettings onOpenLibrary={onOpenLibrary}
+                onEdit={() => onNavigate('personality')} />
+              : PageComponent === MemorySettings ? <MemorySettings onOpenLibrary={onOpenLibrary} proposalEdits={proposalEdits} />
               : PageComponent ? <PageComponent /> : <p className="settings-page-not-found">找不到此设置页面</p>}
           </SettingsPageFrame>
         )}

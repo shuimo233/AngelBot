@@ -1,45 +1,122 @@
 .text-attachment-details {
+  --file-ink: var(--ui-accent-text);
+  display: flex;
+  align-items: center;
+  gap: 9px;
   min-width: 0;
-  border: 1px solid var(--color-border-muted);
-  border-radius: var(--radius-control);
-  background: var(--color-surface);
-}
-
-.text-attachment-details summary {
+  max-width: 100%;
   padding: 7px 10px;
-  overflow-wrap: anywhere;
-  font-size: 12px;
-  cursor: pointer;
+  border-radius: var(--ui-radius-control);
+  background: transparent;
+  color: var(--ui-text);
+  font-size: var(--ui-size-sm);
+  text-align: left;
 }
 
-.text-attachment-details small {
-  margin-left: 8px;
-  color: var(--color-muted);
-  font-size: 12px;
+.text-attachment-details[data-icon="table"] { --file-ink: var(--ui-success); }
+.text-attachment-details[data-icon="pdf"] { --file-ink: var(--ui-danger); }
+.text-attachment-details[data-icon="code"] { --file-ink: var(--ui-warning); }
+
+.text-attachment-icon {
+  width: 23px;
+  height: 25px;
+  flex: none;
+  stroke: var(--file-ink);
+  fill: none;
+  stroke-width: 1.45;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.text-attachment-icon path:first-child { fill: color-mix(in srgb, var(--file-ink) 7%, transparent); }
+.text-attachment-icon path:nth-child(2) { fill: color-mix(in srgb, var(--file-ink) 15%, transparent); }
+
+.text-attachment-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  line-height: 1.35;
+}
+
+.text-attachment-name,
+.text-attachment-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.text-attachment-name { font-weight: var(--ui-weight-title); }
+.text-attachment-meta {
+  color: var(--ui-text-secondary);
+  font-size: var(--ui-size-caption);
+  font-weight: var(--ui-weight-read);
+  font-variant-numeric: tabular-nums;
+}
+
+.text-attachment-details:hover { background: var(--ui-hover); }
+.text-attachment-details:focus-visible,
+.text-attachment-preview pre:focus-visible {
+  outline: 2px solid var(--ui-focus);
+  outline-offset: -2px;
+}
+
+.ui-dialog.text-attachment-preview {
+  width: min(46rem, 100%);
+  padding: clamp(12px, 3vw, 22px);
+}
+
+.text-attachment-preview .ui-dialog-header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+.text-attachment-preview .ui-dialog-title {
+  margin: 0;
+  min-width: 0;
+  flex: 1 1 12rem;
+  overflow-wrap: anywhere;
+  color: var(--ui-morning-ink);
+}
+
+.text-attachment-preview-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-inline-start: auto;
+}
+.text-attachment-preview-actions svg {
+  width: 16px;
+  height: 16px;
+  stroke: currentColor;
+  stroke-width: 1.65;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  fill: none;
 }
 
 .text-attachment-details__note {
-  margin: 0;
-  padding: 4px 10px 8px;
-  color: var(--color-text-secondary);
-  font-size: 12px;
-  line-height: 1.5;
+  margin: 4px 0 14px;
+  color: var(--ui-text-secondary);
+  font-size: var(--ui-size-caption);
+  line-height: 1.6;
 }
+.text-attachment-details__note p { margin: 4px 0 0; }
 
-.text-attachment-details pre {
-  max-height: 180px;
+.text-attachment-preview pre {
+  min-height: 3rem;
+  max-height: min(58dvh, 38rem);
   margin: 0;
-  padding: 8px 10px;
+  padding: 14px 16px;
   overflow: auto;
+  overscroll-behavior: contain;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  border-top: 1px solid var(--color-border-muted);
-  font-size: 12px;
-  line-height: 1.5;
-}
-
-.text-attachment-details summary:focus-visible,
-.text-attachment-details pre:focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: -2px;
+  tab-size: 4;
+  border: 1px solid var(--color-border-muted);
+  border-radius: var(--ui-radius-control);
+  background: var(--ui-canvas);
+  color: var(--ui-text);
+  font: var(--ui-size-sm)/1.75 var(--ui-font-mono);
+  user-select: text;
 }

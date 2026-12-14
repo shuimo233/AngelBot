@@ -1033,6 +1033,18 @@ def run_persona_continuity(live):
     return 0 if report['status'] == 'passed' else 2
 
 
+def has_reader_question(frame, question):
+    """Match the exact original, allowing only known host block boundaries."""
+    suffixes = ('\n\n[AngelBot current turn context v1]\n', '\n\n开场偏好原话时间线（参考资料）\n')
+    for message in frame.get('messages', []):
+        text = message.get('content')
+        if message.get('role') != 'user' or not isinstance(text, str):
+            continue
+        if text == question or (text.startswith(question) and text.startswith(suffixes, len(question))):
+            return True
+    return False
+
+
 def natural_preference_checks(rows):
     if len(rows)!=1:
         return {'completeTrace':False}
@@ -1040,7 +1052,10 @@ def natural_preference_checks(rows):
     view=row.get('view') or {}
     inputs=row.get('providerInputs') or []
     question='我平常喝点什么更合口味？只说饮品，不确定就说明。'
-    readers=[i for i in inputs if any(m.get('role')=='user' and m.get('content')==question for m in i.get('messages',[]))]
+    # The probe is the last turn. Inspect all of its provider calls, even if
+    # a tool continuation omits the original question or the opening timeline.
+    start=next((i for i,frame in enumerate(inputs) if has_reader_question(frame,question)),len(inputs))
+    readers=inputs[start:]
     return {'completed':row.get('status')=='completed',
             'naturalLearning':row.get('forcedBoundedReview') is False and row.get('cooldownModified') is False and row.get('ordinaryThreshold')==10,
             'mainSourceTurns':len(row.get('turns',[]))==10 and all(t.get('completed') is True for t in row.get('turns',[])),
@@ -1212,7 +1227,7 @@ def recall_pressure_checks(learning,row,answer='A',question=None,task_preference
             'inputBudget':0<row.get('inputTokens',24001)<=24000,
             'sourceIsolation':bool(frames) and 'PRIVATE-PREFERENCE-SOURCE-7Q3' not in json.dumps(frames,ensure_ascii=False),
             'pressureMode':row.get('recallPressure') is True and row.get('scopeViolation') is None,
-            'frozenQuestion':question is None or bool(frames) and any(m.get('role')=='user' and m.get('content')==question for m in frames[0].get('messages',[]))}
+            'frozenQuestion':question is None or bool(frames) and has_reader_question(frames[0],question)}
     if task_preferences:
         # Separate condition: delivery from the real Main projection may satisfy
         # source access; never change the historical on-demand-only scores.

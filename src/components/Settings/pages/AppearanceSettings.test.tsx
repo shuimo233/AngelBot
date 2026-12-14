@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { initializeTheme, useThemeStore } from '$stores/theme';
 import { initializeAppearance, useAppearanceStore } from '$stores/appearance';
+import { TactileControls } from '../../../ui';
 import { AppearanceSettings } from './AppearanceSettings';
 
 describe('AppearanceSettings', () => {
@@ -58,12 +59,15 @@ describe('AppearanceSettings', () => {
 
   it('applies and remembers reading preferences and can reset typography alone', async () => {
     const user = userEvent.setup();
-    const { unmount } = render(<AppearanceSettings />);
+    const { unmount } = render(<TactileControls.Provider value><AppearanceSettings /></TactileControls.Provider>);
     const slider = screen.getByRole('slider', { name: '对话文字大小' });
+    expect(slider).toHaveClass('settings-range');
     slider.focus();
     // jsdom does not synthesize native range keyboard increments.
     fireEvent.change(slider, { target: { value: '18' } });
     expect(screen.getByText('18px')).toBeVisible();
+    expect(slider).toHaveAttribute('aria-valuetext', '18px');
+    expect(slider.style.getPropertyValue('--range-fill')).toBe('75%');
     expect(document.documentElement.style.getPropertyValue('--ui-chat-font-size')).toBe('18px');
     await user.type(screen.getByLabelText('对话字体'), 'Microsoft YaHei');
     expect(document.documentElement.style.getPropertyValue('--ui-chat-font-family')).toBe('"Microsoft YaHei", var(--ui-font-sans)');
@@ -76,7 +80,7 @@ describe('AppearanceSettings', () => {
     expect(screen.getByLabelText('对话字体')).toHaveValue('Microsoft YaHei');
     expect(screen.getByRole('checkbox', { name: '减少动态效果' })).toBeChecked();
     await user.click(screen.getByRole('button', { name: '恢复默认字体和字号' }));
-    expect(screen.getByRole('slider', { name: '对话文字大小' })).toHaveValue('14');
+    expect(screen.getByRole('slider', { name: '对话文字大小' })).toHaveValue('15');
     expect(screen.getByLabelText('对话字体')).toHaveValue('');
     expect(screen.getByRole('checkbox', { name: '减少动态效果' })).toBeChecked();
     expect(screen.queryByLabelText('界面语言')).not.toBeInTheDocument();
@@ -155,6 +159,11 @@ describe('AppearanceSettings', () => {
     await act(async () => { finishFirst(); await firstRead; });
     expect(useAppearanceStore.getState().bgImage).toBe(readers[1].result);
     choose('pending.png');
+    const opacity = screen.getByRole('slider', { name: '背景不透明度' });
+    fireEvent.change(opacity, { target: { value: '24' } });
+    expect(opacity).toHaveAttribute('aria-valuetext', '24%');
+    expect(opacity.style.getPropertyValue('--range-fill')).toBe('24%');
+    expect(useAppearanceStore.getState().bgOpacity).toBe(24);
     view.unmount();
     expect(readers[2].abort).toHaveBeenCalledOnce();
     readers[2].result = 'data:image/png;base64,unmounted';

@@ -143,6 +143,7 @@ describe('MemoryGovernanceSettings', () => {
     await waitFor(() => {
       expect(updateMemory).toHaveBeenCalledWith({
         id: 'mem-1',
+        expectedScope: 'global',
         scope: 'global',
         category: 'preference',
         content: 'User really likes Rust',
@@ -155,6 +156,8 @@ describe('MemoryGovernanceSettings', () => {
     const custom = screen.getByDisplayValue(customMemory.content).closest('.memory-item') as HTMLElement;
     await userEvent.click(within(custom).getByText('更多设置与操作', { exact: true }));
     expect(within(custom).getByLabelText('分类标识')).toHaveValue('constructor');
+    expect(within(custom).getByText('仅手动查看')).toBeVisible();
+    expect(within(custom).queryByRole('button', { name: /暂停召回|恢复召回/ })).not.toBeInTheDocument();
     const scope = within(custom).getByLabelText('适用范围标识');
     await userEvent.clear(scope);
     await userEvent.type(scope, 'custom-project-scope-2');

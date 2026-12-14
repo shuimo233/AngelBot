@@ -2,8 +2,8 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { createAutomation, createMaaAutomation, deleteAutomation, getAutomationRuns, getAutomationDashboard, restoreAutomationSchedule, runAutomationNow, setAutomationEnabled, stopAutomationRun, updateAutomationDailyTime, type Automation, type AutomationRun, type ManualAutomationStart } from '$lib/commands/automation';
-import { getDesktopTrustedApps, type TrustedDesktopApp } from '$lib/commands/desktop';
+import { createAutomation, createMaaAutomation, deleteAutomation, getAutomationRun, getAutomationRunSummaries, getAutomationDashboard, restoreAutomationSchedule, runAutomationNow, setAutomationEnabled, setMaaAutoUpdate, stopAutomationRun, updateAutomationDailyTime, type Automation, type AutomationRun, type AutomationRunSummary, type ManualAutomationStart } from '$lib/commands/automation';
+import { getDesktopTrustedApps } from '$lib/commands/desktop';
 import { AUTOMATIONS_UPDATED_EVENT } from '$lib/automation-events';
 import { getWorkspaces } from '$lib/commands/workspace';
 import { useNavigationStore } from '$stores/navigation';
@@ -12,18 +12,19 @@ import { useMessagesStore } from '$stores/messages';
 import { useWorkspacesStore } from '$stores/workspaces';
 import { AutomationPage } from './AutomationPage';
 import { formatScheduleTime } from './dailySchedule';
-import { getAutomationRun } from '$lib/commands/automation';
 import { getAutostart, setAutostart } from '$lib/commands/settings';
 import { open } from '@tauri-apps/plugin-dialog';
 
 vi.mock('$lib/commands/settings', () => ({ getAutostart: vi.fn(), setAutostart: vi.fn() }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }));
+vi.mock('$lib/commands/desktop', () => ({ getDesktopTrustedApps: vi.fn() }));
 
 vi.mock('$lib/commands/automation', () => ({
   createAutomation: vi.fn(),
   createMaaAutomation: vi.fn(),
+  setMaaAutoUpdate: vi.fn(),
   deleteAutomation: vi.fn(),
-  getAutomationRuns: vi.fn(),
+  getAutomationRunSummaries: vi.fn(),
   getAutomationRun: vi.fn(),
   getAutomationDashboard: vi.fn(),
   restoreAutomationSchedule: vi.fn(),
@@ -36,18 +37,25 @@ vi.mock('$lib/commands/automation', () => ({
 vi.mock('$lib/commands/workspace', () => ({
   getWorkspaces: vi.fn(),
 }));
-vi.mock('$lib/commands/desktop', () => ({ getDesktopTrustedApps: vi.fn() }));
 
 // Scenario builders only: production receives a joined dashboard, never N histories.
 // Priority itself is covered by the Rust read-projection tests.
 const getAutomationsMock = vi.fn<() => Promise<Automation[]>>();
 const getAutomationRunsMock = vi.fn<(id: string) => Promise<AutomationRun[]>>();
 const getDashboardMock = vi.mocked(getAutomationDashboard);
-const getHistoryMock = vi.mocked(getAutomationRuns);
+const getHistoryMock = vi.mocked(getAutomationRunSummaries);
+const getReceiptMock = vi.mocked(getAutomationRun);
+
+function summaries(runs: AutomationRun[]): AutomationRunSummary[] {
+  return runs.map(({ output: _output, ...summary }) => summary);
+}
+
+function setHistory(runs: AutomationRun[]) {
+  getHistoryMock.mockResolvedValue(summaries(runs));
+  getReceiptMock.mockImplementation(async (_workspaceId, _automationId, id) => runs.find(run => run.id === id) ?? null);
+}
 const getWorkspacesMock = vi.mocked(getWorkspaces);
 const createAutomationMock = vi.mocked(createAutomation);
-const createMaaAutomationMock = vi.mocked(createMaaAutomation);
-const getDesktopTrustedAppsMock = vi.mocked(getDesktopTrustedApps);
 const runAutomationNowMock = vi.mocked(runAutomationNow);
 const setAutomationEnabledMock = vi.mocked(setAutomationEnabled);
 const stopAutomationRunMock = vi.mocked(stopAutomationRun);
@@ -74,22 +82,21 @@ const scriptAutomation = {
   triggerKind: 'schedule', triggerValue: '每天 18:00', enabled: true, scriptPath: 'scripts/daily.ps1',
 };
 const maaAutomation = { ...scriptAutomation, id: 'daily-maa', title: 'MAA 日常队列', executorKind: 'maa', scriptPath: undefined, timeoutSeconds: 3600 };
-const trustedMaa: TrustedDesktopApp = {
-  id: 'trusted-maa', displayName: '我的 MAA', executablePath: 'C:\\Tools\\Maa.exe', capabilities: ['launch'],
-  draftSelector: null, enabled: true, createdAt: 1, updatedAt: 2,
-};
 // Creation is deliberately secondary to the task list. Exercise the visible
 // disclosure before querying fields; do not force test-only component state.
-function openCreation(executor: 'script' | 'agent' | 'maa' = 'script') {
+function openCreation(executor: 'script' | 'agent' = 'script') {
   const create = screen.queryByRole('button', { name: '添加自动化' });
   if (create) fireEvent.click(create);
-  if (executor === 'script') fireEvent.click(screen.getByRole('radio', { name: '运行本地脚本' }));
-  if (executor === 'maa') fireEvent.click(screen.getByRole('radio', { name: '明日方舟日常（MAA）' }));
+  fireEvent.click(screen.getByRole('radio', { name: executor === 'agent' ? '使用模型' : '不使用模型' }));
 }
 
 function taskNameInput() {
   openCreation();
   return screen.getByLabelText('任务名称');
+}
+
+function taskDetails() {
+  return within(screen.getByRole('dialog', { name: / · 任务详情$/ }));
 }
 
 async function openDetails(title?: string) {
@@ -100,19 +107,24 @@ async function openDetails(title?: string) {
   return screen.findByRole('dialog', { name });
 }
 
-async function openHistoryFor(_user: ReturnType<typeof userEvent.setup>, title: string) {
-  return within(await openDetails(title)).findByRole('region', { name: '运行记录' });
+async function openHistoryFor(user: ReturnType<typeof userEvent.setup>, title?: string) {
+  const dialog = within(await openDetails(title));
+  await user.click(dialog.getByRole('tab', { name: '运行记录' }));
+  return dialog.findByRole('region', { name: '运行记录' });
 }
 
 describe('AutomationPage', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(getDesktopTrustedApps).mockResolvedValue([]);
     sessionStorage.clear();
     vi.mocked(getAutostart).mockResolvedValue(false);
     vi.mocked(setAutostart).mockResolvedValue(undefined);
     getAutomationsMock.mockResolvedValue([]);
     getAutomationRunsMock.mockResolvedValue([]);
-    getHistoryMock.mockResolvedValue([]);
+    getHistoryMock.mockReset();
+    getReceiptMock.mockReset();
+    setHistory([]);
     getDashboardMock.mockImplementation(async (pendingRequests = []) => {
       const items = await Promise.all((await getAutomationsMock()).map(async item => {
       const runs = await getAutomationRunsMock(item.id);
@@ -127,9 +139,7 @@ describe('AutomationPage', () => {
       return { ...item, latestRun, lastSkippedAt: runs[0]?.status === 'skipped' ? runs[0].startedAt : null, lastMissedAt: runs[0]?.status === 'missed' ? runs[0].scheduledAt : null };
       }), acceptedRequests: items.flatMap(({ matched }) => matched ? [matched] : []) };
     });
-    getDesktopTrustedAppsMock.mockReset().mockResolvedValue([]);
     vi.mocked(open).mockResolvedValue(null);
-    createMaaAutomationMock.mockReset().mockResolvedValue(maaAutomation);
     runAutomationNowMock.mockResolvedValue({ status: 'accepted' });
     setAutomationEnabledMock.mockResolvedValue(undefined);
     stopAutomationRunMock.mockResolvedValue(undefined);
@@ -156,6 +166,106 @@ describe('AutomationPage', () => {
     });
   });
 
+  it('surfaces attention above upcoming work and opens the relevant receipt without running the task', async () => {
+    const upcoming = { ...scriptAutomation, id: 'upcoming-script', title: '整理待归档文件', nextRunAt: 1_789_779_620 };
+    const completed = { ...agentAutomation, id: 'complete-agent', title: '整理本周记录' };
+    const issue = { ...scriptAutomation, id: 'failed-script', title: '同步研究笔记', enabled: false };
+    const failed = { id: 'failed-receipt', status: 'failed', summary: '源目录暂不可用', output: '', startedAt: 1_789_779_600 };
+    const done = { id: 'complete-receipt', status: 'completed', summary: '已整理', output: '', startedAt: 1_789_779_601 };
+    getAutomationsMock.mockResolvedValue([upcoming, completed, issue]);
+    getAutomationRunsMock.mockImplementation(async id => id === issue.id ? [failed] : id === completed.id ? [done] : []);
+    setHistory([failed, done]);
+
+    const user = userEvent.setup();
+    render(<AutomationPage />);
+    const problemCard = await screen.findByRole('article', { name: issue.title });
+    expect(screen.getAllByRole('article').map(card => card.getAttribute('aria-label'))).toEqual([issue.title, completed.title, upcoming.title]);
+    expect(screen.getByRole('heading', { name: '待处理' })).toBeVisible();
+    expect(screen.getByRole('heading', { name: '其他任务' })).toBeVisible();
+    expect(within(problemCard).getByLabelText('最近结果')).toHaveTextContent('执行失败');
+    expect(within(problemCard).getByLabelText('执行计划')).toHaveTextContent('已暂停');
+    expect(within(problemCard).getByText(failed.summary)).toBeVisible();
+    expect(within(screen.getByRole('article', { name: completed.title })).getByLabelText('最近结果')).toHaveTextContent('已完成');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(getHistoryMock).not.toHaveBeenCalled();
+
+    const reasonLine = within(problemCard).getByText(failed.summary).parentElement!;
+    const historyButton = within(reasonLine).getByRole('button', { name: `${issue.title} · 查看记录` });
+    expect(within(problemCard).getAllByRole('button', { name: /查看记录/ })).toEqual([historyButton]);
+    const plan = within(problemCard).getByRole('group', { name: `${issue.title} 计划管理` });
+    expect(within(plan).getByRole('switch')).not.toBeChecked();
+    expect(within(plan).getByRole('button', { name: `删除 ${issue.title}` })).toBeEnabled();
+    expect(plan).not.toContainElement(historyButton);
+    historyButton.focus();
+    await user.keyboard('{Enter}');
+    const dialog = await screen.findByRole('dialog', { name: `${issue.title} · 任务详情` });
+    expect(within(dialog).getByRole('tab', { name: '运行记录', selected: true })).toBeVisible();
+    await waitFor(() => expect(getReceiptMock).toHaveBeenCalledWith(issue.workspaceId, issue.id, failed.id));
+    expect(await within(dialog).findByText(failed.summary)).toBeVisible();
+    expect(useReceiptNotices.getState().seen[receiptNoticeKey(issue.workspaceId, issue.id)]).toBe(failed.id);
+    await user.keyboard('{Escape}');
+    expect(historyButton).toHaveFocus();
+    expect(runAutomationNowMock).not.toHaveBeenCalled();
+  });
+
+  it('keeps an Agent failure receipt next to the reason and its workspace action outside schedule management', async () => {
+    const issue = { ...agentAutomation, title: '整理访谈摘录' };
+    const failed = { id: 'interview-failure', status: 'failed', summary: '会议记录缺少日期', output: '', startedAt: 10 };
+    getAutomationsMock.mockResolvedValue([issue]);
+    getAutomationRunsMock.mockResolvedValue([failed]);
+    setHistory([failed]);
+    render(<AutomationPage />);
+    const row = within(await screen.findByRole('article', { name: issue.title }));
+    const record = within(row.getByText(failed.summary).parentElement!).getByRole('button', { name: /查看记录/ });
+    const next = row.getByRole('button', { name: `${issue.title} · 继续处理` });
+    expect(row.getByRole('group', { name: `${issue.title} 计划管理` })).not.toContainElement(next);
+    await userEvent.click(record);
+    const dialog = await screen.findByRole('dialog', { name: `${issue.title} · 任务详情` });
+    expect(await within(dialog).findByText(failed.summary)).toBeVisible();
+    expect(getReceiptMock).toHaveBeenCalledWith(issue.workspaceId, issue.id, failed.id);
+    await userEvent.click(within(dialog).getByRole('button', { name: '关闭' }));
+    expect(record).toHaveFocus();
+    expect(useWorkspacesStore.getState().openWorkspace).not.toHaveBeenCalled();
+    expect(runAutomationNowMock).not.toHaveBeenCalled();
+  });
+
+  it('leads with ongoing work, then the newest receipt when nothing needs a decision', async () => {
+    const running = { ...agentAutomation, id: 'running', title: '整理笔记' };
+    const recent = { ...agentAutomation, id: 'recent', title: '本周摘录' };
+    const earlier = { ...agentAutomation, id: 'earlier', title: '上次摘录' };
+    const scheduled = { ...scriptAutomation, nextRunAt: 5 };
+    getAutomationsMock.mockResolvedValue([scheduled, earlier, recent, running]);
+    getAutomationRunsMock.mockImplementation(async id => id === scheduled.id ? [] : [{
+      id: id + '-run', status: id === running.id ? 'running' : 'completed', summary: '已登记', output: '',
+      startedAt: id === recent.id ? 40 : 20,
+    }]);
+    render(<AutomationPage />);
+    await screen.findByRole('heading', { name: '进行中' });
+    expect(screen.getAllByRole('article').map(card => card.getAttribute('aria-label')))
+      .toEqual([running.title, recent.title, earlier.title, scheduled.title]);
+    getAutomationsMock.mockResolvedValue([scheduled, earlier, recent]);
+    fireEvent(window, new Event(AUTOMATIONS_UPDATED_EVENT));
+    await screen.findByRole('heading', { name: '最近结果' });
+    expect(screen.getAllByRole('article')[0]).toHaveAccessibleName(recent.title);
+    expect(getHistoryMock).not.toHaveBeenCalled();
+    expect(runAutomationNowMock).not.toHaveBeenCalled();
+  });
+
+  it('dispatches a visible run shortcut through the same task-specific request', async () => {
+    const second = { ...scriptAutomation, id: 'second-script', title: '检查备份' };
+    getAutomationsMock.mockResolvedValue([scriptAutomation, second]);
+    runAutomationNowMock.mockResolvedValueOnce({ status: 'rejected', error: '当前脚本不可用' });
+    render(<AutomationPage />);
+
+    const user = userEvent.setup();
+    const shortcut = await screen.findByRole('button', { name: '检查备份 · 立即执行' });
+    await user.click(shortcut);
+    expect(runAutomationNowMock.mock.calls).toEqual([[second.id, expect.any(String)]]);
+    const row = within(screen.getByRole('article', { name: second.title }));
+    expect(await row.findByRole('alert')).toHaveTextContent('当前脚本不可用');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
   it('links to the conversation and preserves the manual draft', async () => {
     const user = userEvent.setup();
     render(<AutomationPage />);
@@ -163,7 +273,6 @@ describe('AutomationPage', () => {
     expect(screen.queryByRole('button', { name: '解析' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '一句话创建' })).not.toBeInTheDocument();
     expect(screen.queryByLabelText('任务名称')).not.toBeInTheDocument();
-    expect(getDesktopTrustedAppsMock).not.toHaveBeenCalled();
     await user.type(taskNameInput(), '整理日常文件');
     expect(screen.getByRole('heading', { name: '任务' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: '脚本' })).toBeInTheDocument();
@@ -171,9 +280,6 @@ describe('AutomationPage', () => {
     expect(screen.queryByRole('button', { name: '选择目录' })).not.toBeInTheDocument();
     expect(screen.queryByLabelText('参数（每行一个）')).not.toBeInTheDocument();
     expect(screen.queryByRole('combobox', { name: '任务类型' })).not.toBeInTheDocument();
-    expect(screen.getByRole('radio', { name: '明日方舟日常（MAA）' })).toBeVisible();
-    expect(screen.queryByLabelText('可信 MAA')).not.toBeInTheDocument();
-    expect(getDesktopTrustedAppsMock).not.toHaveBeenCalled();
     await user.click(screen.getByRole('button', { name: '返回任务' }));
     await user.click(screen.getByRole('button', { name: '添加自动化' }));
     expect(screen.getByLabelText('任务名称')).toHaveValue('整理日常文件');
@@ -196,137 +302,18 @@ describe('AutomationPage', () => {
     expect(useNavigationStore.getState().currentPage).toBe('chat');
     expect(useWorkspacesStore.getState().openWorkspace).not.toHaveBeenCalled();
     expect(createAutomationMock).not.toHaveBeenCalled();
-    expect(createMaaAutomationMock).not.toHaveBeenCalled();
   });
 
-  it('saves one daily MAA schedule without a model or starting the queue', async () => {
-    const user = userEvent.setup();
-    const nextRunAt = 1_793_452_800;
-    const persisted = { ...maaAutomation, title: '明日方舟日常', nextRunAt, lastRunAt: undefined };
-    let finishSave!: (item: Automation) => void;
-    createMaaAutomationMock.mockImplementationOnce(() => new Promise(resolve => { finishSave = resolve; }));
-    getDesktopTrustedAppsMock.mockResolvedValue([trustedMaa, { ...trustedMaa, id: 'other', displayName: '别的程序', executablePath: 'C:/Apps/not-maa.exe' }]);
-    render(<AutomationPage />);
-    openCreation('maa');
-    await screen.findByRole('option', { name: '我的 MAA' });
-    expect(screen.queryByRole('option', { name: '别的程序' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('radio', { name: '登录 Windows 时' })).not.toBeInTheDocument();
-    expect(screen.queryByLabelText('任务说明')).not.toBeInTheDocument();
-    expect(screen.getByText(/按日程运行 MAA 中已勾选的任务，无需模型/)).toBeVisible();
-
-    const save = screen.getByRole('button', { name: '保存 MAA 日程' });
-    expect(save).toBeEnabled();
-    expect(screen.getByLabelText('可信 MAA')).toHaveValue('trusted-maa');
-    expect(screen.getByLabelText('可信 MAA')).toHaveAccessibleDescription(trustedMaa.executablePath);
-    await user.selectOptions(screen.getByLabelText('归属空间'), 'project-a');
-    const simulator = screen.getByRole('checkbox', { name: '按需启动已配置的模拟器' });
-    expect(simulator).not.toBeChecked();
-    await user.click(simulator);
-    await user.click(screen.getByRole('button', { name: '选择执行时间' }));
-    await user.click(screen.getByRole('button', { name: '18 时' }));
-    await user.click(screen.getByRole('button', { name: '00 分' }));
-    await user.click(screen.getByRole('button', { name: '确定' }));
-    act(() => { fireEvent.click(save); fireEvent.click(save); });
-    expect(screen.getByRole('button', { name: '保存中…' })).toBeDisabled();
-    expect(createMaaAutomationMock).toHaveBeenCalledTimes(1);
-    expect(createMaaAutomationMock).toHaveBeenCalledWith({ title: '明日方舟日常', triggerValue: '每天 18:00', workspaceId: 'project-a', appId: 'trusted-maa', launchEmulator: true,
-      expectedApp: { executablePath: trustedMaa.executablePath, revision: trustedMaa.updatedAt } });
-    getAutomationsMock.mockResolvedValue([persisted]);
-    await act(async () => finishSave(persisted));
-
-    const item = await screen.findByRole('article', { name: '明日方舟日常' });
-    expect(screen.getAllByRole('article', { name: '明日方舟日常' })).toHaveLength(1);
-    expect(within(item).getByLabelText('执行计划')).toHaveTextContent(
-      new Date(nextRunAt * 1000).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }),
-    );
-    const details = within(await openDetails('明日方舟日常'));
-    expect(details.getByRole('button', { name: /更改.*每天 18:00/ })).toBeVisible();
-    expect(details.getByText('MAA 当前任务队列 · 项目 A')).toBeVisible();
-    expect(createAutomationMock).not.toHaveBeenCalled();
-    expect(runAutomationNowMock).not.toHaveBeenCalled();
-    expect(setAutostart).not.toHaveBeenCalled();
-  });
-
-  it('leaves MAA creation with no side effects and preserves the draft', async () => {
-    getDesktopTrustedAppsMock.mockResolvedValue([trustedMaa]);
-    render(<AutomationPage />);
-    openCreation('maa');
-    await screen.findByRole('option', { name: '我的 MAA' });
-    fireEvent.change(screen.getByLabelText('可信 MAA'), { target: { value: 'trusted-maa' } });
-    fireEvent.change(screen.getByLabelText('任务名称（选填）'), { target: { value: '我的日程' } });
-    fireEvent.click(screen.getByRole('button', { name: '返回任务' }));
-    expect(await screen.findByText('暂无自动化任务')).toBeVisible();
-    expect(createMaaAutomationMock).not.toHaveBeenCalled();
-    expect(runAutomationNowMock).not.toHaveBeenCalled();
-    openCreation('maa');
-    expect(await screen.findByRole('option', { name: '我的 MAA' })).toBeInTheDocument();
-    expect(screen.getByLabelText('任务名称（选填）')).toHaveValue('我的日程');
-  });
-
-  it('requires an explicit choice between eligible MAA apps and shows the selected path before saving', async () => {
-    const other = { ...trustedMaa, id: 'other-maa', executablePath: 'D:/Tools/MAA.exe', updatedAt: 7 };
-    const changed = { ...other, executablePath: 'E:/Tools/MAA.exe', updatedAt: 8 };
-    getDesktopTrustedAppsMock.mockResolvedValueOnce([trustedMaa, other]).mockResolvedValueOnce([trustedMaa, changed]);
-    createMaaAutomationMock.mockRejectedValueOnce('可信 MAA 已变更，请刷新并重新选择。');
-    render(<AutomationPage />);
-    openCreation('maa');
-    await screen.findByRole('option', { name: /D:\/Tools\/MAA.exe/ });
-    const app = screen.getByLabelText('可信 MAA');
-    const save = screen.getByRole('button', { name: '保存 MAA 日程' });
-    expect(app).toHaveValue('');
-    expect(save).toBeDisabled();
-    fireEvent.change(app, { target: { value: other.id } });
-    expect(app).toHaveAccessibleDescription(other.executablePath);
-    expect(save).toBeEnabled();
-    fireEvent.click(save);
-    expect(await screen.findByRole('alert')).toHaveTextContent('可信 MAA 已变更');
-    expect(createMaaAutomationMock).toHaveBeenCalledTimes(1);
-    expect(createMaaAutomationMock).toHaveBeenCalledWith(expect.objectContaining({
-      appId: other.id, expectedApp: { executablePath: other.executablePath, revision: other.updatedAt },
-    }));
-    fireEvent.click(screen.getByRole('button', { name: '刷新可信应用' }));
-    await screen.findByRole('option', { name: /E:\/Tools\/MAA.exe/ });
-    expect(app).toHaveValue('');
-    expect(save).toBeDisabled();
-    fireEvent.change(app, { target: { value: changed.id } });
-    expect(app).toHaveAccessibleDescription(changed.executablePath);
-    fireEvent.click(save);
-    await waitFor(() => expect(createMaaAutomationMock).toHaveBeenLastCalledWith(expect.objectContaining({
-      appId: changed.id, expectedApp: { executablePath: changed.executablePath, revision: changed.updatedAt },
-    })));
-    expect(runAutomationNowMock).not.toHaveBeenCalled();
-  });
-
-  it('blocks missing and disabled trusted MAA apps and leaves native revalidation authoritative', async () => {
-    getDesktopTrustedAppsMock.mockResolvedValueOnce([]).mockResolvedValueOnce([{ ...trustedMaa, enabled: false }]).mockResolvedValue([trustedMaa]);
-    createMaaAutomationMock.mockRejectedValueOnce('MAA 已停用或未授予打开应用权限');
-    render(<AutomationPage />);
-    openCreation('maa');
-    expect(await screen.findByText('尚未添加可信的 MAA.exe。')).toBeVisible();
-    const save = screen.getByRole('button', { name: '保存 MAA 日程' });
-    expect(save).toBeDisabled();
-    fireEvent.click(screen.getByRole('button', { name: '刷新可信应用' }));
-    expect(await screen.findByRole('option', { name: '我的 MAA（已停用）', hidden: true })).toBeDisabled();
-    expect(screen.getByText('MAA 已停用或缺少「打开应用」权限。')).toBeVisible();
-    expect(save).toBeDisabled();
-    expect(createMaaAutomationMock).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: '刷新可信应用' }));
-    await screen.findByRole('option', { name: '我的 MAA' });
-    fireEvent.change(screen.getByLabelText('可信 MAA'), { target: { value: 'trusted-maa' } });
-    await waitFor(() => expect(save).toBeEnabled());
-    fireEvent.click(save);
-    expect(await screen.findByRole('alert')).toHaveTextContent('MAA 已停用或未授予打开应用权限');
-    expect(screen.getByRole('heading', { name: '添加自动化' })).toBeVisible();
-    expect(runAutomationNowMock).not.toHaveBeenCalled();
-  });
-  it('keeps schedule controls on the row and execution actions inside task details', async () => {
+  it('keeps schedule controls and a shortcut on the row while deferring the full history', async () => {
     const user = userEvent.setup();
     getAutomationsMock.mockResolvedValue([scriptAutomation]);
     render(<AutomationPage />);
     const card = await screen.findByRole('article', { name: '现有脚本' });
     const task = within(card);
     const details = task.getByRole('button', { name: '现有脚本 任务详情' });
-    expect(task.getAllByRole('button')).toEqual([details]);
+    expect(task.getAllByRole('button')).toEqual([
+      details, task.getByRole('button', { name: '现有脚本 · 立即执行' }), task.getByRole('button', { name: '删除 现有脚本' }),
+    ]);
     expect(task.getByRole('switch')).toBeChecked();
     expect(task.queryByText('最近结果')).not.toBeInTheDocument();
     expect(getHistoryMock).not.toHaveBeenCalled();
@@ -334,6 +321,10 @@ describe('AutomationPage', () => {
     expect(dialog).toHaveTextContent(scriptAutomation.scriptPath);
     expect(within(dialog).getByRole('button', { name: '立即执行' })).toBeEnabled();
     expect(within(dialog).getByRole('button', { name: '删除 现有脚本' })).toBeEnabled();
+    const planTab = within(dialog).getByRole('tab', { name: '计划', selected: true });
+    await waitFor(() => expect(planTab).toHaveFocus());
+    await user.keyboard('{ArrowRight}');
+    expect(within(dialog).getByRole('tab', { name: '运行记录', selected: true })).toHaveFocus();
     expect(within(dialog).getByRole('region', { name: '运行记录' })).toBeVisible();
     await user.keyboard('{Escape}');
     expect(details).toHaveFocus();
@@ -362,8 +353,11 @@ describe('AutomationPage', () => {
     const descriptionButton = task.getByRole('button', { name: `${item.title} 任务详情` });
     await user.click(descriptionButton);
     const dialog = await screen.findByRole('dialog', { name: `${item.title} · 任务详情` });
-    expect(within(dialog).getByText((_text, element) => element?.textContent === prompt && element.childElementCount === 0)).toBeVisible();
-    const history = within(dialog).getByRole('region', { name: '运行记录' });
+    const fullDescription = within(dialog).getByText((_text, element) => element?.textContent === prompt && element.childElementCount === 0);
+    expect(fullDescription).toBeVisible();
+    const actions = within(dialog).getByRole('group', { name: '任务操作' });
+    expect(actions.compareDocumentPosition(fullDescription) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const history = await openHistoryFor(user, item.title);
     expect(history).not.toHaveTextContent('最后一行原文');
     expect(getHistoryMock).toHaveBeenCalledWith(item.id);
     await user.click(within(dialog).getByRole('button', { name: '关闭' }));
@@ -379,7 +373,7 @@ describe('AutomationPage', () => {
     render(<AutomationPage />);
     const task = within(await screen.findByRole('article', { name: item.title }));
     expect(task.getByText(item.triggerValue)).toBeVisible();
-    expect(task.queryByText('状态待核对')).not.toBeInTheDocument();
+    expect(task.getByLabelText('最近结果')).toHaveTextContent('状态待核对');
     const detail = within(await openDetails(item.title));
     expect(detail.getByText('状态待核对')).toBeVisible();
     expect(task.queryByText('已完成')).not.toBeInTheDocument();
@@ -405,7 +399,11 @@ describe('AutomationPage', () => {
       const card = await screen.findByRole('article', { name: item.title });
       const task = within(card);
       const details = task.getByRole('button', { name: `${item.title} 任务详情` });
-      expect(task.getAllByRole('button')).toEqual([details]);
+      expect(details).toBeVisible();
+      expect(task.getByRole('button', { name: `删除 ${item.title}` })).toBeVisible();
+      const shortcutLabel = item === reminder ? '查看记录' : item === maa ? undefined : '立即执行';
+      if (shortcutLabel) expect(task.getByRole('button', { name: `${item.title} · ${shortcutLabel}` })).toBeVisible();
+      expect(task.getAllByRole('button')).toHaveLength(shortcutLabel ? 3 : 2);
       expect(task.getByText(kindLabel, { exact: true })).toBeVisible();
       expect(card.querySelector('[data-executor]')).toHaveAttribute('data-executor', item.executorKind);
       expect(card.querySelector('[data-executor]')).toHaveAttribute('aria-hidden', 'true');
@@ -435,7 +433,7 @@ describe('AutomationPage', () => {
       await user.keyboard('{Escape}');
       expect(details).toHaveFocus();
     }
-    expect(getHistoryMock).toHaveBeenCalledTimes(4);
+    expect(getHistoryMock).not.toHaveBeenCalled();
     expect(updateDailyTimeMock).not.toHaveBeenCalled();
     expect(setAutomationEnabledMock).not.toHaveBeenCalled();
     expect(runAutomationNowMock).not.toHaveBeenCalled();
@@ -456,11 +454,12 @@ describe('AutomationPage', () => {
     expect(unmarked).toBeDefined();
     expect(within(unmarked!).queryByText('本地脚本')).not.toBeInTheDocument();
     await userEvent.click(within(unmarked!).getByRole('button', { name: `${title} 任务详情` }));
-    await waitFor(() => expect(getHistoryMock).toHaveBeenCalledWith(legacy.id));
-    expect(getHistoryMock).not.toHaveBeenCalledWith(script.id);
     const dialog = screen.getByRole('dialog', { name: `${title} · 任务详情` });
     expect(dialog).not.toHaveTextContent('未配置脚本');
     expect(dialog).not.toHaveTextContent('daily.ps1');
+    await userEvent.click(within(dialog).getByRole('tab', { name: '运行记录' }));
+    await waitFor(() => expect(getHistoryMock).toHaveBeenCalledWith(legacy.id));
+    expect(getHistoryMock).not.toHaveBeenCalledWith(script.id);
   });
 
   it('confirms deletion from the task card and displays native rejection before retry', async () => {
@@ -470,7 +469,6 @@ describe('AutomationPage', () => {
       getAutomationsMock.mockResolvedValue([]);
     });
     render(<AutomationPage />);
-    await openDetails();
     const remove = await screen.findByRole('button', { name: '删除 现有脚本' });
     await user.click(remove);
     const confirmation = within(screen.getByRole('alertdialog', { name: '删除 现有脚本？' }));
@@ -489,16 +487,34 @@ describe('AutomationPage', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: '刷新' })).toHaveFocus());
   });
 
+  it('returns keyboard focus to a neighboring task when a row is deleted', async () => {
+    const user = userEvent.setup();
+    const first = scriptAutomation;
+    const middle = { ...first, id: 'middle', title: '备份文档' };
+    const last = { ...first, id: 'last', title: '整理收件箱' };
+    getAutomationsMock.mockResolvedValue([first, middle, last]);
+    deleteAutomationMock.mockImplementationOnce(async () => { getAutomationsMock.mockResolvedValue([first, last]); });
+    render(<AutomationPage />);
+
+    await user.click(await screen.findByRole('button', { name: `删除 ${middle.title}` }));
+    await user.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: '删除任务' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: `${last.title} 任务详情` })).toHaveFocus());
+    deleteAutomationMock.mockImplementationOnce(async () => { getAutomationsMock.mockResolvedValue([first]); });
+    await user.click(screen.getByRole('button', { name: `删除 ${last.title}` }));
+    await user.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: '删除任务' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: `${first.title} 任务详情` })).toHaveFocus());
+  });
+
   it('selects generic scripts and working directories while preserving a cancelled selection and surfacing picker failures', async () => {
     const user = userEvent.setup();
     render(<AutomationPage />);
     await user.type(taskNameInput(), '整理文件');
     const instructions = screen.getByRole('button', { name: '脚本说明' });
-    expect(screen.queryByText(/更新源文件后请重新添加脚本/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/更新脚本后请重新添加/)).not.toBeInTheDocument();
     await user.click(instructions);
     const guide = screen.getByRole('dialog', { name: '脚本说明' });
-    expect(guide).toHaveTextContent('保留原文件，只保存脚本副本');
-    expect(guide).toHaveTextContent('配置和模块需自行准备，更新源文件后请重新添加脚本');
+    expect(guide).toHaveTextContent('仅复制脚本，保留原文件');
+    expect(guide).toHaveTextContent('配置和模块需自备，更新脚本后请重新添加');
     await user.keyboard('{Escape}');
     expect(instructions).toHaveFocus();
     vi.mocked(open).mockResolvedValueOnce('C:/approved/report.ps1');
@@ -525,7 +541,6 @@ describe('AutomationPage', () => {
     await user.click(screen.getByRole('button', { name: '选择脚本' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('选择器暂不可用');
     expect(createAutomationMock).not.toHaveBeenCalled();
-    expect(createMaaAutomationMock).not.toHaveBeenCalled();
   });
 
   it('shows script authority inline and submits the latest draft only once per deliberate attempt', async () => {
@@ -536,9 +551,8 @@ describe('AutomationPage', () => {
     await user.type(taskNameInput(), '日报');
     await user.type(screen.getByLabelText('脚本路径'), 'D:/external/report.py');
     const scope = screen.getByRole('region', { name: '运行与授权' });
-    expect(scope).toHaveTextContent('副本会以当前 Windows 用户权限运行，无需逐次确认');
-    expect(within(scope).getByText('模型').nextElementSibling).toHaveTextContent('不使用');
-    expect(within(scope).getByText('结果位置').nextElementSibling).toHaveTextContent('运行记录');
+    expect(scope).toHaveTextContent('脚本副本以当前 Windows 用户权限运行，无需逐次确认');
+    expect(scope).toHaveTextContent('输出见运行记录');
     expect(screen.getByLabelText('脚本路径')).toHaveValue('D:/external/report.py');
     await user.type(screen.getByLabelText('任务名称'), '（修改）');
     expect(createAutomationMock).not.toHaveBeenCalled();
@@ -559,26 +573,40 @@ describe('AutomationPage', () => {
     expect(runAutomationNowMock).not.toHaveBeenCalled();
   });
 
+  it('shows a single retry hint on initial read failure, then shows the refreshed task', async () => {
+    getDashboardMock.mockRejectedValueOnce(new Error('offline'));
+    getAutomationsMock.mockResolvedValue([scriptAutomation]);
+    render(<AutomationPage />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('无法加载自动化任务，请刷新重试');
+    expect(screen.getAllByText(/刷新重试/)).toHaveLength(1);
+    expect(screen.queryByText('暂无自动化任务')).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: '刷新' }));
+    expect(await screen.findByRole('article', { name: scriptAutomation.title })).toBeVisible();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
   it('uses one dashboard read and lazily loads history with explicit failure retry', async () => {
     getDashboardMock.mockResolvedValue({ acceptedRequests: [], items: [{ ...scriptAutomation, latestRun: {
       id: 'head', status: 'completed', summary: '权威回执', startedAt: 1, exitCode: 0,
     }, lastSkippedAt: 2 }] });
-    getHistoryMock.mockRejectedValueOnce(new Error('history unavailable')).mockResolvedValue([{
+    setHistory([{
       id: 'old', status: 'failed', summary: '历史失败', startedAt: 1, output: '历史输出', exitCode: 1,
     }]);
+    getHistoryMock.mockRejectedValueOnce(new Error('history unavailable'));
     render(<AutomationPage />);
     await screen.findByRole('article');
     expect(getDashboardMock).toHaveBeenCalledTimes(1);
     expect(getHistoryMock).not.toHaveBeenCalled();
     await openDetails();
-    const exit = await screen.findByText(/退出码 0/);
-    await screen.findByText('无法读取运行记录。');
-    expect(exit).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    expect(getReceiptMock).not.toHaveBeenCalled();
+    expect(await screen.findByText(/退出码 0/)).toBeVisible();
+    await openHistoryFor(userEvent.setup());
+    await screen.findByText('无法读取运行列表。');
+    fireEvent.click(screen.getByRole('button', { name: '重试列表' }));
     await screen.findByText('历史失败');
-    expect(exit).toBeInTheDocument();
-    expect(screen.getByText('执行失败')).toBeVisible();
-    expect(screen.getByText('脚本已结束')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '执行失败' })).toBeVisible();
+    fireEvent.click(screen.getByRole('tab', { name: '计划' }));
+    expect(taskDetails().getByText('脚本已结束')).toBeInTheDocument();
     expect(getHistoryMock).toHaveBeenCalledTimes(2);
     expect(runAutomationNowMock).not.toHaveBeenCalled();
   });
@@ -598,9 +626,9 @@ describe('AutomationPage', () => {
     expect(refresh).toHaveFocus();
     expect(getHistoryMock).not.toHaveBeenCalled();
     act(() => useNavigationStore.getState().openAutomation({ automationId: scriptAutomation.id, workspaceId: 'personal' }));
-    expect(await screen.findByText(/无法定位该事项/)).toBeInTheDocument();
+    expect(await screen.findByText(/找不到这项任务/)).toBeInTheDocument();
     expect(card).not.toHaveClass('automation-card-target');
-    fireEvent.click(screen.getByRole('button', { name: '添加自动化' }));
+    openCreation('agent');
     fireEvent.change(screen.getByLabelText('任务名称'), { target: { value: '保留中的草稿' } });
     act(() => useNavigationStore.getState().openAutomation({ automationId: scriptAutomation.id, workspaceId: 'project-a' }));
     await waitFor(() => expect(screen.getByRole('article', { name: '现有脚本' })).toHaveFocus());
@@ -614,20 +642,22 @@ describe('AutomationPage', () => {
     const previous = { id: 'previous', status: 'completed', startedAt: 1, exitCode: 0, summary: '旧版本记录', output: '旧版本输出' };
     const current = { ...previous, id: 'current', status: 'timed_out', startedAt: 2, exitCode: null, summary: '新版记录', output: '新版输出' };
     getDashboardMock.mockResolvedValue({ acceptedRequests: [], items: [{ ...scriptAutomation, latestRun: previous, lastSkippedAt: null }] });
-    let finishHistory!: (runs: AutomationRun[]) => void;
-    getHistoryMock.mockResolvedValueOnce([previous]).mockReturnValueOnce(new Promise(resolve => { finishHistory = resolve; }));
+    let finishHistory!: (runs: AutomationRunSummary[]) => void;
+    setHistory([previous, current]);
+    getHistoryMock.mockResolvedValueOnce(summaries([previous])).mockReturnValueOnce(new Promise(resolve => { finishHistory = resolve; }));
     useNavigationStore.getState().openAutomation({ automationId: scriptAutomation.id, workspaceId: 'project-a', showHistory: true });
     render(<AutomationPage />);
 
     expect(await screen.findByText('旧版本记录')).toBeVisible();
-    await waitFor(() => expect(screen.getByRole('region', { name: '运行记录' })).toHaveFocus());
+    await waitFor(() => expect(screen.getByRole('tab', { name: '运行记录' })).toHaveFocus());
     getDashboardMock.mockResolvedValue({ acceptedRequests: [], items: [{ ...scriptAutomation, latestRun: current, lastSkippedAt: null }] });
     fireEvent(window, new Event(AUTOMATIONS_UPDATED_EVENT));
     await screen.findByText('正在读取运行记录…');
-    expect(screen.getByRole('dialog').querySelector('.automation-status')).toHaveTextContent('已超时');
+    expect(screen.queryByRole('heading', { name: '脚本已结束' })).not.toBeInTheDocument();
     expect(screen.queryByText('旧版本记录')).not.toBeInTheDocument();
-    await act(async () => { finishHistory([current]); });
+    await act(async () => { finishHistory(summaries([current])); });
     expect(await within(screen.getByRole('region', { name: '运行记录' })).findByText('新版记录')).toBeVisible();
+    expect(screen.getByRole('heading', { name: '已超时' })).toBeVisible();
     expect(getHistoryMock.mock.calls).toEqual([[scriptAutomation.id], [scriptAutomation.id]]);
   });
 
@@ -635,40 +665,43 @@ describe('AutomationPage', () => {
     const oldRun = { id: 'old-failure', status: 'failed', startedAt: 1, summary: '无法读取脚本输入', output: '旧回执' };
     const latest = { ...oldRun, id: 'new-success', status: 'completed', startedAt: 500, summary: '已成功', output: '最新成功回执' };
     getDashboardMock.mockResolvedValue({ acceptedRequests: [], items: [{ ...scriptAutomation, latestRun: latest, lastSkippedAt: null }] });
-    getHistoryMock.mockResolvedValue([latest]);
-    vi.mocked(getAutomationRun).mockResolvedValueOnce(oldRun).mockResolvedValueOnce(null);
+    setHistory([oldRun, latest]);
+    getHistoryMock.mockRejectedValueOnce(new Error('list unavailable')).mockResolvedValue(summaries([latest]));
     const target = { automationId: scriptAutomation.id, workspaceId: 'project-a', showHistory: true };
     useNavigationStore.getState().openAutomation({ ...target, runId: oldRun.id });
     render(<AutomationPage />);
     const receipt = await screen.findByRole('region', { name: '本次运行' });
     expect(await within(receipt).findByText(oldRun.summary)).toBeVisible();
-    expect(within(receipt).getByText('执行失败')).toBeVisible();
-    await waitFor(() => expect(receipt).toHaveFocus());
-    expect(screen.queryByText(oldRun.output)).toBeNull();
-    const outputButton = within(receipt).getByRole('button', { name: '查看输出' });
-    await userEvent.click(outputButton);
-    const output = within(screen.getByRole('dialog', { name: '运行输出' }));
-    expect(output.getByText(oldRun.output)).toBeVisible();
+    expect(within(receipt).getByRole('heading', { name: '执行失败' })).toBeVisible();
+    await waitFor(() => expect(screen.getByRole('tab', { name: '运行记录' })).toHaveFocus());
+    expect(within(receipt).getByRole('region', { name: '运行输出' })).toHaveTextContent(oldRun.output);
+    expect(within(receipt).getByText('无法读取运行列表。')).toBeVisible();
+    expect(getReceiptMock.mock.calls).toEqual([['project-a', scriptAutomation.id, oldRun.id]]);
+    await userEvent.click(within(receipt).getByRole('button', { name: '重试列表' }));
+    await within(receipt).findByRole('button', { name: /脚本已结束/ });
+    expect(getReceiptMock).toHaveBeenCalledTimes(1);
     getDashboardMock.mockResolvedValue({ acceptedRequests: [], items: [{ ...scriptAutomation, latestRun: { ...latest, id: 'even-newer' }, lastSkippedAt: null }] });
     fireEvent(window, new Event(AUTOMATIONS_UPDATED_EVENT));
     await waitFor(() => expect(getDashboardMock).toHaveBeenCalledTimes(2));
-    expect(screen.getByRole('dialog', { name: '运行输出' })).toHaveTextContent(oldRun.output);
-    await userEvent.click(output.getByRole('button', { name: '关闭输出' }));
-    expect(outputButton).toHaveFocus();
+    expect(within(receipt).getByRole('region', { name: '运行输出' })).toHaveTextContent(oldRun.output);
+    await userEvent.click(within(receipt).getByRole('button', { name: /脚本已结束/ }));
+    expect(within(receipt).getByRole('region', { name: '运行输出' })).toHaveTextContent(latest.output);
     expect(getAutomationRun).toHaveBeenCalledWith('project-a', scriptAutomation.id, oldRun.id);
     act(() => useNavigationStore.getState().openAutomation({ ...target, runId: 'gone' }));
-    expect(await within(receipt).findByText('找不到这次运行记录。')).toBeVisible();
-    expect(within(receipt).queryByText(oldRun.summary)).toBeNull();
-    expect(within(receipt).queryByText(latest.output)).toBeNull();
-    expect(getHistoryMock).not.toHaveBeenCalled();
+    const missing = within(await screen.findByRole('region', { name: '本次运行' }));
+    expect(await missing.findByText('找不到这次运行记录。')).toBeVisible();
+    expect(missing.queryByText(oldRun.summary)).toBeNull();
+    expect(missing.queryByText(latest.output)).toBeNull();
+    expect(getHistoryMock).toHaveBeenCalledWith(scriptAutomation.id);
     expect(runAutomationNowMock).not.toHaveBeenCalled();
   });
 
   it('ignores a closed history request and keeps an owner-pinned unknown head authoritative', async () => {
-    let finishHistory!: (runs: AutomationRun[]) => void;
-    getHistoryMock.mockReturnValueOnce(new Promise(resolve => { finishHistory = resolve; })).mockResolvedValueOnce([
+    let finishHistory!: (runs: AutomationRunSummary[]) => void;
+    setHistory([
       { id: 'current-history', status: 'failed', summary: '本次读取的记录', output: '', startedAt: 3 },
     ]);
+    getHistoryMock.mockReturnValueOnce(new Promise(resolve => { finishHistory = resolve; }));
     getDashboardMock.mockResolvedValue({ acceptedRequests: [], items: [{ ...scriptAutomation, enabled: false, latestRun: {
       id: 'pinned', status: 'attention_required', summary: '归属未释放，结果未知', startedAt: 1,
     }, lastSkippedAt: null }] });
@@ -676,16 +709,89 @@ describe('AutomationPage', () => {
     render(<AutomationPage />);
     const history = await screen.findByRole('button', { name: '现有脚本 任务详情' });
     await user.click(history);
+    await user.click(screen.getByRole('tab', { name: '运行记录' }));
     await waitFor(() => expect(getHistoryMock).toHaveBeenCalledTimes(1));
     await user.click(screen.getByRole('button', { name: '关闭' }));
     await user.click(history);
+    await user.click(screen.getByRole('tab', { name: '运行记录' }));
     await screen.findByText('本次读取的记录');
-    await act(async () => { finishHistory([{ id: 'unrelated-live', status: 'running', summary: '旧输出', output: '迟到的输出', startedAt: 2, stopControl: 'available' }]); });
+    await act(async () => { finishHistory([{ id: 'unrelated-live', status: 'running', summary: '旧输出', startedAt: 2, stopControl: 'available' }]); });
     expect(screen.queryByText('迟到的输出')).not.toBeInTheDocument();
     expect(screen.getByText('本次读取的记录')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '停止本次执行' })).not.toBeInTheDocument();
     await user.keyboard('{Escape}');
     expect(screen.getByRole('switch')).toBeDisabled();
+  });
+
+  it('keeps a manually selected receipt when new runs push it outside the recent list', async () => {
+    const user = userEvent.setup();
+    const older = { id: 'read-this-run', status: 'failed', startedAt: 1, summary: '旧任务失败', output: '要看的输出' };
+    const newer = { ...older, id: 'head', status: 'completed', startedAt: 2, output: '新任务输出' };
+    const item = { ...scriptAutomation, latestRun: newer, lastSkippedAt: null };
+    getDashboardMock.mockResolvedValue({ items: [item], acceptedRequests: [] });
+    setHistory([newer, older]);
+    render(<AutomationPage />);
+    const history = within(await openHistoryFor(user));
+    const selectedButton = await history.findByRole('button', { name: /执行失败/ });
+    await user.click(selectedButton);
+    expect(history.getByText(older.output)).toBeVisible();
+    const recent = Array.from({ length: 20 }, (_, i) => ({ ...newer, id: 'new-' + i, startedAt: i + 3 }));
+    getHistoryMock.mockResolvedValue(summaries(recent));
+    getDashboardMock.mockResolvedValue({ items: [{ ...item, latestRun: recent[19] }], acceptedRequests: [] });
+    fireEvent(window, new Event(AUTOMATIONS_UPDATED_EVENT));
+    await waitFor(() => expect(getHistoryMock).toHaveBeenCalledTimes(2));
+    expect(await history.findByText(older.output)).toBeVisible();
+    expect(selectedButton).toHaveFocus();
+    expect(selectedButton).toHaveAttribute('aria-pressed', 'true');
+    expect(history.queryByText(newer.output)).not.toBeInTheDocument();
+  });
+
+  it.each([true, false])('refreshes a selected older receipt (new dashboard head: %s)', async newHead => {
+    const user = userEvent.setup();
+    const inProgress = { id: 'selected', status: 'running', startedAt: 1, summary: '原任务执行中', output: '' };
+    const missed = { id: 'missed', status: 'missed', startedAt: 2, summary: '错过计划', output: '' };
+    const item = { ...scriptAutomation, latestRun: missed, lastSkippedAt: null };
+    getDashboardMock.mockResolvedValue({ items: [item], acceptedRequests: [] });
+    setHistory([missed, inProgress]);
+    render(<AutomationPage />);
+    const history = within(await openHistoryFor(user));
+    const row = await history.findByRole('button', { name: /等待运行结果/ });
+    await user.click(row);
+    await history.findByText(inProgress.summary);
+
+    const done = { ...inProgress, status: 'completed', exitCode: 0, summary: '原任务已结束', output: '属于原任务的最终输出' };
+    const next = newHead ? { ...missed, id: 'later', startedAt: 3 } : missed;
+    setHistory([next, done]);
+    getDashboardMock.mockResolvedValue({ items: [{ ...item, latestRun: next }], acceptedRequests: [] });
+    fireEvent(window, new Event(AUTOMATIONS_UPDATED_EVENT));
+    expect(await history.findByText(done.output)).toBeVisible();
+    expect(row).toHaveAttribute('aria-pressed', 'true');
+    expect(row).toHaveFocus();
+    expect(history.queryByText(inProgress.summary)).not.toBeInTheDocument();
+  });
+
+  it('reads only the selected output of a workspace-less task and discards a late response after switching', async () => {
+    const user = userEvent.setup();
+    const first = { id: 'first', status: 'completed', startedAt: 2, summary: '首次运行', output: '迟到的正文' };
+    const second = { id: 'second', status: 'failed', startedAt: 1, summary: '再次运行', output: '当前正文' };
+    getDashboardMock.mockResolvedValue({ items: [{
+      ...scriptAutomation, workspaceId: undefined, latestRun: first, lastSkippedAt: null,
+    }], acceptedRequests: [] });
+    setHistory([first, second]);
+    let finishFirst!: (run: AutomationRun) => void;
+    getReceiptMock.mockReturnValueOnce(new Promise(resolve => { finishFirst = resolve; }));
+    render(<AutomationPage />);
+    const history = within(await openHistoryFor(user));
+    await history.findByRole('button', { name: /执行失败/ });
+    expect(getReceiptMock.mock.calls).toEqual([[undefined, scriptAutomation.id, first.id]]);
+    await user.click(history.getByRole('button', { name: /执行失败/ }));
+    expect(await history.findByText(second.output)).toBeVisible();
+    await act(async () => { finishFirst(first); });
+    expect(history.queryByText(first.output)).not.toBeInTheDocument();
+    expect(history.getByText(second.output)).toBeVisible();
+    expect(getReceiptMock.mock.calls).toEqual([
+      [undefined, scriptAutomation.id, first.id], [undefined, scriptAutomation.id, second.id],
+    ]);
   });
 
   it('stages clock edits in an overlay and preserves the form on cancel or Escape', async () => {
@@ -723,7 +829,7 @@ describe('AutomationPage', () => {
     render(<AutomationPage />);
     const details = await openDetails();
     const detailsBody = within(details).getByRole('region', { name: '任务详情' });
-    await waitFor(() => expect(detailsBody).toHaveFocus());
+    await waitFor(() => expect(within(details).getByRole('tab', { name: '计划' })).toHaveFocus());
     const trigger = within(detailsBody).getByRole('button', { name: /更改 现有脚本.*18:00/ });
     trigger.focus();
     await user.keyboard('{Enter}');
@@ -747,22 +853,28 @@ describe('AutomationPage', () => {
     ]);
     expect(screen.getByRole('article', { hidden: true })).toHaveTextContent('已暂停');
     expect(screen.queryByText('下次执行')).not.toBeInTheDocument();
-    expect(getHistoryMock).toHaveBeenCalledWith(paused.id);
+    expect(getHistoryMock).not.toHaveBeenCalled();
     expect(setAutomationEnabledMock).not.toHaveBeenCalled();
     expect(runAutomationNowMock).not.toHaveBeenCalled();
   });
 
-  it('shows the original missed slot separately in the card and recording history', async () => {
+  it('shows one missed outcome in the list and keeps the original slot in history', async () => {
     const user = userEvent.setup();
     const missed = { id: 'missed-slot', status: 'missed', summary: '超过计划时间 15 分钟', output: '', startedAt: 1_800_000_000, scheduledAt: 1_799_996_400 };
     getAutomationsMock.mockResolvedValue([scriptAutomation]);
     getAutomationRunsMock.mockResolvedValue([missed]);
-    getHistoryMock.mockResolvedValue([missed]);
+    setHistory([missed]);
     render(<AutomationPage />);
     const row = await screen.findByRole('article');
     expect(row).not.toHaveTextContent('原定');
+    expect(within(row).getByText('已错过')).toBeVisible();
+    expect(within(row).getByLabelText('执行计划')).not.toHaveTextContent('错过');
     const history = await openHistoryFor(user, scriptAutomation.title);
     expect(await within(history).findByText(/记录于/)).toBeVisible();
+    const runs = within(history).getByRole('navigation', { name: '选择运行' });
+    const selected = within(runs).getByRole('button', { pressed: true });
+    expect(selected).toHaveTextContent(formatScheduleTime(missed.scheduledAt));
+    expect(selected).not.toHaveTextContent(formatScheduleTime(missed.startedAt));
     expect(within(history).getByText(/^原定/)).toHaveTextContent(new Date(missed.scheduledAt * 1000).toLocaleString());
     expect(runAutomationNowMock).not.toHaveBeenCalled();
   });
@@ -770,12 +882,17 @@ describe('AutomationPage', () => {
   it('makes the latest missed slot visible ahead of an older execution and preserves a running receipt', async () => {
     const lastMissedAt = 1_799_996_400;
     const earlier = { id: 'prior-run', status: 'completed', summary: '脚本退出', exitCode: 0, startedAt: lastMissedAt - 3600, notificationStatus: 'unavailable' as const };
-    const item = { ...scriptAutomation, lastMissedAt, lastSkippedAt: null };
+    const item = { ...scriptAutomation, lastMissedAt, lastSkippedAt: null, nextRunAt: lastMissedAt + 86400 };
     getDashboardMock.mockResolvedValue({ items: [{ ...item, latestRun: earlier }], acceptedRequests: [] });
     render(<AutomationPage />);
+    const row = within(await screen.findByRole('article'));
+    expect(row.getByText('已错过')).toBeVisible();
+    expect(row.getByLabelText('执行计划')).not.toHaveTextContent('错过');
+    expect(row.getByLabelText('执行计划')).toHaveTextContent(formatScheduleTime(item.nextRunAt));
+    expect(row.getByRole('switch')).toBeChecked();
     await openDetails();
     const previous = await screen.findByText('上次执行');
-    const state = within(screen.getByText('已错过').parentElement!);
+    const state = within(taskDetails().getByText('已错过').parentElement!);
     const original = state.getByText(/^原定/);
     expect(original).toBeVisible();
     expect(original.compareDocumentPosition(previous) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
@@ -788,6 +905,7 @@ describe('AutomationPage', () => {
     } }], acceptedRequests: [] });
     fireEvent(window, new Event(AUTOMATIONS_UPDATED_EVENT));
     expect(await screen.findByText('已登记本次脚本')).toBeVisible();
+    expect(row.queryByText('已错过')).not.toBeInTheDocument();
     expect(screen.getByRole('dialog').querySelector('.automation-status')).toHaveTextContent('等待运行结果');
     expect(screen.getByText(/^已错过 · 原定/)).toBeVisible();
     expect(screen.getByRole('button', { name: '停止本次执行' })).toBeEnabled();
@@ -803,32 +921,33 @@ describe('AutomationPage', () => {
       latestRun: { id: 'older-receipt', status: 'completed', summary: '上次完成', startedAt: 1_799_996_300 },
     }], acceptedRequests: [] });
     render(<AutomationPage />);
-    const history = within(await openHistoryFor(user, item.title));
-    expect(await screen.findByText('已错过')).toBeVisible();
+    await openDetails();
+    expect(await taskDetails().findByText('已错过')).toBeVisible();
     expect(screen.getByText('上次执行').nextElementSibling).toHaveTextContent('已完成');
     expect(screen.queryByRole('button', { name: /查看结果/ })).not.toBeInTheDocument();
+    const history = within(await openHistoryFor(user, item.title));
     expect(history.queryByRole('button', { name: /查看结果/ })).not.toBeInTheDocument();
   });
 
   it.each([
     ['requested', '已请求系统结果通知，不代表已显示或已读。'],
-    ['muted', '本次结果通知已关闭，不会自动补发。'],
+    ['muted', '结果通知已按设置静音，不会自动补发。'],
     ['unavailable', '无法请求系统结果通知，请在此核对运行结果；不会自动补发。'],
     ['unconfirmed', '系统通知请求结果未知，不会自动补发。'],
-  ] as const)('shows the %s notification in history without repeating completion on the card', async (notificationStatus, notice) => {
+  ] as const)('keeps the %s notification detail in history while showing the script state on the card', async (notificationStatus, notice) => {
     const user = userEvent.setup();
     const latestRun = { id: 'completed-run', status: 'completed', summary: '脚本退出码为 0', exitCode: 0, startedAt: 1, notificationStatus };
     getDashboardMock.mockResolvedValue({ items: [{
       ...scriptAutomation, lastSkippedAt: null, latestRun,
     }], acceptedRequests: [] });
     const historySummary = `${latestRun.summary} ${notice}`;
-    getHistoryMock.mockResolvedValue([{ ...latestRun, summary: historySummary, output: '' }]);
+    setHistory([{ ...latestRun, summary: historySummary, output: '' }]);
     render(<AutomationPage />);
     const row = await screen.findByRole('article', { name: scriptAutomation.title });
-    expect(row).not.toHaveTextContent('脚本已结束');
+    expect(within(row).getByLabelText('最近结果')).toHaveTextContent('脚本已结束');
     expect(row).not.toHaveTextContent(notice);
     const history = await openHistoryFor(user, scriptAutomation.title);
-    expect(screen.getByRole('dialog').querySelector('.automation-status')).toHaveTextContent('脚本已结束');
+    expect(await screen.findByRole('heading', { name: '脚本已结束' })).toBeVisible();
     expect(screen.getByText('请核对实际结果。')).toBeVisible();
     const summary = await within(history).findByText(historySummary);
     expect(summary).toBeVisible();
@@ -860,6 +979,102 @@ describe('AutomationPage', () => {
     })));
   });
 
+  it('authorizes only the ordered steps, then starts one manual run with the schedule paused', async () => {
+    render(<AutomationPage />);
+    await screen.findByText('暂无自动化任务');
+    openCreation();
+    fireEvent.click(screen.getByRole('radio', { name: '脚本 + 模型' }));
+    const enter = (name: string, value: string) => fireEvent.change(screen.getByLabelText(name), { target: { value } });
+    enter('任务名称', '项目工作简报');
+    enter('脚本路径', 'D:/fixtures/one.py');
+    fireEvent.click(screen.getByRole('button', { name: '＋ 添加脚本' }));
+    enter('第 2 步脚本路径', 'D:/fixtures/two.py');
+    fireEvent.click(screen.getByRole('button', { name: '第 2 步运行选项' }));
+    enter('参数（每行一个）', '--project\n项目 A');
+    fireEvent.click(screen.getByRole('button', { name: '返回配置' }));
+    fireEvent.click(screen.getByRole('button', { name: '上移第 2 步' }));
+    expect(screen.getByLabelText('第 1 步脚本路径')).toHaveValue('D:/fixtures/two.py');
+    const trial = screen.getByRole('button', { name: '授权并试跑' });
+    expect(trial).toBeDisabled();
+    enter('AngelBot 整理输出', '整理本周进度');
+    const created = { ...scriptAutomation, id: 'trial-only', enabled: false, workspaceId: undefined, modelInstruction: '整理本周进度' };
+    let finish!: () => void;
+    const waiting = new Promise<void>(resolve => { finish = resolve; });
+    runAutomationNowMock.mockImplementationOnce(async (_id, runId) => {
+      getAutomationRunsMock.mockResolvedValue([{ id: runId, status: 'running', stopControl: 'available', summary: '试跑中', output: '', startedAt: 1789779600 }]);
+      await waiting;
+      return { status: 'accepted' };
+    });
+    createAutomationMock.mockResolvedValueOnce(created);
+    getAutomationsMock.mockResolvedValue([created]);
+    fireEvent.click(trial);
+    fireEvent.click(trial);
+    await waitFor(() => expect(runAutomationNowMock).toHaveBeenCalledTimes(1));
+    expect(createAutomationMock).toHaveBeenCalledTimes(1);
+    expect(createAutomationMock).toHaveBeenCalledWith(expect.objectContaining({
+      enabled: false, executorKind: 'script', modelInstruction: '整理本周进度', scriptArgs: [],
+      scriptSteps: [
+        { scriptPath: 'D:/fixtures/two.py', scriptArgs: ['--project', '项目 A'] },
+        { scriptPath: 'D:/fixtures/one.py', scriptArgs: [] },
+      ],
+    }));
+    expect(runAutomationNowMock).toHaveBeenCalledWith('trial-only', expect.any(String));
+    expect(setAutomationEnabledMock).not.toHaveBeenCalled();
+    expect(createAutomationMock.mock.calls[0][0].permissionSummary).toContain('标准输出发给当前模型');
+    expect(await screen.findByRole('button', { name: /停止本次执行/ })).toBeEnabled();
+    expect(screen.getByText('试跑 · 计划暂停')).toBeVisible();
+    expect(screen.queryByText('保存中…')).not.toBeInTheDocument();
+    finish();
+    await waitFor(() => expect(getDashboardMock.mock.calls.length).toBeGreaterThanOrEqual(3));
+  });
+
+  it('does not send a hidden instruction or start a trial when switching back to a local schedule', async () => {
+    render(<AutomationPage />);
+    openCreation();
+    fireEvent.click(screen.getByRole('radio', { name: '脚本 + 模型' }));
+    fireEvent.change(screen.getByLabelText('任务名称'), { target: { value: '本地存档' } });
+    fireEvent.change(screen.getByLabelText('AngelBot 整理输出'), { target: { value: '不应送出' } });
+    fireEvent.change(screen.getByLabelText('脚本路径'), { target: { value: 'D:/example.py' } });
+    fireEvent.click(screen.getByRole('radio', { name: '不使用模型' }));
+    fireEvent.click(screen.getByRole('button', { name: '授权并创建' }));
+    await waitFor(() => expect(createAutomationMock).toHaveBeenCalledTimes(1));
+    const [payload] = createAutomationMock.mock.calls[0];
+    expect(payload.scriptPath).toBe('D:/example.py');
+    expect(payload.modelInstruction).toBeUndefined();
+    expect(payload.scriptSteps).toBeUndefined();
+    expect(runAutomationNowMock).not.toHaveBeenCalled();
+  });
+
+  it('never tries an unexpectedly enabled creation', async () => {
+    render(<AutomationPage />);
+    openCreation();
+    fireEvent.change(screen.getByLabelText('任务名称'), { target: { value: '试跑失败' } });
+    fireEvent.change(screen.getByLabelText('脚本路径'), { target: { value: 'D:/example.py' } });
+    fireEvent.click(screen.getByRole('button', { name: '授权并试跑' }));
+    expect(await screen.findByText(/未能确认任务已暂停/)).toBeVisible();
+    expect(runAutomationNowMock).not.toHaveBeenCalled();
+  });
+
+  it('shows a finished text handoff as an available result without implying external side effects', async () => {
+    const item = { ...scriptAutomation, enabled: false, title: '项目工作简报', modelInstruction: '汇总进展',
+      scriptSteps: [{ scriptPath: 'first.py' }, { scriptPath: 'second.py' }] };
+    const run = { id: 'summary', status: 'completed', summary: '已整理', exitCode: 0, startedAt: 123, output: '确认发布时段' };
+    getAutomationsMock.mockResolvedValue([item]);
+    getAutomationRunsMock.mockResolvedValue([run]);
+    setHistory([run]);
+    render(<AutomationPage />);
+    const row = within(await screen.findByRole('article', { name: item.title }));
+    expect(row.getByLabelText('最近结果')).toHaveTextContent('已整理输出');
+    expect(screen.queryByText('待处理')).not.toBeInTheDocument();
+    fireEvent.click(row.getByRole('button', { name: /查看记录/ }));
+    expect(await screen.findByText('确认发布时段')).toBeVisible();
+    expect(screen.queryByText('请核对实际结果。')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('tab', { name: '计划' }));
+    expect(screen.getByText('second.py')).toBeVisible();
+    expect(screen.getByRole('button', { name: '从头运行' })).toBeVisible();
+    expect(runAutomationNowMock).not.toHaveBeenCalled();
+  });
+
   it('preserves each argument line including spaces and literal quotes', async () => {
     const user = userEvent.setup();
     render(<AutomationPage />);
@@ -883,7 +1098,7 @@ describe('AutomationPage', () => {
     render(<AutomationPage />);
     await user.type(taskNameInput(), '每日事项汇总');
     await user.type(screen.getByLabelText('脚本路径'), 'scripts/old.py');
-    await user.click(screen.getByRole('radio', { name: '交给 AngelBot' }));
+    await user.click(screen.getByRole('radio', { name: '使用模型' }));
     expect(screen.queryByLabelText('脚本路径')).not.toBeInTheDocument();
     expect(screen.getByLabelText('结果发到')).toHaveValue('personal');
     expect(screen.getByRole('button', { name: '创建任务' })).toBeDisabled();
@@ -891,7 +1106,6 @@ describe('AutomationPage', () => {
     const scope = screen.getByRole('region', { name: '运行与授权' });
     expect(scope).toHaveTextContent('使用默认模型');
     expect(scope).toHaveTextContent('预计首次运行');
-    expect(scope).toHaveTextContent('结果发到');
     expect(scope).toHaveTextContent('沿用所选空间的权限和确认规则');
     await user.click(screen.getByRole('button', { name: '创建任务' }));
     await waitFor(() => expect(createAutomationMock).toHaveBeenCalledWith(expect.objectContaining({
@@ -902,14 +1116,96 @@ describe('AutomationPage', () => {
     expect(runAutomationNowMock).not.toHaveBeenCalled();
   });
 
-  it('starts with a task for AngelBot and keeps script setup out of the way', async () => {
+  it('asks for intent before showing the matching task fields', async () => {
     render(<AutomationPage />);
     await screen.findByText('暂无自动化任务');
-    openCreation('agent');
-    expect(screen.getByRole('radio', { name: '交给 AngelBot' })).toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: '添加自动化' }));
+    const modes = within(screen.getByRole('radiogroup', { name: '执行方式' }));
+    expect(modes.getAllByRole('radio')).toHaveLength(3);
+    expect(modes.getByRole('radio', { name: '脚本 + 模型' })).toHaveAccessibleDescription('收集数据后生成简报');
+    expect(screen.queryByRole('radio', { name: /MAA/ })).not.toBeInTheDocument();
+    expect(modes.getByRole('radio', { name: '不使用模型' })).toHaveAccessibleDescription('运行脚本或已授权的应用任务');
+    expect(screen.queryByLabelText('任务名称')).not.toBeInTheDocument();
+    fireEvent.click(modes.getByRole('radio', { name: '不使用模型' }));
+    fireEvent.change(screen.getByLabelText('脚本路径'), { target: { value: 'scripts/old.ps1' } });
+    fireEvent.click(modes.getByRole('radio', { name: '使用模型' }));
+    fireEvent.click(modes.getByRole('radio', { name: '不使用模型' }));
+    expect(screen.getByLabelText('脚本路径')).toHaveValue('scripts/old.ps1');
+    fireEvent.click(modes.getByRole('radio', { name: '使用模型' }));
     expect(screen.getByLabelText('任务说明')).toBeVisible();
     expect(screen.queryByLabelText('脚本路径')).not.toBeInTheDocument();
     expect(createAutomationMock).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('creates a trusted MAA queue with the selected update consent (%s)', async (optIn) => {
+    const app = {
+      id: 'trusted-maa', displayName: 'MAA', executablePath: 'C:/Apps/MAA.exe',
+      capabilities: ['launch' as const], draftSelector: null, enabled: true, createdAt: 1, updatedAt: 8,
+    };
+    vi.mocked(getDesktopTrustedApps).mockResolvedValue([
+      app, { ...app, id: 'disabled', enabled: false }, { ...app, id: 'other', executablePath: 'C:/Apps/Other.exe' },
+    ]);
+    vi.mocked(createMaaAutomation).mockResolvedValue(maaAutomation);
+    const user = userEvent.setup();
+    render(<AutomationPage />);
+    openCreation();
+    const target = await screen.findByRole('combobox', { name: '运行内容' });
+    expect(within(target).getAllByRole('option')).toHaveLength(2);
+    expect(screen.queryByLabelText('允许 MAA 官方更新器自动更新')).not.toBeInTheDocument();
+    await user.selectOptions(target, app.id);
+    expect(screen.queryByLabelText('脚本路径')).not.toBeInTheDocument();
+    const consent = screen.getByLabelText('允许 MAA 官方更新器自动更新');
+    expect(consent).not.toBeChecked();
+    if (optIn) await user.click(consent);
+    await user.type(screen.getByLabelText('任务名称'), '明日方舟日常');
+    await user.click(screen.getByRole('button', { name: '授权并创建' }));
+    await waitFor(() => expect(createMaaAutomation).toHaveBeenCalledWith({
+      title: '明日方舟日常', workspaceId: 'personal', appId: app.id, triggerValue: '每天 09:00',
+      expectedApp: { executablePath: app.executablePath, revision: 8 },
+      launchEmulator: false, allowAutoUpdate: optIn, timeoutSeconds: 3600,
+    }));
+    expect(createAutomationMock).not.toHaveBeenCalled();
+  });
+
+  it('keeps saved MAA update consent visible after an edit fails and allows retry', async () => {
+    let enabled = false;
+    getAutomationsMock.mockImplementation(async () => [{ ...maaAutomation, maaAutoUpdate: enabled }]);
+    vi.mocked(setMaaAutoUpdate).mockRejectedValueOnce(new Error('更新选项未能保存'))
+      .mockImplementation(async (_id, value) => { enabled = value; });
+    const user = userEvent.setup();
+    render(<AutomationPage />);
+    const dialog = within(await openDetails(maaAutomation.title));
+    const consent = dialog.getByLabelText('允许 MAA 官方更新器自动更新');
+    expect(consent).not.toBeChecked();
+    await user.click(consent);
+    expect(await dialog.findByRole('alert')).toHaveTextContent('更新选项未能保存');
+    expect(consent).not.toBeChecked();
+    await user.click(consent);
+    await waitFor(() => expect(consent).toBeChecked());
+    expect(dialog.queryByRole('alert')).not.toBeInTheDocument();
+    await user.click(consent);
+    await waitFor(() => expect(consent).not.toBeChecked());
+    expect(vi.mocked(setMaaAutoUpdate).mock.calls).toEqual([
+      [maaAutomation.id, true], [maaAutomation.id, true], [maaAutomation.id, false],
+    ]);
+    expect(runAutomationNowMock).not.toHaveBeenCalled();
+  });
+
+  it('clears an unsaved MAA grant when returning to tasks and reopening the creator', async () => {
+    vi.mocked(getDesktopTrustedApps).mockResolvedValueOnce([{
+      id: 'trusted-maa', displayName: 'MAA', executablePath: 'C:/Apps/MAA.exe',
+      capabilities: ['launch'], draftSelector: null, enabled: true, createdAt: 1, updatedAt: 8,
+    }]).mockResolvedValue([]);
+    const user = userEvent.setup();
+    render(<AutomationPage />);
+    openCreation();
+    await user.selectOptions(await screen.findByLabelText('运行内容'), 'trusted-maa');
+    await user.click(screen.getByLabelText('允许 MAA 官方更新器自动更新'));
+    await user.click(screen.getByRole('button', { name: '返回任务' }));
+    await user.click(screen.getByRole('button', { name: '添加自动化' }));
+    expect(screen.getByLabelText('脚本路径')).toBeVisible();
+    expect(screen.queryByLabelText('允许 MAA 官方更新器自动更新')).not.toBeInTheDocument();
+    expect(createMaaAutomation).not.toHaveBeenCalled();
   });
 
   it('offers a reminder draft in the current conversation and preserves an existing draft', async () => {
@@ -922,6 +1218,27 @@ describe('AutomationPage', () => {
     useMessagesStore.getState().setInput('我的未发送草稿');
     await userEvent.click(goToChat);
     expect(useMessagesStore.getState().input).toBe('我的未发送草稿');
+  });
+
+  it('reads and changes Windows autostart from the list without creating or replaying a task', async () => {
+    const user = userEvent.setup();
+    getAutomationsMock.mockResolvedValue([maaAutomation]);
+    vi.mocked(getAutostart).mockRejectedValueOnce('开机启动设置仅可在桌面应用中使用。').mockResolvedValue(false);
+    render(<AutomationPage />);
+    const entry = await screen.findByRole('button', { name: '登录自启设置' });
+    expect(getAutostart).not.toHaveBeenCalled();
+    await user.click(entry);
+    const dialog = within(await screen.findByRole('dialog', { name: '登录自启设置' }));
+    expect(await dialog.findByRole('alert')).toHaveTextContent('仅可在桌面应用中使用');
+    expect(dialog.queryByRole('button', { name: '启用开机启动' })).not.toBeInTheDocument();
+    await user.click(dialog.getByRole('button', { name: '刷新启动状态' }));
+    await user.click(await dialog.findByRole('button', { name: '启用开机启动' }));
+    expect(setAutostart).toHaveBeenCalledWith(true);
+    expect(await dialog.findByRole('button', { name: '关闭开机启动' })).toBeEnabled();
+    await user.click(dialog.getByRole('button', { name: '关闭' }));
+    expect(entry).toHaveFocus();
+    expect(runAutomationNowMock).not.toHaveBeenCalled();
+    expect(setAutomationEnabledMock).not.toHaveBeenCalled();
   });
 
   it('requires explicit startup registration and never executes while creating a startup task', async () => {
@@ -961,7 +1278,7 @@ describe('AutomationPage', () => {
     await user.type(taskNameInput(), '现有脚本');
     await user.type(screen.getByLabelText('脚本路径'), 'scripts/daily.cmd');
     await user.click(screen.getByRole('button', { name: '脚本说明' }));
-    expect(screen.getByText(/脚本结束或超时会回收由它启动的进程/)).toBeInTheDocument();
+    expect(screen.getByText(/脚本结束或超时会回收子进程/)).toBeInTheDocument();
     expect(screen.getByText(/运行记录保留输出和退出码/)).toBeInTheDocument();
     expect(screen.getByText(/批处理（.bat\/\.cmd）不接受引号或 shell 元字符/)).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '返回配置' }));
@@ -986,16 +1303,16 @@ describe('AutomationPage', () => {
 
     await waitFor(() => expect(screen.getByText(/退出码 0/)).toBeVisible());
     expect(getDashboardMock).toHaveBeenCalledTimes(2);
-    expect(getHistoryMock).toHaveBeenCalled();
+    expect(getHistoryMock).not.toHaveBeenCalled();
     expect(document.querySelector('.automation-status')).toHaveTextContent('脚本已结束');
     expect(screen.getByText('请核对实际结果。')).toBeVisible();
     expect(document.querySelector('.automation-status')).toHaveClass('verify');
     await userEvent.click(screen.getByRole('button', { name: '关闭' }));
     expect(screen.getByText('定时任务需保持 AngelBot 运行。')).toBeVisible();
     openCreation();
-    expect(screen.queryByText(/若脚本只启动软件/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/若脚本只启动应用/)).not.toBeInTheDocument();
     await userEvent.click(screen.getByText('脚本说明'));
-    expect(screen.getByText(/若脚本只启动软件，请在软件里确认结果/)).toBeVisible();
+    expect(screen.getByText(/若脚本只启动应用，请在应用内核对结果/)).toBeVisible();
     expect(screen.queryByText(/GUI 辅助工具优先使用已有定时功能/)).not.toBeInTheDocument();
     expect(screen.getByText(/暂停只影响后续运行/)).toBeInTheDocument();
 
@@ -1133,20 +1450,20 @@ describe('AutomationPage', () => {
   });
 
   it.each([
-    ['once', 'queued', '排队中', false],
-    ['once', 'running', '执行中', false],
-    ['once', 'awaiting_confirmation', '等待确认', false],
-    ['once', 'needs_attention', '需要处理', false],
-    ['once', 'completed', '已完成', false],
-    ['schedule', 'queued', '排队中', true],
-    ['schedule', 'running', '执行中', true],
-    ['schedule', 'awaiting_confirmation', '等待确认', true],
-    ['schedule', 'needs_attention', '需要处理', true],
-    ['schedule', 'failed', '执行失败', true],
-    ['schedule', 'interrupted', '已中断', true],
-    ['schedule', 'completed', '已完成', true],
-    ['schedule', 'completed', '已完成', false],
-  ] as const)('projects an Agent %s definition separately from its latest %s run', async (triggerKind, status, label, enabled) => {
+    ['once', 'queued', '排队中', false, null],
+    ['once', 'running', '执行中', false, '查看进度'],
+    ['once', 'awaiting_confirmation', '等待确认', false, '确认'],
+    ['once', 'needs_attention', '需要处理', false, '继续处理'],
+    ['once', 'completed', '已完成', false, '查看结果'],
+    ['schedule', 'queued', '排队中', true, null],
+    ['schedule', 'running', '执行中', true, '查看进度'],
+    ['schedule', 'awaiting_confirmation', '等待确认', true, '确认'],
+    ['schedule', 'needs_attention', '需要处理', true, '继续处理'],
+    ['schedule', 'failed', '执行失败', true, '继续处理'],
+    ['schedule', 'interrupted', '已中断', true, '继续处理'],
+    ['schedule', 'completed', '已完成', true, '查看结果'],
+    ['schedule', 'completed', '已完成', false, '查看结果'],
+  ] as const)('shows %s Agent %s as %s (plan enabled: %s) with workspace action %s', async (triggerKind, status, label, enabled, action) => {
     getAutomationsMock.mockResolvedValueOnce([{
       ...agentAutomation, triggerKind, enabled, nextRunAt: 1_789_779_600,
     }]);
@@ -1160,19 +1477,18 @@ describe('AutomationPage', () => {
     }]);
 
     render(<AutomationPage />);
-    await openDetails();
+    const receipt = within(await openDetails());
 
-    expect(await screen.findByText(label)).toBeVisible();
+    expect(await within(receipt.getByRole('region', { name: '运行状态' })).findByText(label)).toBeVisible();
     expect(screen.getByRole('article', { name: agentAutomation.title })).toBeInTheDocument();
     expect(screen.queryByText('本次状态')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '停止本次执行' })).not.toBeInTheDocument();
     if (triggerKind === 'once') {
       expect(screen.queryByText('已暂停')).not.toBeInTheDocument();
     } else {
-      if (enabled) {
-        expect(screen.getByText('下次执行').nextElementSibling).toHaveTextContent(/\d{2}:\d{2}$/);
-      } else {
-        expect(screen.getByText('计划').nextElementSibling).toHaveTextContent('已暂停');
+      if (enabled) expect(receipt.getByText('下次执行').nextElementSibling).toHaveTextContent(/\d{2}:\d{2}$/);
+      else {
+        expect(receipt.getByText('计划', { selector: 'dt' }).nextElementSibling).toHaveTextContent('已暂停');
         expect(screen.queryByText('下次执行')).not.toBeInTheDocument();
       }
       expect(screen.getByRole('button', { name: enabled ? '暂停计划' : '启用计划' })).toBeEnabled();
@@ -1181,38 +1497,15 @@ describe('AutomationPage', () => {
       expect(screen.getByRole('button', { name: '立即执行' })).toBeDisabled();
     } else if (['running', 'awaiting_confirmation'].includes(status)) {
       expect(screen.queryByRole('button', { name: '立即执行' })).not.toBeInTheDocument();
-      expect(runAutomationNowMock).not.toHaveBeenCalled();
     }
-  });
 
-  it.each([
-    ['once', 'awaiting_confirmation', '确认'],
-    ['schedule', 'awaiting_confirmation', '确认'],
-    ['schedule', 'running', '查看进度'],
-    ['schedule', 'needs_attention', '继续处理'],
-    ['schedule', 'failed', '继续处理'],
-    ['schedule', 'interrupted', '继续处理'],
-    ['schedule', 'completed', '查看结果'],
-  ])('opens the owning main conversation for a %s Agent %s receipt without rerunning it', async (triggerKind, status, action) => {
-    const user = userEvent.setup();
-    const openWorkspace = vi.fn().mockResolvedValue(true);
-    useWorkspacesStore.setState({ openWorkspace });
-    getAutomationsMock.mockResolvedValueOnce([{ ...agentAutomation, triggerKind, enabled: triggerKind === 'schedule' }]);
-    getAutomationRunsMock.mockResolvedValueOnce([{
-      id: `run-${status}`,
-      status,
-      summary: `主 Agent：${status}`,
-      output: '',
-      startedAt: 1_789_779_600,
-    }]);
-
-    render(<AutomationPage />);
-    await openDetails();
-
-    const receipt = within(screen.getByRole('dialog'));
-    await user.click(await receipt.findByRole('button', { name: `前往 项目 A ${action}` }));
-    await waitFor(() => expect(openWorkspace).toHaveBeenCalledWith('project-a'));
-    expect(useNavigationStore.getState().currentPage).toBe('chat');
+    if (action) {
+      await userEvent.click(receipt.getByRole('button', { name: `前往 项目 A ${action}` }));
+      expect(useWorkspacesStore.getState().openWorkspace).toHaveBeenCalledWith('project-a');
+      await waitFor(() => expect(useNavigationStore.getState().currentPage).toBe('chat'));
+    } else {
+      expect(receipt.queryByRole('button', { name: /^前往 项目 A/ })).not.toBeInTheDocument();
+    }
     expect(runAutomationNowMock).not.toHaveBeenCalled();
     expect(setAutomationEnabledMock).not.toHaveBeenCalled();
     expect(createAutomationMock).not.toHaveBeenCalled();
@@ -1228,7 +1521,7 @@ describe('AutomationPage', () => {
     render(<AutomationPage />);
     await openDetails();
 
-    expect(await screen.findByText('等待运行结果')).toBeInTheDocument();
+    expect(await taskDetails().findByText('等待运行结果')).toBeInTheDocument();
     expect(screen.getByText('脚本启动已登记')).toBeInTheDocument();
     expect(within(screen.getByRole('dialog')).getByText(/另有一次未启动/)).toBeVisible();
     expect(screen.getByRole('button', { name: '立即执行' })).toBeDisabled();
@@ -1253,7 +1546,7 @@ describe('AutomationPage', () => {
     await user.click(await screen.findByRole('button', { name: '停止本次执行' }));
 
     await waitFor(() => expect(stopAutomationRunMock).toHaveBeenCalledWith(item.id, 'owned-local-run'));
-    expect(await screen.findByText('正在停止')).toBeVisible();
+    expect(await taskDetails().findByText('正在停止')).toBeVisible();
     expect(screen.queryByRole('button', { name: '停止本次执行' })).not.toBeInTheDocument();
     expect(screen.getByText(running.summary)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '暂停计划' })).toBeEnabled();
@@ -1291,7 +1584,7 @@ describe('AutomationPage', () => {
     render(<AutomationPage />);
     await openDetails();
 
-    expect(await screen.findByText('已停止')).toBeInTheDocument();
+    expect(await taskDetails().findByText('已停止')).toBeInTheDocument();
     expect(screen.getByText(/已发生的操作不会撤回/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '暂停计划' })).toBeEnabled();
     expect(screen.getByRole('button', { name: '立即执行' })).toBeEnabled();
@@ -1367,7 +1660,7 @@ describe('AutomationPage', () => {
     const run = await screen.findByRole('button', { name: '立即执行' });
     getWorkspacesMock.mockRejectedValueOnce(new Error('workspace list unavailable'));
     await user.click(run);
-    expect(await screen.findByText('已完成')).toBeVisible();
+    expect(await taskDetails().findByText('已完成')).toBeVisible();
     expect(screen.getByText('项目 A')).toBeVisible();
     expect(screen.getByRole('button', { name: '立即执行' })).toBeEnabled();
     expect(opening).not.toHaveBeenCalled();
@@ -1422,7 +1715,7 @@ describe('AutomationPage', () => {
     render(<AutomationPage />);
     await openDetails();
 
-    expect(await screen.findByText('结果未知')).toBeInTheDocument();
+    expect(await taskDetails().findByText('结果待核对')).toBeInTheDocument();
     expect(screen.getByText('已暂停，不会自动重试')).toBeInTheDocument();
     expect(screen.getByText('请确认脚本是否已结束。')).toBeVisible();
     expect(screen.getByRole('button', { name: '重新运行' })).toBeEnabled();
@@ -1484,13 +1777,13 @@ describe('AutomationPage', () => {
   it('acknowledges the exact unknown receipt and refreshes the next schedule without running it', async () => {
     const user = userEvent.setup();
     const unknownRun = { id: 'unknown', status: 'attention_required', summary: '上次启动后未取得可靠结束结果', output: '保留的输出', startedAt: 2 };
-    const staleRun = { ...unknownRun, id: 'old', startedAt: 1 };
+    const staleRun = { ...unknownRun, id: 'old', startedAt: 1, output: '上轮输出' };
     const item = { ...scriptAutomation, enabled: false, latestRun: unknownRun, lastSkippedAt: null, scheduleRecoveryRunId: unknownRun.id };
     getDashboardMock.mockResolvedValue({ items: [item], acceptedRequests: [] });
-    getHistoryMock.mockResolvedValue([unknownRun, staleRun]);
+    setHistory([unknownRun, staleRun]);
     vi.mocked(restoreAutomationSchedule).mockImplementation(async () => {
       const reviewed = { ...unknownRun, ownerReviewedAt: 3 };
-      getHistoryMock.mockResolvedValue([reviewed, staleRun]);
+      setHistory([reviewed, staleRun]);
       getDashboardMock.mockResolvedValue({
         items: [{ ...item, enabled: true, nextRunAt: 100, latestRun: reviewed, scheduleRecoveryRunId: undefined }],
         acceptedRequests: [],
@@ -1500,7 +1793,16 @@ describe('AutomationPage', () => {
     await openDetails();
 
     expect(await screen.findByText('已暂停，不会自动重试')).toBeVisible();
-    const recover = screen.getByRole('button', { name: '恢复定时' });
+    await openHistoryFor(user);
+    const receipts = within(screen.getByRole('navigation', { name: '选择运行' }));
+    const [currentRun, oldRun] = receipts.getAllByRole('button');
+    expect(within(currentRun).getByText('结果待核对')).toHaveClass('verify');
+    expect(screen.getByRole('heading', { name: '结果待核对' })).toHaveClass('verify');
+    await user.click(oldRun);
+    expect(screen.getByText('上轮输出')).toBeVisible();
+    expect(screen.queryByRole('button', { name: '核对状态' })).not.toBeInTheDocument();
+    await user.click(currentRun);
+    const recover = screen.getByRole('button', { name: '核对状态' });
     expect(recover).toBeVisible();
     expect(getHistoryMock).toHaveBeenCalled();
     await user.click(recover);
@@ -1515,13 +1817,14 @@ describe('AutomationPage', () => {
 
     expect(restoreAutomationSchedule).toHaveBeenCalledTimes(1);
     expect(restoreAutomationSchedule).toHaveBeenCalledWith(item.id, unknownRun.id);
-    expect(await screen.findByText('下次执行')).toBeVisible();
-    expect(screen.getByRole('button', { name: '暂停计划' })).toBeEnabled();
-    expect(screen.queryByRole('button', { name: '恢复定时' })).not.toBeInTheDocument();
     expect(getHistoryMock).toHaveBeenCalled();
     const history = within(screen.getByRole('region', { name: '运行记录' }));
     expect(await history.findByText(/已核对，计划已恢复/)).toBeVisible();
-    expect(history.getAllByRole('button', { name: '查看输出' })).toHaveLength(2);
+    expect(history.getByRole('region', { name: '运行输出' })).toHaveTextContent('保留的输出');
+    await user.click(screen.getByRole('tab', { name: '计划' }));
+    expect(await screen.findByText('下次执行')).toBeVisible();
+    expect(screen.getByRole('button', { name: '暂停计划' })).toBeEnabled();
+    expect(screen.queryByRole('button', { name: '恢复定时' })).not.toBeInTheDocument();
     expect(runAutomationNowMock).not.toHaveBeenCalled();
     expect(setAutomationEnabledMock).not.toHaveBeenCalled();
   });
@@ -1557,7 +1860,7 @@ describe('AutomationPage', () => {
     await openDetails();
 
     await user.click(await screen.findByRole('button', { name: '立即执行' }));
-    expect(screen.getByText('正在确认执行状态')).toBeVisible();
+    expect(taskDetails().getByText('正在确认执行状态')).toBeVisible();
     const pendingExecution = screen.getByRole('button', { name: '立即执行' });
     expect(pendingExecution).toBeDisabled();
     await user.click(pendingExecution);
@@ -1570,7 +1873,7 @@ describe('AutomationPage', () => {
     getAutomationRunsMock.mockResolvedValue([{ ...running, stopControl: 'requested' }]);
     await user.click(stopButton);
     expect(stopAutomationRunMock).toHaveBeenCalledWith('daily-script', 'pending-owned-run');
-    const stopStatus = await screen.findByText('正在停止');
+    const stopStatus = await taskDetails().findByText('正在停止');
     expect(stopStatus).toBeVisible();
     expect(stopStatus.closest('footer')).toBeNull();
     expect(screen.queryByRole('button', { name: '停止本次执行' })).not.toBeInTheDocument();
@@ -1599,24 +1902,24 @@ describe('AutomationPage', () => {
     await user.click(await screen.findByRole('button', { name: label }));
     expect(await screen.findByRole('alert')).toHaveTextContent('此脚本已有运行中回执，请等待结果');
     await waitFor(() => expect(getDashboardMock).toHaveBeenCalledTimes(2));
-    expect(screen.getByText('执行未确认')).toBeVisible();
+    expect(taskDetails().getByText('执行未确认')).toBeVisible();
     expect(screen.queryByRole('button', { name: label })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: `删除 ${item.title}` })).toBeDisabled();
     expect(screen.getByRole('button', { name: '暂停计划' })).toBeEnabled();
     const priorReads = getDashboardMock.mock.calls.length;
     await user.click(screen.getByRole('button', { name: '核对状态' }));
     await waitFor(() => expect(getDashboardMock.mock.calls.length).toBeGreaterThan(priorReads));
-    expect(screen.getByText('执行未确认')).toBeVisible();
+    expect(taskDetails().getByText('执行未确认')).toBeVisible();
 
     getDashboardMock.mockRejectedValueOnce(new Error('readback unavailable'));
     await user.click(screen.getByRole('button', { name: '核对状态' }));
     await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('无法加载自动化任务'));
-    expect(screen.getByText('执行未确认')).toBeVisible();
+    expect(taskDetails().getByText('执行未确认')).toBeVisible();
     getAutomationsMock.mockResolvedValue([{ ...item, enabled: false }]);
     await user.click(screen.getByRole('button', { name: '暂停计划' }));
     await waitFor(() => expect(setAutomationEnabledMock).toHaveBeenCalledWith(item.id, false));
     expect(screen.getByRole('button', { name: '启用计划' })).toBeDisabled();
-    expect(screen.getByText('执行未确认')).toBeVisible();
+    expect(taskDetails().getByText('执行未确认')).toBeVisible();
     expect(runAutomationNowMock).toHaveBeenCalledTimes(1);
     expect(deleteAutomationMock).not.toHaveBeenCalled();
   });
@@ -1624,16 +1927,18 @@ describe('AutomationPage', () => {
   it('refreshes already opened history after an unconfirmed request without using it as a completion receipt', async () => {
     const user = userEvent.setup();
     getAutomationsMock.mockResolvedValue([scriptAutomation]);
-    getHistoryMock.mockResolvedValue([{ id: 'history-only', status: 'completed', summary: '仅历史读回的结果', output: '', startedAt: 2 }]);
+    setHistory([{ id: 'history-only', status: 'completed', summary: '仅历史读回的结果', output: '', startedAt: 2 }]);
     let rejectRun!: (reason: string) => void;
     runAutomationNowMock.mockReturnValueOnce(new Promise((_, reject) => { rejectRun = reject; }));
     render(<AutomationPage />);
     await openDetails();
     await user.click(await screen.findByRole('button', { name: '立即执行' }));
+    await openHistoryFor(user);
     await waitFor(() => expect(getHistoryMock).toHaveBeenCalledTimes(1));
     await act(async () => { rejectRun('执行响应丢失'); });
     await waitFor(() => expect(getHistoryMock).toHaveBeenCalledTimes(2));
-    expect(screen.getByText('执行未确认')).toBeVisible();
+    await user.click(screen.getByRole('tab', { name: '计划' }));
+    expect(taskDetails().getByText('执行未确认')).toBeVisible();
     expect(screen.getByRole('button', { name: /更改.*每天 18:00/ })).toBeVisible();
     expect(screen.getByRole('button', { name: '核对状态' })).toBeEnabled();
     expect(runAutomationNowMock).toHaveBeenCalledTimes(1);
@@ -1645,13 +1950,13 @@ describe('AutomationPage', () => {
     getAutomationsMock.mockResolvedValue([scriptAutomation]);
     runAutomationNowMock.mockImplementationOnce(async () => {
       getAutomationRunsMock.mockResolvedValue([activeRun]);
-      getHistoryMock.mockResolvedValue([activeRun]);
+      setHistory([activeRun]);
       throw new Error('执行响应丢失');
     });
     render(<AutomationPage />);
     await openDetails();
     await user.click(await screen.findByRole('button', { name: '立即执行' }));
-    expect(await screen.findByText('执行未确认')).toBeVisible();
+    expect(await taskDetails().findByText('执行未确认')).toBeVisible();
     const [, pendingRunId] = runAutomationNowMock.mock.calls[0];
     expect(pendingRunId).not.toBe(activeRun.id);
     const stop = screen.getByRole('button', { name: '停止本次执行' });
@@ -1678,13 +1983,13 @@ describe('AutomationPage', () => {
     getAutomationsMock.mockResolvedValue([item]);
     runAutomationNowMock.mockImplementationOnce(async () => {
       getAutomationRunsMock.mockResolvedValue([knownRun]);
-      getHistoryMock.mockResolvedValue([knownRun]);
+      setHistory([knownRun]);
       throw new Error('执行响应丢失');
     });
     render(<AutomationPage />);
     await openDetails();
     await user.click(await screen.findByRole('button', { name: '立即执行' }));
-    expect(await screen.findByText('执行未确认')).toBeVisible();
+    expect(await taskDetails().findByText('执行未确认')).toBeVisible();
     const [, pendingRunId] = runAutomationNowMock.mock.calls[0];
     expect(pendingRunId).not.toBe(knownRun.id);
     expect(screen.getByRole('button', { name: '核对状态' })).toBeEnabled();
@@ -1708,11 +2013,44 @@ describe('AutomationPage', () => {
 
     await user.click(await screen.findByRole('button', { name: '立即执行' }));
     expect(await screen.findByText(completed.summary)).toBeInTheDocument();
-    expect(screen.getByText('执行未确认')).toBeVisible();
+    expect(taskDetails().getByText('执行未确认')).toBeVisible();
     expect(screen.getByText('最近记录（未确认是本次）')).toBeInTheDocument();
     expect(runAutomationNowMock).toHaveBeenCalledTimes(1);
     expect(getDashboardMock).toHaveBeenCalledTimes(2);
-    expect(getHistoryMock).toHaveBeenCalled();
+    expect(getHistoryMock).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('keeps a finalization error with its request and running receipt until terminal readback (first read fails: %s)', async (firstReadFails) => {
+    const user = userEvent.setup();
+    const failure = '无法确认本次结束回执和暂停状态，请先核对实际执行结果';
+    getAutomationsMock.mockResolvedValue([scriptAutomation, maaAutomation]);
+    let receipt!: AutomationRun;
+    runAutomationNowMock.mockImplementationOnce(async (_, runId) => {
+      receipt = { id: runId, status: 'running', summary: '本次执行已登记', output: '', startedAt: 2 };
+      getAutomationRunsMock.mockImplementation(async id => id === scriptAutomation.id ? [receipt] : []);
+      if (firstReadFails) getDashboardMock.mockRejectedValueOnce(new Error('dashboard unavailable'));
+      throw new Error(failure);
+    });
+    render(<AutomationPage />);
+    const script = within(await openDetails(scriptAutomation.title));
+    await user.click(script.getByRole('button', { name: '立即执行' }));
+    expect(await script.findByRole('alert')).toHaveTextContent(failure);
+    if (firstReadFails) {
+      expect(script.getByText('执行未确认')).toBeVisible();
+    } else {
+      expect(script.getByRole('button', { name: '立即执行' })).toBeDisabled();
+    }
+    await user.click(script.getByRole('button', { name: '关闭' }));
+    const maa = within(await openDetails(maaAutomation.title));
+    expect(maa.queryByText(failure, { exact: false })).not.toBeInTheDocument();
+    await user.click(maa.getByRole('button', { name: '关闭' }));
+    const reopened = within(await openDetails(scriptAutomation.title));
+    expect(reopened.getByRole('alert')).toHaveTextContent(failure);
+    receipt = { ...receipt, status: 'attention_required', summary: '本次执行结果待核对' };
+    fireEvent(window, new Event(AUTOMATIONS_UPDATED_EVENT));
+    expect(await reopened.findByText(receipt.summary)).toBeVisible();
+    expect(reopened.queryByText(failure)).not.toBeInTheDocument();
+    expect(runAutomationNowMock).toHaveBeenCalledTimes(1);
   });
 
   it('does not attribute old or newer scheduled receipts to an unconfirmed manual request', async () => {
@@ -1724,18 +2062,18 @@ describe('AutomationPage', () => {
     render(<AutomationPage />);
     await openDetails();
     await user.click(await screen.findByRole('button', { name: '立即执行' }));
-    expect(await screen.findByText('执行未确认')).toBeVisible();
+    expect(await taskDetails().findByText('执行未确认')).toBeVisible();
     expect(screen.getByText('最近记录（未确认是本次）')).toBeInTheDocument();
 
     getAutomationRunsMock.mockResolvedValue([{ ...old, id: 'another-old-run', startedAt: 2 }]);
     const priorReads = getDashboardMock.mock.calls.length;
     fireEvent(window, new Event(AUTOMATIONS_UPDATED_EVENT));
     await waitFor(() => expect(getDashboardMock.mock.calls.length).toBeGreaterThan(priorReads));
-    expect(screen.getByText('执行未确认')).toBeVisible();
+    expect(taskDetails().getByText('执行未确认')).toBeVisible();
     getAutomationRunsMock.mockResolvedValue([{ ...old, id: 'new-scheduled-run', startedAt: 3, summary: '新计划任务的结果' }]);
     fireEvent(window, new Event(AUTOMATIONS_UPDATED_EVENT));
     expect(await screen.findByText('新计划任务的结果')).toBeInTheDocument();
-    expect(screen.getByText('执行未确认')).toBeVisible();
+    expect(taskDetails().getByText('执行未确认')).toBeVisible();
     expect(runAutomationNowMock).toHaveBeenCalledTimes(1);
   });
 
@@ -1751,14 +2089,14 @@ describe('AutomationPage', () => {
     getDashboardMock.mockRejectedValueOnce(new Error('dashboard unavailable'));
     await user.click(run);
     expect(await screen.findByRole('alert')).toHaveTextContent('无法加载自动化任务');
-    expect(await screen.findByText('执行未确认')).toBeVisible();
+    expect(await taskDetails().findByText('执行未确认')).toBeVisible();
     expect(screen.getByRole('button', { name: '删除 现有脚本' })).toBeDisabled();
 
     const [[automationId, runId]] = runAutomationNowMock.mock.calls;
     getAutomationRunsMock.mockResolvedValue([{ ...old, id: 'new-scheduled-run', startedAt: 2 }]);
     fireEvent(window, new Event(AUTOMATIONS_UPDATED_EVENT));
     await waitFor(() => expect(getDashboardMock).toHaveBeenLastCalledWith([{ automationId, runId }]));
-    expect(screen.getByText('执行未确认')).toBeVisible();
+    expect(taskDetails().getByText('执行未确认')).toBeVisible();
 
     getAutomationRunsMock.mockResolvedValue([{ ...old, id: runId, startedAt: 3 }]);
     fireEvent(window, new Event(AUTOMATIONS_UPDATED_EVENT));
@@ -1774,13 +2112,13 @@ describe('AutomationPage', () => {
     const first = render(<AutomationPage />);
     await openDetails();
     await user.click(await screen.findByRole('button', { name: '立即执行' }));
-    expect(await screen.findByText('执行未确认')).toBeVisible();
+    expect(await taskDetails().findByText('执行未确认')).toBeVisible();
     const [[automationId, runId]] = runAutomationNowMock.mock.calls;
     first.unmount();
 
     render(<AutomationPage />);
     await openDetails();
-    expect(await screen.findByText('执行未确认')).toBeVisible();
+    expect(await taskDetails().findByText('执行未确认')).toBeVisible();
     expect(getDashboardMock).toHaveBeenLastCalledWith([{ automationId, runId }]);
     const receipt = { status: 'completed', summary: '脚本执行完成', output: '', startedAt: 2 };
     getAutomationRunsMock.mockResolvedValue([
@@ -1829,6 +2167,41 @@ describe('AutomationPage', () => {
     await act(async () => { finishFirst(); });
     expect(firstCard.getByRole('switch')).toBeEnabled();
     expect(setAutomationEnabledMock.mock.calls).toEqual([[scriptAutomation.id, false], [second.id, false]]);
+  });
+
+  it('attributes a rejected run to its task even when the refreshed list no longer contains it', async () => {
+    const user = userEvent.setup();
+    getAutomationsMock.mockResolvedValue([scriptAutomation]);
+    runAutomationNowMock.mockImplementationOnce(async () => {
+      getAutomationsMock.mockResolvedValue([]);
+      return { status: 'rejected', error: '任务已不存在' };
+    });
+    render(<AutomationPage />);
+    await openDetails();
+    await user.click(screen.getByRole('button', { name: '立即执行' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('现有脚本 · 任务已不存在');
+    await user.click(screen.getByRole('button', { name: '刷新' }));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('keeps late plan failures with the task that was changed and clears them on retry', async () => {
+    const user = userEvent.setup();
+    const other = { ...scriptAutomation, id: 'other', title: '备份文档' };
+    getAutomationsMock.mockResolvedValue([scriptAutomation, other]);
+    let failToggle!: (reason: Error) => void;
+    setAutomationEnabledMock.mockReturnValueOnce(new Promise((_, reject) => { failToggle = reject; }));
+    render(<AutomationPage />);
+    const first = within(await screen.findByRole('article', { name: scriptAutomation.title }));
+    await user.click(first.getByRole('switch'));
+    const otherDetails = within(await openDetails(other.title));
+    await act(async () => { failToggle(new Error('无法暂停当前计划')); });
+    expect(otherDetails.queryByRole('alert')).not.toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    expect(first.getByRole('alert')).toHaveTextContent('无法暂停当前计划');
+    const firstDetails = within(await openDetails(scriptAutomation.title));
+    expect(firstDetails.getByRole('alert')).toHaveTextContent('无法暂停当前计划');
+    await user.click(firstDetails.getByRole('button', { name: '暂停计划' }));
+    await waitFor(() => expect(firstDetails.queryByRole('alert')).not.toBeInTheDocument());
   });
 
   it('coalesces a burst of automation updates into one trailing read of the latest receipt', async () => {
@@ -1884,13 +2257,14 @@ describe('AutomationPage', () => {
     };
     getAutomationsMock.mockResolvedValue([maaAutomation]);
     getAutomationRunsMock.mockResolvedValue([receipt]);
-    getHistoryMock.mockResolvedValue([receipt]);
+    setHistory([receipt]);
     render(<AutomationPage />);
 
     const card = await screen.findByRole('article', { name: maaAutomation.title });
     const dialog = await openDetails(maaAutomation.title);
     expect(within(dialog).getByText('信用收支（MAA 报告失败）、领取奖励（未收到结束结果）、另有 1 项超出记录上限')).toBeVisible();
     expect(within(card).queryByText(/刷理智/)).not.toBeInTheDocument();
+    await openHistoryFor(userEvent.setup(), maaAutomation.title);
     expect(getHistoryMock).toHaveBeenCalledWith(maaAutomation.id);
     const tasks = await within(dialog).findByRole('list', { name: 'MAA 任务回执' });
     expect(within(tasks).getAllByRole('listitem').map(item => item.textContent)).toEqual([
@@ -1901,21 +2275,23 @@ describe('AutomationPage', () => {
 
   it.each([
     ['running', '等待运行结果', 'MAA 启动已登记'],
-    ['failed', 'MAA 有任务失败', '队列结束，部分任务失败'],
-    ['attention_required', '结果未知', 'MAA 队列结果未知'],
+    ['failed', 'MAA 有任务失败', 'MAA 队列已结束，部分任务失败；未自动重跑'],
+    ['failed', 'MAA 执行失败', '启动前检查未通过：当前 MAA 版本不受支持'],
+    ['update_pending', '等待 MAA 更新', 'MAA 有待安装的更新，本次未派发队列。请打开 MAA 完成更新并退出，下次运行将使用新版。'],
+    ['attention_required', '结果待核对', 'MAA 队列结果未知'],
     ['completed', '队列已结束', 'MAA 当前队列已结束'],
   ])('presents MAA %s without equating queue status with all game goals', async (status, label, summary) => {
     getAutomationsMock.mockResolvedValue([{ ...maaAutomation, enabled: status !== 'attention_required' }]);
     getAutomationRunsMock.mockResolvedValue([
       { id: 'skip', status: 'skipped', summary: '已有运行，跳过此次调度', output: '', startedAt: 2 },
-      { id: 'queue', status, summary, output: '', startedAt: 1 },
+      { id: 'queue', status, summary, output: '', startedAt: 1, exitCode: null },
     ]);
     render(<AutomationPage />);
     await openDetails();
-    expect(await screen.findByText(label)).toBeInTheDocument();
-    if (status !== 'completed') expect(screen.getByText(summary)).toBeInTheDocument();
+    expect(await taskDetails().findByText(label)).toBeInTheDocument();
+    if (status !== 'completed') expect(taskDetails().getByText(summary)).toBeInTheDocument();
     expect(screen.getByText('MAA 当前任务队列 · 项目 A')).toBeInTheDocument();
-    expect(getHistoryMock).toHaveBeenCalled();
+    expect(getHistoryMock).not.toHaveBeenCalled();
     if (status === 'running') {
       expect(screen.getByRole('button', { name: '立即执行' })).toBeDisabled();
       expect(screen.getByRole('button', { name: '删除 MAA 日常队列' })).toBeDisabled();
@@ -1929,17 +2305,23 @@ describe('AutomationPage', () => {
     } else if (status === 'failed') {
       expect(screen.getByRole('button', { name: /更改.*每天 18:00/ })).toBeVisible();
       expect(screen.queryByText('已暂停，不会自动重试')).not.toBeInTheDocument();
-      expect(screen.getByText('请到 MAA 查看失败项。')).toBeVisible();
+      expect(screen.getByText(label === 'MAA 有任务失败' ? '请到 MAA 查看失败项。' : '请查看本次运行记录。')).toBeVisible();
+    } else if (status === 'update_pending') {
+      expect(screen.getByRole('button', { name: '暂停计划' })).toBeEnabled();
+      expect(screen.queryByText('结果待核对')).not.toBeInTheDocument();
+      expect(screen.queryByText('MAA 有任务失败')).not.toBeInTheDocument();
     } else if (status === 'completed') {
-      expect(screen.getByRole('region', { name: '运行记录' })).toBeVisible();
+      expect(screen.getByRole('tab', { name: '运行记录' })).toBeVisible();
       expect(screen.getByText('请到 MAA 核对游戏结果。')).toBeVisible();
     }
-    if (status === 'failed' || status === 'attention_required') {
+    if (status === 'update_pending' || status === 'failed' || status === 'attention_required') {
       const card = within(screen.getByRole('dialog'));
-      expect(card.getByText('本次记录')).toBeInTheDocument();
-      await waitFor(() => expect(getHistoryMock).toHaveBeenCalledTimes(1));
-      expect(getHistoryMock).toHaveBeenCalledWith(maaAutomation.id);
-      expect(screen.getByRole('button', { name: status === 'failed' ? '立即执行' : '重新运行' })).not.toHaveClass('automation-action-primary');
+      const recorded = within(card.getByRole('region', { name: '运行状态' }));
+      expect(recorded.getByText('最近记录')).toBeVisible();
+      expect(recorded.getByText(formatScheduleTime(1), { selector: 'time' })).toBeVisible();
+      expect(recorded.queryByText('本次运行')).not.toBeInTheDocument();
+      expect(getHistoryMock).not.toHaveBeenCalled();
+      expect(screen.getByRole('button', { name: status === 'attention_required' ? '重新运行' : '立即执行' })).not.toHaveClass('automation-action-primary');
       expect(setAutomationEnabledMock).not.toHaveBeenCalled();
     }
     expect(runAutomationNowMock).not.toHaveBeenCalled();

@@ -3,7 +3,7 @@ import { MessageMarkdown } from './MessageMarkdown';
 import type { LiveBlock } from '$stores/messages';
 import { desktopConfirmationOperation, requiresDesktopConfirmationPreview } from '$lib/tool-confirmation';
 import { toolActionReceipt } from '$lib/tool-action-result';
-import { getToolDisplayName } from '$lib/tool-display';
+import { getToolDisplayName, isMemoryDiagnosticTool } from '$lib/tool-display';
 import { DesktopActionApproval, type DesktopApprovalRecheck, type DesktopApprovalResolution } from './DesktopActionApproval';
 import { ToolActionApproval } from './ToolActionApproval';
 import { Dialog } from '../ui/Dialog';
@@ -171,8 +171,10 @@ export function ContentBlockRenderer({
   desktopRecheck,
   onResolveConfirmation,
 }: ContentBlockRendererProps) {
-  if (blocks.length === 0) return null;
-  const segments = groupBlocksIntoSegments(blocks);
+  const visible = blocks.filter((block) => block.kind !== 'tool_call' || !isMemoryDiagnosticTool(block.toolName)
+    || block.status === 'failed' || block.status === 'needs_approval');
+  if (visible.length === 0) return null;
+  const segments = groupBlocksIntoSegments(visible);
   const approvalBlocked = blocks.some((block) => block.kind === 'tool_call'
     && liveActionReceipt(block)?.status === 'result_unknown');
   return (

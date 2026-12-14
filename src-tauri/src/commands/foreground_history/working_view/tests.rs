@@ -97,6 +97,60 @@ fn event(conn: &Connection, id: &str, kind: &str, payload: serde_json::Value) {
 }
 
 #[test]
+fn checkpoint_checks_all_runs_on_a_visible_message_until_its_summary() {
+    let conn = seed();
+    conn.execute_batch(
+        "UPDATE messages SET metadata = NULL, tool_calls = NULL WHERE id = 'a';
+         INSERT INTO messages(id,session_id,role,content,created_at,parent_id)
+            VALUES('side','s','assistant','Separate branch',2,'u');
+         INSERT INTO task_runs(id,session_id,message_id,goal,status,plan,created_at,updated_at)
+            VALUES('side-run','s','side','other','running','[]',2,2);
+         UPDATE sessions SET leaf_message_id = 'a' WHERE id = 's';",
+    )
+    .unwrap();
+    let can_checkpoint = |before| {
+        CheckpointHistory::load(&conn, "s", before, false)
+            .unwrap()
+            .is_some()
+    };
+    assert!(
+        can_checkpoint(10),
+        "a run on a sibling branch is irrelevant"
+    );
+
+    conn.execute_batch(
+        "INSERT INTO task_runs(id,session_id,message_id,goal,status,plan,confirmation_state,created_at,updated_at)
+            VALUES('retry','s','a','retry','completed','[]','pending',2,2);",
+    )
+    .unwrap();
+    assert!(can_checkpoint(2), "the cutoff excludes the entire message");
+    assert!(!can_checkpoint(10), "one pending run blocks the checkpoint");
+    conn.execute_batch(
+        "UPDATE task_runs SET status='running', confirmation_state='none' WHERE id='retry';",
+    )
+    .unwrap();
+    assert!(!can_checkpoint(10), "one unfinished run still blocks it");
+
+    conn.execute_batch(
+        "INSERT INTO context_summaries(id,session_id,summary,compressed_at,message_count_before,message_count_after,trigger,anchor_message_id)
+            VALUES ('old','s','first revision',3,2,0,'auto_token_threshold','a'),
+                   ('new','s','latest revision',3,2,0,'auto_token_threshold','a');",
+    )
+    .unwrap();
+    let checkpoint = CheckpointHistory::load(&conn, "s", 10, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        checkpoint.window.summary.as_deref(),
+        Some("latest revision")
+    );
+    assert!(
+        checkpoint.messages.is_empty(),
+        "the summarized run is outside the window"
+    );
+}
+
+#[test]
 fn main_avoids_expanding_small_completed_history_but_keeps_checkpoint_projection() {
     let conn = seed();
     let metadata: String = conn
@@ -344,6 +398,16 @@ fn contextual_receipt_uses_only_history_before_its_unique_exact_result() {
     receipt.content = "Result: colliding call ID".into();
     history.push(receipt);
     assert!(history_before_tool_receipt(&history, "recall", "Result: compact source").is_none());
+}
+
+#[test]
+fn bounded_json_size_matches_the_wire_at_the_limit() {
+    let history = [text("user", "跨午夜\n\"quoted\"\\")];
+    let size = serde_json::to_vec(&history).unwrap().len();
+    assert_eq!(bounded_json_len(&history, size).unwrap(), Some(size));
+    assert_eq!(bounded_json_len(&history, size + 1).unwrap(), Some(size));
+    assert_eq!(bounded_json_len(&history, size - 1).unwrap(), None);
+    assert_eq!(bounded_json_len(&history, 0).unwrap(), None);
 }
 
 #[test]

@@ -1,9 +1,11 @@
 # AngelBot release runbook
 
 AngelBot keeps development, desktop E2E, and production update capabilities
-separate. A normal local release build creates the supported per-user NSIS
-installer without any updater key. The GitHub release workflow is the only path that enables the
-updater plugin and creates signed update artifacts.
+separate. Use `npm run desktop:build` from a clean, fully verified local commit
+to update the daily Windows shortcut. Use `npm run release:build` to build a
+per-user NSIS installer candidate without changing that shortcut or requiring
+an updater key. Only the GitHub release workflow enables the updater plugin and
+creates signed update artifacts.
 
 Early GitHub **Pre-releases** and later stable releases have different evidence
 requirements. A clean Windows VM, Authenticode certificate and completed manual
@@ -14,9 +16,10 @@ publication authorization remain required.
 ## Repository workflow
 
 - `main` is the default/integration branch (renamed from public `dev` on
-  2026-10-26 at the owner's request). Use short-lived `codex/<change>` branches
-  and open PRs targeting `main`; do not commit or push directly to it. Community
-  contributors can use their own fork/branch names. There is no separate `dev`
+  2026-10-26 at the owner's request). Start each task on a short-lived
+  `codex/<change>` branch from `main` and target `main` in the PR. Do not commit
+  or push directly to `main`. Community contributors can use their own fork
+  and branch names. There is no separate `dev`
   promotion lane. Never reconstruct public `main` from private archive history.
 - Commit a complete, buildable change, including its frontend/backend contract,
   tests, migrations and necessary documentation. Do not split coupled changes
@@ -84,7 +87,9 @@ publication authorization remain required.
   pushes, including merges with an unchanged current tree; it does not scan file
   contents or tag messages and is not enforcement in other clones. Never bypass
   it to publish archive refs. Review any cherry-picked content independently.
-- Before cleaning historical references, save and verify a local Git bundle.
+- Before retiring a task branch, confirm its changes landed in `main`, including
+  any squash merge. Save and verify a local Git bundle before cleaning
+  historical references.
   Prune only registrations whose worktree directories no longer exist, and
   delete only inactive branches already merged into the current integration
   branch. Leave existing worktrees, unmerged branches and stashes intact; their
@@ -201,8 +206,8 @@ label an unperformed check as passed.
    npm run release:build
    ```
 
-3. Smoke-test the locally produced NSIS installer in
-   `src-tauri/target/release/bundle/`.
+3. Smoke-test the locally produced NSIS installer. Its default directory is
+   `src-tauri/target/release/bundle/nsis/`.
 4. Create and push the matching tag, for example `v0.1.0`. The release
    preflight rejects tags that do not match the application version.
 5. With the updater workflow configured, GitHub Actions creates a draft release containing the NSIS installer, signatures,

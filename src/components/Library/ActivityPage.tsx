@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { getActivity, type ActivityEntry } from '$lib/commands/activity';
 
-const kindLabel: Record<ActivityEntry['kind'], string> = { task_result: '任务', memory_change: '记忆' };
+const kindLabel: Record<ActivityEntry['kind'], string> = { task_result: '任务结果', memory_change: '记忆变更' };
 
 function formatTime(timestamp: number): string {
   return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(timestamp * 1000));

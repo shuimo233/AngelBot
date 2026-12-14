@@ -88,7 +88,7 @@ impl Default for ApiProviderConfig {
     fn default() -> Self {
         Self {
             provider: "anthropic".into(),
-            model: "claude-sonnet-4-20250514".into(),
+            model: crate::llm::provider_presets::DEFAULT_CLAUDE.into(),
             base_url: "https://api.anthropic.com".into(),
             api_key: String::new(),
             max_tokens: 4096,
@@ -296,23 +296,26 @@ fn api_key_from_environment(provider: &str) -> Option<String> {
     }
 
     #[cfg(not(feature = "desktop-e2e"))]
-    let names: &[&str] = match provider {
-        "anthropic" => &["ANTHROPIC_API_KEY", "ANGELBOT_API_KEY"],
-        "openai" => &["OPENAI_API_KEY", "ANGELBOT_API_KEY"],
-        "deepseek" => &["DEEPSEEK_API_KEY", "ANGELBOT_API_KEY"],
-        "google" => &["GEMINI_API_KEY", "GOOGLE_API_KEY", "ANGELBOT_API_KEY"],
-        "groq" => &["GROQ_API_KEY", "ANGELBOT_API_KEY"],
-        "azure" => &["AZURE_OPENAI_KEY", "ANGELBOT_API_KEY"],
-        "ollama" => &[],
-        _ => &["ANGELBOT_API_KEY"],
-    };
-    #[cfg(not(feature = "desktop-e2e"))]
-    names.iter().find_map(|name| {
-        std::env::var(name)
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-    })
+    {
+        let read = |key: &str| {
+            std::env::var(key)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        };
+        let dedicated =
+            crate::llm::provider_presets::remote(provider).and_then(|preset| read(preset.key));
+        // Preserve the historical fallback only where it was already defined.
+        // A generic key must not follow a switch to a newly added service.
+        dedicated.or_else(|| match provider {
+            "google" => read("GOOGLE_API_KEY").or_else(|| read("ANGELBOT_API_KEY")),
+            "ollama" => None,
+            "anthropic" | "openai" | "groq" | "deepseek" | "azure" | "custom" => {
+                read("ANGELBOT_API_KEY")
+            }
+            _ => None,
+        })
+    }
 }
 
 pub(crate) fn provider_requires_key(provider: &str) -> bool {
@@ -370,18 +373,6 @@ fn matching_environment_key(
     (!config.api_key.is_empty()
         && same_api_target(&config.provider, &config.base_url, provider, base_url))
     .then(|| config.api_key.clone())
-}
-
-pub(crate) fn configured_environment_key(
-    provider: &str,
-    base_url: &str,
-) -> Result<Option<String>, String> {
-    let effective = load_api_config_internal()?;
-    Ok(matching_environment_key(
-        effective.as_ref(),
-        provider,
-        base_url,
-    ))
 }
 
 pub(crate) fn resolve_api_probe_key(
@@ -494,7 +485,7 @@ impl ModelConfigSnapshot {
             auth_mode: file.auth_mode,
             credential_ref: file.credential_ref,
         };
-        #[cfg(not(feature = "desktop-e2e"))]
+        #[cfg(not(any(feature = "desktop-e2e", feature = "desktop-trial")))]
         let config = apply_environment(
             config,
             |name| std::env::var(name).ok(),
@@ -901,6 +892,65 @@ fn preserve_environment_overrides(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_preset_preserves_existing_user_models_and_keeps_keys_bound_to_one_target() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(CONFIG_FILE_NAME);
+        let mut config = ApiProviderConfig::default();
+        assert_eq!(config.model, "claude-sonnet-4-6");
+        config.model = "claude-sonnet-4-20250514".into();
+        save_model_file(&path, &config).unwrap();
+        assert_eq!(load_model_file(&path).unwrap().config.model, config.model);
+
+        for id in [
+            "moonshot",
+            "qwen",
+            "doubao",
+            "zhipu",
+            "siliconflow",
+            "minimax",
+            "xai",
+            "mistral",
+            "openrouter",
+            "together",
+        ] {
+            let preset = crate::llm::provider_presets::remote(id).unwrap();
+            config.provider = id.to_string();
+            config.base_url = preset.url.to_owned();
+            config.model = preset.model.to_owned();
+            config.protocol = Some(ModelProtocol::OpenaiChatCompletions);
+            config.api_key = "fixture-private".to_string();
+            config.credential_ref = Some(format!("fixture:{id}"));
+            save_model_file(&path, &config).unwrap();
+            assert!(!fs::read_to_string(&path)
+                .unwrap()
+                .contains("fixture-private"));
+            let loaded = load_model_file(&path).unwrap();
+            assert_eq!(loaded.config.model, config.model);
+            assert_eq!(loaded.config.protocol, config.protocol);
+            let key = loaded
+                .probe_key(id, &format!("{}/", preset.url), None, |reference| {
+                    assert_eq!(reference, config.credential_ref.as_deref());
+                    Ok(ApiCredentials {
+                        provider: id.to_owned(),
+                        api_key: config.api_key.clone(),
+                        model: config.model.clone(),
+                    })
+                })
+                .unwrap();
+            assert_eq!(key, config.api_key);
+            for (other, url) in [
+                ("openai", preset.url),
+                (id, "https://relay.invalid/v1"),
+                (id, "https://api.together.xyz/v1"),
+            ] {
+                assert!(loaded
+                    .probe_key(other, url, None, |_| panic!("foreign key read"))
+                    .is_err());
+            }
+        }
+    }
 
     #[test]
     fn api_key_publication_binds_the_key_to_the_saved_snapshot_across_failure_and_retry() {

@@ -18,12 +18,24 @@ function message(role: Message['role']): Message {
 }
 
 describe('MessageActions', () => {
-  it('user message shows edit and delete buttons', () => {
-    render(<MessageActions message={message('user')} />);
+  it('identifies icon actions on hover or keyboard focus without activating them', async () => {
+    const user = userEvent.setup();
+    const onDelete = vi.fn();
+    render(<MessageActions message={message('user')} onDelete={onDelete} />);
 
-    expect(screen.getByText('编辑')).toBeInTheDocument();
-    expect(screen.getByText('删除')).toBeInTheDocument();
-    expect(screen.queryByText('保存回复…')).not.toBeInTheDocument();
+    const edit = screen.getByRole('button', { name: '编辑' });
+    const remove = screen.getByRole('button', { name: '删除' });
+    expect(screen.queryByRole('button', { name: '保存回复…' })).not.toBeInTheDocument();
+    await user.hover(edit);
+    expect(await screen.findByRole('tooltip')).toHaveTextContent('编辑消息');
+    await user.unhover(edit);
+    await user.tab();
+    await user.tab();
+    expect(remove).toHaveFocus();
+    expect(await screen.findByRole('tooltip')).toHaveTextContent('删除消息');
+    expect(onDelete).not.toHaveBeenCalled();
+    await user.keyboard('{Enter}');
+    expect(onDelete).toHaveBeenCalledWith('user-message');
   });
 
   it('assistant message shows copy button and explicitly saves only its own durable reply', async () => {
@@ -33,40 +45,40 @@ describe('MessageActions', () => {
     const reply = message('assistant');
     const { rerender } = render(<MessageActions message={reply} onCopy={onCopy} />);
 
-    expect(screen.getByText('复制')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '复制' })).toBeInTheDocument();
     expect(save).not.toHaveBeenCalled();
     save.mockResolvedValueOnce({ status: 'cancelled' });
-    await user.click(screen.getByText('保存回复…'));
+    await user.click(screen.getByRole('button', { name: '保存回复…' }));
     expect(save).toHaveBeenLastCalledWith(reply.sessionId, reply.id);
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 
     let finish: (result: Awaited<ReturnType<typeof saveMessageReply>>) => void = () => {};
     save.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
-    await user.click(screen.getByText('保存回复…'));
-    expect(screen.getByText('正在保存…').closest('button')).toBeDisabled();
-    await user.click(screen.getByText('正在保存…'));
+    await user.click(screen.getByRole('button', { name: '保存回复…' }));
+    expect(screen.getByRole('button', { name: '正在保存…' })).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: '正在保存…' }));
     expect(save).toHaveBeenCalledTimes(2);
     await act(async () => finish({ status: 'saved', name: '清单.md', bytes: 12 }));
     expect(screen.getByRole('status')).toHaveTextContent('已保存回复快照：清单.md');
     expect(onCopy).not.toHaveBeenCalled();
 
     save.mockRejectedValueOnce(new Error('目标文件已存在，未覆盖任何内容；请换一个文件名。'));
-    await user.click(screen.getByText('保存回复…'));
+    await user.click(screen.getByRole('button', { name: '保存回复…' }));
     expect(screen.getByRole('alert')).toHaveTextContent('未覆盖任何内容');
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
     save.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
-    await user.click(screen.getByText('保存回复…'));
+    await user.click(screen.getByRole('button', { name: '保存回复…' }));
     rerender(<MessageActions message={{ ...reply, id: 'other-message', sessionId: 'other-session', content: 'other reply' }} />);
     await act(async () => finish({ status: 'saved', name: 'OLD_PRIVATE_RESULT.md', bytes: 12 }));
     expect(screen.queryByText(/OLD_PRIVATE_RESULT/)).not.toBeInTheDocument();
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
-    await waitFor(() => expect(screen.getByText('保存回复…').closest('button')).toBeEnabled());
+    await waitFor(() => expect(screen.getByRole('button', { name: '保存回复…' })).toBeEnabled());
     rerender(<MessageActions message={reply} disabled />);
-    await user.click(screen.getByText('保存回复…'));
+    await user.click(screen.getByRole('button', { name: '保存回复…' }));
     expect(save).toHaveBeenCalledTimes(4);
     rerender(<MessageActions message={reply} isStreaming />);
-    expect(screen.queryByText('保存回复…')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '保存回复…' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '复制' })).not.toBeInTheDocument();
     rerender(<MessageActions message={{ ...reply, content: '' }} isStreaming />);
     expect(screen.queryByRole('button')).not.toBeInTheDocument();
@@ -81,7 +93,7 @@ describe('MessageActions', () => {
     const original = message('user');
     const { rerender } = render(<MessageActions message={original} onEdit={onEdit} />);
 
-    await user.click(screen.getByText('编辑'));
+    await user.click(screen.getByRole('button', { name: '编辑' }));
     const editor = screen.getByLabelText('编辑后的消息内容');
     expect(screen.getByRole('button', { name: '取消' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '重新发送' })).toBeInTheDocument();
@@ -103,21 +115,22 @@ describe('MessageActions', () => {
     await user.keyboard('{Control>}{Enter}{/Control}');
 
     expect(onEdit).toHaveBeenCalledWith('user-message', 'updated message');
-    await user.click(screen.getByText('编辑'));
+    await user.click(screen.getByRole('button', { name: '编辑' }));
     await user.type(screen.getByLabelText('编辑后的消息内容'), ' old draft');
     const other = { ...original, id: 'another-message', sessionId: 'another-session', content: 'another message' };
     rerender(<MessageActions message={other} onEdit={onEdit} />);
     expect(screen.queryByLabelText('编辑后的消息内容')).not.toBeInTheDocument();
-    await user.click(screen.getByText('编辑'));
+    await user.click(screen.getByRole('button', { name: '编辑' }));
     expect(screen.getByLabelText('编辑后的消息内容')).toHaveValue('another message');
-    await user.click(screen.getByRole('button', { name: '取消' }));
+    await user.keyboard('{Escape}');
+    expect(screen.getByRole('button', { name: '编辑' })).toHaveFocus();
     expect(onEdit).toHaveBeenCalledTimes(1);
     rerender(<MessageActions message={other} onEdit={onEdit} recoveredEditContent="Retained failed edit" />);
     expect(screen.getByLabelText('编辑后的消息内容')).toHaveValue('Retained failed edit');
     await user.click(screen.getByRole('button', { name: '取消' }));
     rerender(<MessageActions message={other} onEdit={onEdit} recoveredEditContent="Retained failed edit" />);
     expect(screen.queryByLabelText('编辑后的消息内容')).not.toBeInTheDocument();
-    await user.click(screen.getByText('编辑'));
+    await user.click(screen.getByRole('button', { name: '编辑' }));
     expect(screen.getByLabelText('编辑后的消息内容')).toHaveValue('another message');
   });
 
@@ -134,7 +147,7 @@ describe('MessageActions', () => {
       write.mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
       const button = screen.getByRole('button', { name: '复制' });
       fireEvent.mouseDown(button);
-      expect(screen.queryByText('已复制')).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: '已复制' })).not.toBeInTheDocument();
       fireEvent.mouseUp(button);
       fireEvent.click(button);
       expect(screen.getByRole('button', { name: '正在复制…' })).toBeDisabled();
@@ -150,7 +163,7 @@ describe('MessageActions', () => {
       await act(async () => vi.advanceTimersByTime(900));
       const changed = { ...original, content: 'new streaming content' };
       rerender(<MessageActions message={changed} onCopy={onCopy} isStreaming />);
-      expect(screen.queryByText('已复制')).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: '已复制' })).not.toBeInTheDocument();
       expect(screen.queryByRole('button', { name: '复制' })).not.toBeInTheDocument();
       expect(write).toHaveBeenCalledTimes(1);
       rerender(<MessageActions message={changed} onCopy={onCopy} />);
@@ -172,7 +185,7 @@ describe('MessageActions', () => {
       const other = { ...original, id: 'other-message', sessionId: 'other-session' };
       rerender(<MessageActions message={other} onCopy={onCopy} />);
       await act(async () => finish());
-      expect(screen.queryByText('已复制')).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: '已复制' })).not.toBeInTheDocument();
       expect(screen.queryByRole('alert')).not.toBeInTheDocument();
       expect(onCopy).toHaveBeenCalledTimes(2);
 

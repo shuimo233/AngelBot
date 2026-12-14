@@ -173,11 +173,23 @@ impl<'a> SearchSources<'a> {
                  CROSS JOIN json_each(f.facts_json, '$.modified_files') path
                  WHERE f.session_id = ?1 AND f.message_id = ?2 AND path.type = 'text'",
             )?,
+            // Compute a single cutoff per retried iteration for this reply.
+            // Reconnection reuses its iteration id, so keep the replacement text.
             timeline: conn.prepare_cached(
-                "SELECT payload ->> '$.data.block.data.content' FROM agent_run_events
-                 WHERE run_id = ?1 AND session_id = ?2 AND event_type = 'ContentBlock'
-                   AND CASE WHEN json_valid(payload) THEN payload ->> '$.data.block.kind' END = 'Text'
-                 ORDER BY sequence",
+                "WITH retries AS (
+                   SELECT payload ->> '$.data.iteration_id' AS iteration, MAX(sequence) AS cutoff
+                   FROM agent_run_events
+                   WHERE run_id = ?1 AND session_id = ?2 AND event_type = 'ModelRetry'
+                     AND CASE WHEN json_valid(payload) THEN payload ->> '$.data.message_id' END = ?1
+                   GROUP BY iteration
+                 )
+                 SELECT e.payload ->> '$.data.block.data.content' FROM agent_run_events e
+                 LEFT JOIN retries ON retries.iteration =
+                   CASE WHEN json_valid(e.payload) THEN e.payload ->> '$.data.iteration_id' END
+                 WHERE e.run_id = ?1 AND e.session_id = ?2 AND e.event_type = 'ContentBlock'
+                   AND CASE WHEN json_valid(e.payload) THEN e.payload ->> '$.data.block.kind' END = 'Text'
+                   AND (retries.cutoff IS NULL OR e.sequence > retries.cutoff)
+                 ORDER BY e.sequence",
             )?,
         })
     }

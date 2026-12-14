@@ -1,10 +1,29 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'path';
 
 const host = process.env.TAURI_DEV_HOST;
 
+// Static asset imports can emit files even when a UI branch is removed.
+// Only the local desktop command should read these optional, untracked files.
+function desktopMarks() {
+  const directory = resolve(__dirname, 'artwork/local/provider-marks');
+  if (process.env.ANGELBOT_LOCAL_MARKS !== '1' || !existsSync(directory)) return {};
+  const marks: Record<string, string> = {};
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const match = /^([a-z]+(?:-dark)?)\.(png|svg|ico)$/.exec(entry.name);
+    if (!entry.isFile() || !match) continue;
+    const [, name, extension] = match;
+    const mime = extension === 'svg' ? 'svg+xml' : extension === 'ico' ? 'x-icon' : 'png';
+    const content = readFileSync(resolve(directory, entry.name), 'base64');
+    marks[name] = `data:image/${mime};base64,${content}`;
+  }
+  return marks;
+}
+
 export default defineConfig({
+  define: { __ANGELBOT_DESKTOP_MARKS__: JSON.stringify(desktopMarks()) },
   plugins: [react()],
   resolve: {
     alias: {

@@ -53,14 +53,27 @@ pub(crate) struct Paths {
 
 impl Paths {
     pub fn system() -> io::Result<Self> {
-        let local =
-            dirs::data_local_dir().ok_or_else(|| failure("本地资料目录不可用，未启动。"))?;
-        let config = dirs::config_dir().ok_or_else(|| failure("模型配置目录不可用，未启动。"))?;
-        Ok(Self {
-            legacy: local.join("angelbot"),
-            current: local.join(DIRECTORY),
-            config: config.join("AngelBot").join("app_config.json"),
-        })
+        #[cfg(feature = "desktop-trial")]
+        {
+            let root = trial_directory_for_executable(&std::env::current_exe()?)?;
+            return Ok(Self {
+                legacy: root.join("legacy"),
+                current: root.join("profile"),
+                config: root.join("legacy-config").join("app_config.json"),
+            });
+        }
+        #[cfg(not(feature = "desktop-trial"))]
+        {
+            let local =
+                dirs::data_local_dir().ok_or_else(|| failure("本地资料目录不可用，未启动。"))?;
+            let config =
+                dirs::config_dir().ok_or_else(|| failure("模型配置目录不可用，未启动。"))?;
+            Ok(Self {
+                legacy: local.join("angelbot"),
+                current: local.join(DIRECTORY),
+                config: config.join("AngelBot").join("app_config.json"),
+            })
+        }
     }
     fn journal(&self) -> PathBuf {
         self.current.join(JOURNAL)
@@ -86,6 +99,71 @@ impl Paths {
     fn has_legacy(&self) -> bool {
         NAMES.iter().any(|name| self.source(name).exists())
     }
+}
+
+#[cfg(any(test, feature = "desktop-trial"))]
+fn ensure_trial_directory(path: &Path) -> io::Result<()> {
+    match fs::create_dir(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    if regular(path)?.is_dir() {
+        Ok(())
+    } else {
+        Err(failure("试用资料路径必须是本地目录。"))
+    }
+}
+
+#[cfg(any(test, feature = "desktop-trial"))]
+fn trial_directory_for_executable(executable: &Path) -> io::Result<PathBuf> {
+    let parent = executable
+        .parent()
+        .filter(|parent| parent.is_absolute())
+        .ok_or_else(|| failure("试用程序必须位于独立的本地目录。"))?;
+    let root = parent.join("trial-data");
+    ensure_trial_directory(&root)?;
+    Ok(root)
+}
+
+#[cfg(feature = "desktop-trial")]
+fn trial_subdirectory(name: &str) -> io::Result<PathBuf> {
+    let root = trial_directory_for_executable(&std::env::current_exe()?)?;
+    let path = root.join(name);
+    ensure_trial_directory(&path)?;
+    Ok(path)
+}
+
+#[cfg(feature = "desktop-trial")]
+pub(crate) fn prepare_trial_directories() -> io::Result<PathBuf> {
+    trial_subdirectory("workspace")?;
+    trial_subdirectory("webview")
+}
+
+pub(crate) fn default_workspace_directory() -> Option<PathBuf> {
+    #[cfg(feature = "desktop-trial")]
+    {
+        trial_subdirectory("workspace").ok()
+    }
+    #[cfg(not(feature = "desktop-trial"))]
+    {
+        dirs::document_dir()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn trial_data_is_portable_and_cannot_use_an_existing_regular_file() {
+    let package = tempfile::tempdir().unwrap();
+    let executable = package.path().join("AngelBot Trial.exe");
+    let data = package.path().join("trial-data");
+    fs::write(&data, b"not a directory").unwrap();
+    assert!(trial_directory_for_executable(&executable).is_err());
+    assert_eq!(fs::read(&data).unwrap(), b"not a directory");
+    fs::remove_file(&data).unwrap();
+    assert_eq!(trial_directory_for_executable(&executable).unwrap(), data);
+    assert_eq!(trial_directory_for_executable(&executable).unwrap(), data);
+    assert!(trial_directory_for_executable(Path::new("AngelBot Trial.exe")).is_err());
 }
 
 #[derive(Serialize, Deserialize)]

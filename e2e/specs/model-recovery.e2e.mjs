@@ -57,6 +57,10 @@ describe('native main conversation recovery', () => {
       const recovery = await browser.$('section[aria-label="任务恢复"]');
       await recovery.$('button=检查模型连接').waitForDisplayed({ timeout: 10_000 });
       assert.equal(await recovery.$('button=继续任务').isExisting(), false);
+      const failure = await browser.$('.message-row.assistant');
+      assert.match(await failure.getText(), /模型请求未完成/);
+      assert.doesNotMatch(await failure.getText(), /有步骤失败|此前已完成的操作结果已保留/);
+      assert.match(await failure.getText(), /查看执行记录/);
       await recovery.$('button=检查模型连接').click();
       const settings = await browser.$('[role="dialog"][aria-modal="true"]');
       await settings.waitForDisplayed({ timeout: 10_000 });
@@ -95,13 +99,13 @@ describe('native main conversation recovery', () => {
       });
       const runControls = await browser.$('[aria-label="运行控制"]');
       const state = () => browser.tauri.execute(({ core }, sessionId) => core.invoke('get_agent_state', { sessionId }), sessionId);
-      await runControls.$('button=暂停').click();
+      await runControls.$('button[aria-label="暂停"]').click();
       await browser.waitUntil(async () => await state() === 'Paused', { timeout: 5_000 });
-      await runControls.$('button=继续运行').click();
+      await runControls.$('button[aria-label="继续运行"]').click();
       await browser.waitUntil(async () => await state() === 'Running', { timeout: 5_000 });
-      assert.equal((await browser.$$('button[title="停止运行"]')).length, 1);
+      assert.equal((await browser.$$('button[aria-label="停止运行"]')).length, 1);
       const stoppedAt = Date.now();
-      await browser.$('button[title="停止运行"]').click();
+      await browser.$('button[aria-label="停止运行"]').click();
       await browser.waitUntil(async () => (await messages()).some(row => row.taskRun?.status === 'stopped'), {
         timeout: 4_000, interval: 100, timeoutMsg: 'Native Stop did not finish pending inference promptly',
       });
@@ -115,6 +119,9 @@ describe('native main conversation recovery', () => {
       assert.equal(stopped.toolResults?.length ?? 0, 0);
       assert.doesNotMatch(stopped.content, /native-model-waiting|模型请求未完成|agent_loop/);
       report.stopMilliseconds = Date.now() - stoppedAt;
+      const stoppedRow = await browser.$('[data-conversation-message-id="' + stopped.id + '"]');
+      await browser.waitUntil(async () => (await stoppedRow.getText()).includes('任务已停止'), { timeout: 5_000 });
+      assert.ok(!(await stoppedRow.getText()).includes(stopped.content));
       await send('native-stop-next：这是停止后的独立新任务，不调用工具。');
       await browser.waitUntil(async () => (await messages()).at(-1)?.content.includes('native-stop-next-ok'), {
         timeout: 20_000, interval: 100, timeoutMsg: 'Stop did not release the Main session for a new task',

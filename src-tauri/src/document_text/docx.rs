@@ -315,7 +315,7 @@ mod tests {
                 snapshot.text
             );
             let edited = crate::agent::tool::ToolHandler::execute(
-                &crate::agent::handlers::EditFileHandler,
+                &crate::agent::handlers::EditFileHandler::default(),
                 &serde_json::json!({"path":"今日安排.DOCX","old_string":"正文","new_string":"changed"}),
                 dir.path(),
             );

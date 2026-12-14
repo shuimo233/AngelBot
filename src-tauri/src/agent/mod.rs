@@ -7,7 +7,6 @@
 //! - `changes/`: candidate capture, independent review, and materialization.
 //! - `isolation/`: worktree capabilities, sandbox lifecycle, and cleanup.
 //! - `tools/`: registry, execution, guards, network, and verification.
-//! - `planning/`: planning, routing, scheduling, critique, and search.
 //! - `support/`: shared state, configuration, events, telemetry, and policies.
 //! - `supervision/`: the Workspace-level control plane being introduced by P0.
 
@@ -19,16 +18,12 @@
 pub mod adaptive_constraints;
 #[path = "support/attention.rs"]
 pub mod attention;
-#[path = "tools/cache.rs"]
-pub mod cache;
 #[path = "changes/change_handoff_store.rs"]
 pub mod change_handoff_store;
 #[path = "changes/change_pipeline.rs"]
 pub mod change_pipeline;
 #[path = "workers/change_worker_runtime.rs"]
 pub mod change_worker_runtime;
-#[path = "support/circuit_breaker.rs"]
-pub mod circuit_breaker;
 #[path = "workers/codex_cli.rs"]
 mod codex_cli;
 #[path = "conversation/compaction.rs"]
@@ -37,8 +32,6 @@ pub mod compaction;
 pub mod concrete_sandbox;
 #[path = "support/config.rs"]
 pub mod config;
-#[path = "planning/critique.rs"]
-pub mod critique;
 #[path = "delegation/delegate_work.rs"]
 pub mod delegate_work;
 #[path = "delegation/delegated_attempt_scheduler.rs"]
@@ -80,6 +73,7 @@ pub mod delivery_inbox;
 #[cfg(feature = "desktop-e2e")]
 #[path = "tools/desktop_e2e_explorer_io.rs"]
 pub(crate) mod desktop_e2e_explorer_io;
+#[cfg(test)]
 pub mod eval;
 #[path = "support/event.rs"]
 pub mod event;
@@ -131,15 +125,11 @@ pub mod materializer;
 pub mod network_gateway;
 #[path = "tools/network_transport.rs"]
 pub mod network_transport;
-#[path = "support/otel.rs"]
-pub mod otel;
 #[path = "conversation/pending_queue.rs"]
 pub mod pending_queue;
 #[cfg(test)]
 #[path = "conversation/pending_queue_tests.rs"]
 mod pending_queue_tests;
-#[path = "planning/planner.rs"]
-pub mod planner;
 #[path = "delegation/policy_lease_issuer.rs"]
 pub mod policy_lease_issuer;
 #[path = "delegation/project_network_approval.rs"]
@@ -162,8 +152,6 @@ pub mod review_coordinator;
 pub mod review_store;
 #[path = "workers/reviewer_attempt.rs"]
 pub mod reviewer_attempt;
-#[path = "planning/router.rs"]
-pub mod router;
 #[path = "support/run_state.rs"]
 pub mod run_state;
 #[path = "conversation/runner.rs"]
@@ -173,8 +161,6 @@ mod runner;
 mod runner_tests;
 #[path = "tools/safe_host_resolver.rs"]
 pub mod safe_host_resolver;
-#[path = "planning/scheduler.rs"]
-pub mod scheduler;
 #[path = "support/shared_db.rs"]
 pub mod shared_db;
 #[path = "conversation/steering.rs"]
@@ -192,10 +178,6 @@ pub mod tool;
 pub(crate) mod tool_context;
 #[path = "support/tool_source.rs"]
 pub(crate) mod tool_source;
-#[path = "planning/tot.rs"]
-pub mod tot;
-#[path = "planning/tot_integration.rs"]
-pub mod tot_integration;
 #[path = "tools/verifier.rs"]
 pub mod verifier;
 #[path = "delegation/work_package.rs"]
@@ -216,17 +198,9 @@ pub(crate) mod workspace_scope_key;
 pub mod scenario_tests;
 
 #[allow(unused_imports)]
-pub use cache::{CacheKey, CachedResult, ToolResultCache};
-#[allow(unused_imports)]
-pub use circuit_breaker::{
-    CircuitState as ToolCircuitState, GlobalCircuitBreaker, ToolCircuitBreaker, ToolTimeoutExecutor,
-};
-#[allow(unused_imports)]
 pub use config::{
     AgentConfig, CoreMemoryBlock, MemoryContext, PersonalityTraits, UserPreferences, UserProfile,
 };
-#[allow(unused_imports)]
-pub use critique::{CritiqueVerdict, ReflexionCritique};
 #[allow(unused_imports)]
 pub use event::{
     AgentEvent, AgentEventEmitter, AgentRunJournal, DevEventStore, DurableEventEmitter, ErrorCode,
@@ -242,27 +216,18 @@ pub use lifecycle::{
     DynamicLlmProvider, ToolCallContext, ToolLifecycleHook,
 };
 #[allow(unused_imports)]
-pub use otel::{AgentOtelBridge, OtelConfig, OtelExporter, OtelTracer, SharedSpanCollector};
-#[allow(unused_imports)]
-pub use planner::{ExecutionPlan, Executor, PlanMode, PlanStep, Planner, TaskComplexity};
-#[allow(unused_imports)]
 pub use prompt::{build_agent_system_prompt, build_simple_system_prompt};
 #[cfg(test)]
 pub(crate) use registry::repairs_argument_rejection;
-pub(crate) use registry::requires_argument_confirmation;
 #[allow(unused_imports)]
 pub use registry::ToolRegistry;
 pub(crate) use registry::{is_side_effect_tool, operation_repair_matches};
-#[allow(unused_imports)]
-pub use router::{SharedToolRouter, ToolRouter};
+pub(crate) use registry::{requires_argument_confirmation, requires_immediate_confirmation};
 pub use run_state::{derive_run_state, AgentRunStatus, ConfirmationState, RunStateInput};
-#[cfg(test)]
 pub(crate) use runner::AgentStep;
 pub(crate) use runner::DEFAULT_WALL_CLOCK_BUDGET;
 pub(crate) use runner::STOPPED_RUN_NOTICE;
 pub use runner::{AgentResponse, AgentRunner, AgentSliceOutcome, NativeAgentSliceResult};
-#[allow(unused_imports)]
-pub use scheduler::{analyze_dependencies, topological_sort, SchedulerConfig, ToolScheduler};
 #[allow(unused_imports)]
 pub use steering::{
     AgentControlState, AgentYield, Instruction, InstructionPriority, InstructionQueue,
@@ -272,10 +237,4 @@ pub use steering::{
 pub use tool::{
     Tool, ToolCall, ToolCancellation, ToolExecutionContext, ToolExecutionMode, ToolHandler,
     ToolResult,
-};
-#[allow(unused_imports)]
-pub use tot::{NodeStatus, ToTEngine, ToTNode, ToTStats, ToTTree, ToTTrigger};
-#[allow(unused_imports)]
-pub use tot_integration::{
-    detect_tot_trigger, run_tot_exploration, ToTConfig, ToTExplorationResult,
 };

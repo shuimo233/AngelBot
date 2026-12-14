@@ -43,11 +43,14 @@ describe('appearance preferences', () => {
   });
 
   it('bounds malformed stored values', () => {
+    expect(useAppearanceStore.getState().chatFontSize).toBe(15);
+    localStorage.setItem('chatFontSize', '14');
+    initializeAppearance();
     expect(useAppearanceStore.getState().chatFontSize).toBe(14);
     localStorage.setItem('chatFontSize', 'NaN');
     localStorage.setItem('bgOpacity', '999');
     initializeAppearance();
-    expect(useAppearanceStore.getState()).toMatchObject({ chatFontSize: 14, bgOpacity: 100 });
+    expect(useAppearanceStore.getState()).toMatchObject({ chatFontSize: 15, bgOpacity: 100 });
   });
 
   it('keeps controls usable when storage is blocked and reports failed persistence', () => {

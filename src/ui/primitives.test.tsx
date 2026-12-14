@@ -3,9 +3,42 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { ConfirmDialog } from '../components/common/ConfirmDialog';
-import { Button, Dialog, IconButton, Input, Select, SelectField, Switch, TextField } from './index';
+import { Button, Dialog, IconButton, Input, RadioChoices, Select, SelectField, Switch, TactileControls, TextField } from './index';
 
 describe('AngelBot UI controls', () => {
+  it('keeps tactile controls inside settings, including portalled editors and native keyboard choices', async () => {
+    const user = userEvent.setup();
+    const action = vi.fn();
+    const change = vi.fn();
+    render(<>
+      <Button>普通会话</Button>
+      <TactileControls.Provider value>
+        <Switch label="通知" />
+        <RadioChoices label="回复长度" value="short" onChange={change}
+          options={[{ label: '短', value: 'short' }, { label: '长', value: 'long' }]} />
+        <Dialog open title="设置" onClose={() => {}} initialFocusSelector=".ui-key">
+          <Button variant="primary" onClick={action}>应用</Button>
+          <Button variant="ghost">返回</Button>
+          <Button busy>请稍候</Button>
+        </Dialog>
+      </TactileControls.Provider>
+    </>);
+    const save = screen.getByRole('button', { name: '应用' });
+    await waitFor(() => expect(save).toHaveFocus());
+    expect(save.querySelector('.ui-key-face')).toHaveTextContent('应用');
+    await user.keyboard('{Enter}');
+    expect(action).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: '请稍候' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '返回' })).not.toHaveClass('ui-key');
+    expect(screen.getByRole('button', { name: '普通会话' })).not.toHaveClass('ui-key');
+    expect(screen.getByLabelText('通知').closest('.ui-switch-field')).toHaveClass('ui-switch-field--tactile');
+    const option = screen.getByRole('radio', { name: '短' });
+    expect(option.nextElementSibling).toHaveClass('ui-key-face');
+    option.focus();
+    await user.keyboard('{ArrowRight}');
+    expect(change).toHaveBeenCalledWith('long');
+  });
+
   it('uses native button keyboard behavior, refs and a safe default type', async () => {
     const user = userEvent.setup();
     const action = vi.fn();
@@ -41,6 +74,66 @@ describe('AngelBot UI controls', () => {
     const button = screen.getByRole('button', { name: '关闭窗口' });
     expect(button).toHaveAttribute('title', '关闭窗口');
     expect(button.querySelector('svg')?.parentElement).toHaveAttribute('aria-hidden', 'true');
+  });
+
+  it('exposes icon hints on hover and keyboard focus, and dismisses them without activating the action', async () => {
+    const user = userEvent.setup();
+    const action = vi.fn();
+    const { container } = render(<div style={{ overflow: 'hidden' }}>
+      <IconButton tooltip label="复制" title="复制回复" onClick={action}><svg /></IconButton>
+    </div>);
+    const button = screen.getByRole('button', { name: '复制' });
+    expect(button).not.toHaveAttribute('title');
+    await user.hover(button);
+    const hint = screen.getByRole('tooltip');
+    expect(hint).toHaveTextContent('复制回复');
+    expect(container).not.toContainElement(hint);
+    expect(button).toHaveAccessibleDescription('复制回复');
+    fireEvent(button, new MouseEvent('pointerout', { bubbles: true, relatedTarget: hint }));
+    expect(hint).toBeInTheDocument();
+    fireEvent(hint, new MouseEvent('pointerout', { bubbles: true, relatedTarget: document.body }));
+    expect(screen.queryByRole('tooltip')).toBeNull();
+    await user.tab();
+    expect(button).toHaveFocus();
+    expect(screen.getByRole('tooltip')).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('tooltip')).toBeNull();
+    expect(button).toHaveFocus();
+    expect(action).not.toHaveBeenCalled();
+    await user.keyboard('{Enter}');
+    expect(action).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the tooltip inside the viewport when the trigger is near its top right corner', async () => {
+    const user = userEvent.setup();
+    render(<IconButton tooltip label="刷新目录"><svg /></IconButton>);
+    const button = screen.getByRole('button', { name: '刷新目录' });
+    const measure = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: HTMLElement) {
+        return this === button ? new DOMRect(window.innerWidth - 26, 1, 24, 24) : new DOMRect(0, 0, 72, 28);
+      });
+    try {
+      await user.hover(button);
+      expect(screen.getByRole('tooltip')).toHaveStyle({ left: `${window.innerWidth - 76}px`, top: '25px' });
+    } finally {
+      measure.mockRestore();
+    }
+  });
+
+  it('shows one hint across adjacent actions and clears it when the toolbar scrolls', async () => {
+    const user = userEvent.setup();
+    render(<div role="toolbar">
+      <IconButton tooltip label="复制"><svg /></IconButton>
+      <IconButton tooltip label="引用"><svg /></IconButton>
+      <IconButton tooltip label="编辑" title="等待当前操作结束后编辑" disabled><svg /></IconButton>
+    </div>);
+    await user.tab();
+    expect(screen.getByRole('tooltip')).toHaveTextContent('复制');
+    await user.hover(screen.getByRole('button', { name: '引用' }));
+    expect(screen.getByRole('tooltip')).toHaveTextContent('引用');
+    fireEvent.scroll(screen.getByRole('toolbar'));
+    expect(screen.queryByRole('tooltip')).toBeNull();
+    expect(screen.getByRole('button', { name: '编辑' })).toHaveAttribute('title', '等待当前操作结束后编辑');
   });
 
   it('forwards native input/select attributes, change events and refs', async () => {

@@ -20,6 +20,15 @@ describe('ContextDrawer', () => {
     expect(screen.queryByRole('dialog', { name: '本轮上下文' })).not.toBeInTheDocument();
   });
 
+  it('renders the diagnostic layer at the viewport root, outside a clipped opener', () => {
+    const { container } = render(<header style={{ overflow: 'clip' }}>
+      <ContextDrawer isOpen onClose={vi.fn()} />
+    </header>);
+    const dialog = screen.getByRole('dialog', { name: '本轮上下文' });
+    expect(container).not.toContainElement(dialog);
+    expect(dialog.parentElement?.parentElement).toBe(document.body);
+  });
+
   it('closes on Escape and restores focus to the trigger', async () => {
     const user = userEvent.setup();
     const Harness = () => {

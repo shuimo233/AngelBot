@@ -14,13 +14,16 @@ it.each([
   const onChange = vi.fn();
   const { rerender } = render(<TraitSlider name={name} value={0} onChange={onChange} />);
   const slider = screen.getByRole('slider', { name: title });
+  expect(slider).not.toHaveClass('settings-range');
   expect(slider).toHaveAccessibleDescription(`向左偏向${left}，向右偏向${right}。`);
   expect(slider).toHaveAttribute('aria-valuetext', '不额外偏向（0）');
+  expect(slider.style.getPropertyValue('--range-fill')).toBe('50%');
 
   fireEvent.change(slider, { target: { value: '-5' } });
   expect(onChange).toHaveBeenCalledWith(-5);
   rerender(<TraitSlider name={name} value={-5} onChange={onChange} />);
   expect(slider).toHaveValue('-5');
+  expect(slider.style.getPropertyValue('--range-fill')).toBe('0%');
   expect(slider).toHaveAttribute('aria-valuetext', `明显偏向${left}（-5）`);
 
   rerender(<TraitSlider name={name} value={2} onChange={onChange} />);

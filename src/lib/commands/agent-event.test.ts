@@ -14,9 +14,13 @@ vi.mock('$lib/invoke', () => ({
   invoke: eventMocks.invoke,
 }));
 
-import { agentEventManager, subscribeAgentSessionEvents, contentBlocksFromDurableEvents, formatAgentEvent, type DurableAgentRunEvent } from './agent-event';
+import { agentEventManager, subscribeAgentSessionEvents, contentBlocksFromDurableEvents, formatAgentEvent, type AgentEvent, type DurableAgentRunEvent } from './agent-event';
 import { useMessagesStore } from '$stores/messages';
 import { useWorkspaceActivityStore } from '$stores/workspaceActivity';
+
+function pollPage(sequence: number, events: AgentEvent[] = []) {
+  return { events, cursor: { streamId: 'test-stream', sequence }, gap: false, snapshotMessageId: null };
+}
 
 describe('formatAgentEvent', () => {
   beforeEach(() => {
@@ -198,6 +202,94 @@ describe('formatAgentEvent', () => {
     }
   });
 
+  it('removes only the interrupted attempt from live and replayed blocks during automatic reconnection', async () => {
+    let receive!: (event: { payload: AgentEvent }) => void;
+    eventMocks.listen.mockImplementation(async (_channel, listener) => {
+      receive = listener;
+      return eventMocks.unlisten;
+    });
+    const journal: DurableAgentRunEvent[] = [];
+    const send = (type: string, data: Record<string, unknown> = {}) => {
+      const payload = { type, data: { turn_id: 'turn', message_id: 'reply', ...data } };
+      const sequence = journal.length;
+      journal.push({ id: String(sequence), run_id: 'reply', session_id: 'daily', sequence,
+        event_type: type, payload, created_at: sequence });
+      receive({ payload });
+    };
+    const emitText = (iteration: number, index: number, content: string) => {
+      send('MessageDelta', { delta: content });
+      send('ContentBlock', { index, iteration_id: iteration, block: { kind: 'Text', data: { content } } });
+    };
+    const state = useMessagesStore.getState;
+    const retry = { iteration_id: 1, attempt: 1, retry_after_ms: 1000 };
+    try {
+      state().clearLiveActivity();
+      await state().subscribeToAgentEvents('daily');
+      send('MessageStart');
+      emitText(0, 1, '整理周报。');
+      const tool = { call_id: 'saved', tool_name: 'write_file' };
+      send('ContentBlock', { index: 2, iteration_id: 0,
+        block: { kind: 'ToolCallStart', data: { ...tool, arguments: { path: 'report.md' } } } });
+      send('ContentBlock', { index: 3, iteration_id: 0,
+        block: { kind: 'ToolCallResult', data: { ...tool, success: true, output: 'ok' } } });
+      send('MessageStart');
+      emitText(1, 4, '尚未说');
+      emitText(1, 5, '完的半句');
+      send('ModelRetry', { ...retry, message_id: 'stale' });
+      expect(state().streamingText).toContain('尚未');
+      send('ModelRetry', retry);
+      expect(state().streamingText).toBe('整理周报。');
+      expect(state().liveBlocks).toEqual([
+        expect.objectContaining({ content: '整理周报。' }),
+        expect.objectContaining({ callId: 'saved', status: 'completed' }),
+      ]);
+      expect(state().liveStatus).toContain('自动重连');
+      send('MessageStart');
+      expect(state().liveStatus).toContain('自动重连');
+      emitText(1, 6, '另一次残片');
+      send('ModelRetry', { ...retry, attempt: 2 });
+      send('MessageStart');
+      emitText(1, 7, '已保存。');
+      expect(state().streamingText).toBe('整理周报。已保存。');
+      expect(state().liveStatus).not.toContain('自动重连');
+      expect(contentBlocksFromDurableEvents(journal)).toEqual(state().liveBlocks);
+      send('MessageEnd', { full_text: '已保存。' });
+      expect(state().streamingText).toBe('已保存。');
+    } finally {
+      state().unsubscribeFromAgentEvents();
+      state().clearLiveActivity();
+    }
+  });
+
+  it('shows reconnection from Dev HTTP polling until the first new output or a terminal error', async () => {
+    vi.useFakeTimers();
+    eventMocks.listen.mockRejectedValue(new Error('Browser'));
+    const message = { turn_id: 't', message_id: 'retry' };
+    const pages = [
+      pollPage(0),
+      pollPage(3, [
+        { type: 'MessageStart', data: message },
+        { type: 'MessageDelta', data: { ...message, delta: '半截' } },
+        { type: 'ModelRetry', data: { ...message, iteration_id: 0, attempt: 1, retry_after_ms: 2000 } },
+      ]),
+      pollPage(4, [{ type: 'MessageStart', data: message }]),
+      pollPage(5, [{ type: 'Error', data: { turn_id: 't', code: 'Timeout' } }]),
+    ];
+    eventMocks.invoke.mockImplementation(async () => pages.shift());
+    try {
+      await useMessagesStore.getState().subscribeToAgentEvents('daily');
+      await vi.advanceTimersByTimeAsync(500);
+      expect(useMessagesStore.getState().streamingText).toBe('');
+      await vi.advanceTimersByTimeAsync(500);
+      expect(useMessagesStore.getState().liveStatus).toContain('自动重连');
+      await vi.advanceTimersByTimeAsync(500);
+      expect(useMessagesStore.getState().liveStatus).not.toContain('自动重连');
+    } finally {
+      useMessagesStore.getState().unsubscribeFromAgentEvents();
+      useMessagesStore.getState().clearLiveActivity();
+    }
+  });
+
   it('replaces pending A → B → A subscriptions without joining the obsolete registration', async () => {
     let finishOld: ((stop: () => void) => void) | undefined;
     const oldStop = vi.fn();
@@ -242,20 +334,24 @@ describe('formatAgentEvent', () => {
     // The browser fallback has the same lifetime: a response already in flight
     // at Stop must neither reach new handlers nor advance their replay cursor.
     agentEventManager.destroy();
-    let resolveOldPoll: ((response: { events: { type: string; data: unknown }[] }) => void) | undefined;
+    let resolveOldPoll: ((response: ReturnType<typeof pollPage>) => void) | undefined;
     const fresh = { type: 'MessageDelta', data: { delta: '新轮询' } };
     eventMocks.listen.mockRejectedValue(new Error('Browser has no desktop bridge'));
     eventMocks.invoke
+      .mockResolvedValueOnce(pollPage(0))
       .mockImplementationOnce(() => new Promise((resolve) => { resolveOldPoll = resolve; }))
-      .mockResolvedValue({ events: [fresh] });
+      .mockResolvedValueOnce(pollPage(1))
+      .mockResolvedValueOnce(pollPage(2, [fresh]))
+      .mockResolvedValue(pollPage(2));
     await agentEventManager.subscribeToSession('session-live');
     await vi.advanceTimersByTimeAsync(500);
-    expect(eventMocks.invoke).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(eventMocks.invoke).toHaveBeenCalledTimes(2);
     agentEventManager.destroy();
     const handler = vi.fn();
     agentEventManager.on('MessageDelta', handler);
     await agentEventManager.subscribeToSession('session-live');
-    resolveOldPoll?.({ events: [{ type: 'MessageDelta', data: { delta: '旧轮询' } }] });
+    resolveOldPoll?.(pollPage(1, [{ type: 'MessageDelta', data: { delta: '旧轮询' } }]));
     await vi.advanceTimersByTimeAsync(0);
     expect(handler).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(500);
@@ -267,6 +363,101 @@ describe('formatAgentEvent', () => {
     const callsAfterStop = eventMocks.invoke.mock.calls.length;
     await vi.advanceTimersByTimeAsync(1_000);
     expect(eventMocks.invoke).toHaveBeenCalledTimes(callsAfterStop);
+  });
+
+  it('polls a rolling session window beyond 512 events and starts a new lease at the tail', async () => {
+    vi.useFakeTimers();
+    const log: AgentEvent[] = [];
+    let returned = 0;
+    eventMocks.listen.mockRejectedValue(new Error('Browser'));
+    eventMocks.invoke.mockImplementation(async (_, { after, tailOnly }) => {
+      const start = tailOnly ? log.length : after.sequence;
+      expect(start).toBeGreaterThanOrEqual(Math.max(0, log.length - 512));
+      const events = log.slice(start);
+      returned += events.length;
+      return pollPage(log.length, events);
+    });
+    const received: string[] = [];
+    const listen = () => agentEventManager.on('MessageDelta', ({ delta }) => received.push(delta));
+    listen();
+    await agentEventManager.subscribeToSession('rolling');
+    for (let i = 1; i <= 520; i++) {
+      log.push({ type: 'MessageDelta', data: { delta: String(i) } });
+      if (i % 8 === 0) await vi.advanceTimersByTimeAsync(500);
+    }
+    expect(received).toEqual(Array.from({ length: 520 }, (_, i) => String(i + 1)));
+    agentEventManager.destroy();
+    listen();
+    await agentEventManager.subscribeToSession('rolling');
+    await agentEventManager.subscribeToSession('rolling');
+    log.push({ type: 'MessageDelta', data: { delta: '521' } });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(received).toHaveLength(521);
+    expect(received.at(-1)).toBe('521');
+    expect(returned).toBe(521);
+    expect(eventMocks.listen).toHaveBeenCalledTimes(2);
+    agentEventManager.unsubscribe('rolling');
+    const reads = eventMocks.invoke.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(500);
+    expect(eventMocks.invoke).toHaveBeenCalledTimes(reads);
+  });
+
+  it('does not admit a new send until its initial cursor exists, then retries failed reads from that cursor', async () => {
+    vi.useFakeTimers();
+    eventMocks.listen.mockRejectedValue(new Error('Browser'));
+    const tail = pollPage(30);
+    eventMocks.invoke
+      .mockRejectedValueOnce(new Error('Initial read failed'))
+      .mockResolvedValueOnce(tail)
+      .mockRejectedValueOnce(new Error('Temporary read failure'))
+      .mockResolvedValueOnce(pollPage(31, [{ type: 'MessageDelta', data: { delta: '完整' } }]));
+    const receive = vi.fn();
+    agentEventManager.on('MessageDelta', receive);
+    await expect(agentEventManager.subscribeToSession('initial-read')).rejects.toThrow('Initial read failed');
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(eventMocks.invoke).toHaveBeenCalledTimes(1);
+    await agentEventManager.subscribeToSession('initial-read');
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(eventMocks.invoke.mock.calls.slice(2).map(([, args]) => args.after)).toEqual([tail.cursor, tail.cursor]);
+    expect(receive).toHaveBeenCalledOnce();
+  });
+
+  it('recovers an active reply and a later gap from saved data without replaying earlier actions', async () => {
+    vi.useFakeTimers();
+    eventMocks.listen.mockRejectedValue(new Error('Browser'));
+    const saved = { id: 'reply', sessionId: 'recovery', role: 'assistant', content: '已保存', createdAt: 1 };
+    const tool = { type: 'ToolExecutionStart', data: { call_id: 'old', tool_name: 'old_action' } };
+    const calls = [
+      { ...pollPage(500), snapshotMessageId: 'reply' },
+      { ...pollPage(1100), gap: true, snapshotMessageId: 'reply' },
+      pollPage(1103, [tool, { type: 'MessageDelta', data: { delta: '残缺尾巴' } },
+        { type: 'MessageEnd', data: { message_id: 'reply', full_text: '完整答复' } }]),
+      pollPage(1106, [{ type: 'AgentStart', data: {} }, { type: 'MessageStart', data: { message_id: 'next' } },
+        { type: 'MessageDelta', data: { delta: '新的答复' } }]),
+    ];
+    eventMocks.invoke.mockImplementation(async (command, args) => {
+      if (command === 'get_agent_events') return calls.shift();
+      if (command === 'get_message_page') {
+        expect(args).toEqual({ sessionId: 'recovery', aroundId: 'reply' });
+        return { messages: [saved], hasOlder: false, hasNewer: false };
+      }
+      throw Error(command);
+    });
+    try {
+      await useMessagesStore.getState().subscribeToAgentEvents('recovery');
+      expect(useMessagesStore.getState().messages.map((row) => row.content)).toEqual(['已保存']);
+      saved.content = '更近的已保存回复';
+      await vi.advanceTimersByTimeAsync(500);
+      expect(useMessagesStore.getState().messages.map((row) => row.content)).toEqual(['更近的已保存回复']);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(useMessagesStore.getState()).toMatchObject({ streamingText: '', liveToolSteps: {}, messages: [{ content: '完整答复' }] });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(useMessagesStore.getState()).toMatchObject({ streamingText: '新的答复', liveMessageId: 'next' });
+    } finally {
+      useMessagesStore.getState().unsubscribeFromAgentEvents();
+      useMessagesStore.getState().clearLiveActivity();
+      useMessagesStore.getState().clearMessages();
+    }
   });
 
   it('replays interleaved text and tool blocks in journal order', () => {

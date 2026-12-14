@@ -420,8 +420,8 @@ export function McpServersSettings() {
             <TextField label="参数" value={newServer.args} placeholder="-y @modelcontextprotocol/server-..." onChange={(args) => setNewServer({ ...newServer, args })} />
             <div className="field-hint">Windows 用 npx.cmd，参数填 -y 和包名。含空格的路径用英文双引号。</div>
             <div className="form-actions">
-              <button className="btn btn-secondary" type="button" onClick={() => setShowAddForm(false)}>取消</button>
-              <button className="btn btn-primary" type="button" disabled={saving || !newServer.name.trim() || !newServer.command.trim()} onClick={handleAdd}>添加</button>
+              <Button onClick={() => setShowAddForm(false)}>取消</Button>
+              <Button variant="primary" disabled={saving || !newServer.name.trim() || !newServer.command.trim()} onClick={handleAdd}>添加</Button>
             </div>
           </div>
         )}
@@ -457,8 +457,8 @@ export function McpServersSettings() {
                       <TextField label="参数" value={editDraft.args} onChange={(args) => setEditingServer({ ...editDraft, args })} />
                       <div className="field-hint">含空格的路径用英文双引号。改动命令或参数后，服务会停止，需重新授权并检查连接。</div>
                       <div className="form-actions">
-                        <button className="btn btn-secondary" type="button" disabled={saving} onClick={() => setEditingServer(null)}>取消</button>
-                        <button className="btn btn-primary" type="button" disabled={saving || !editDraft.name.trim() || !editDraft.command.trim()} onClick={() => void handleEdit(server)}>保存修改</button>
+                        <Button disabled={saving} onClick={() => setEditingServer(null)}>取消</Button>
+                        <Button variant="primary" disabled={saving || !editDraft.name.trim() || !editDraft.command.trim()} onClick={() => void handleEdit(server)}>保存修改</Button>
                       </div>
                     </div>
                   ) : envEditorOpen ? (
@@ -470,14 +470,14 @@ export function McpServersSettings() {
                             <>
                               <div className="field-hint">重置会删除全部变量（不可恢复）、停止服务并撤销工作区授权。</div>
                               <div className="form-actions">
-                                <button className="btn btn-secondary" type="button" disabled={saving} onClick={() => setConfirmClearEnvServerId(null)}>取消重置</button>
+                                <Button disabled={saving} onClick={() => setConfirmClearEnvServerId(null)}>取消重置</Button>
                                 <Button variant="danger" disabled={saving} onClick={() => void handleClearEnv(server)}>确认重置凭据</Button>
                               </div>
                             </>
                           ) : (
                             <div className="form-actions">
-                              <button className="btn btn-secondary" type="button" disabled={saving} onClick={closeEnvEditor}>完成</button>
-                              <button className="btn btn-secondary" type="button" disabled={saving} onClick={() => setConfirmClearEnvServerId(server.id)}>重置凭据</button>
+                              <Button disabled={saving} onClick={closeEnvEditor}>完成</Button>
+                              <Button disabled={saving} onClick={() => setConfirmClearEnvServerId(server.id)}>重置凭据</Button>
                             </div>
                           )}
                         </>
@@ -489,14 +489,14 @@ export function McpServersSettings() {
                           {envKeys.map((key) => (
                             <div key={key} className="mcp-runtime-controls">
                               <code>{key}</code><span className="field-hint">已安全保存</span>
-                              <button className="btn btn-secondary" type="button" disabled={saving} onClick={() => { setEnvKeyDraft(key); setEnvValueDraft(''); setConfirmRemoveEnvKey(null); }} aria-label={`替换环境变量 ${key}`}>替换</button>
+                              <Button disabled={saving} onClick={() => { setEnvKeyDraft(key); setEnvValueDraft(''); setConfirmRemoveEnvKey(null); }} aria-label={`替换环境变量 ${key}`}>替换</Button>
                               {confirmRemoveEnvKey === key ? (
                                 <>
                                   <Button size="small" disabled={saving} onClick={() => setConfirmRemoveEnvKey(null)}>取消移除</Button>
                                   <Button size="small" variant="danger" disabled={saving} onClick={() => void handleRemoveEnv(server, key)} aria-label={`确认移除环境变量 ${key}`}>确认移除</Button>
                                 </>
                               ) : (
-                                <button className="btn btn-secondary" type="button" disabled={saving} onClick={() => setConfirmRemoveEnvKey(key)} aria-label={`移除环境变量 ${key}`}>移除</button>
+                                <Button disabled={saving} onClick={() => setConfirmRemoveEnvKey(key)} aria-label={`移除环境变量 ${key}`}>移除</Button>
                               )}
                             </div>
                           ))}
@@ -506,8 +506,8 @@ export function McpServersSettings() {
                       <NativeTextField label="新变量值" type="password" value={envValueDraft} placeholder="现有值不会显示" hint="服务需单独配置密钥，请勿将密钥写入命令或参数。" autoComplete="new-password" spellCheck={false} disabled={saving} onChange={(event) => setEnvValueDraft(event.target.value)} />
                       <div className="field-hint">变量名可用英文字母、数字和下划线，首位不能是数字。同名值会被替换。</div>
                       <div className="form-actions">
-                        <button className="btn btn-secondary" type="button" disabled={saving} onClick={closeEnvEditor}>完成</button>
-                        <button className="btn btn-primary" type="button" disabled={saving || !validEnvKey.test(envKeyDraft.trim()) || !envValueDraft} onClick={() => void handleSaveEnv(server)}>保存变量</button>
+                        <Button disabled={saving} onClick={closeEnvEditor}>完成</Button>
+                        <Button variant="primary" disabled={saving || !validEnvKey.test(envKeyDraft.trim()) || !envValueDraft} onClick={() => void handleSaveEnv(server)}>保存变量</Button>
                       </div>
                         </>
                       )}

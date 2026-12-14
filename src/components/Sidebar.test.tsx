@@ -40,6 +40,39 @@ describe('Sidebar workspace navigator', () => {
     expect(screen.queryByText('angelbot-main')).not.toBeInTheDocument();
   });
 
+  it('shows an actionable cue on the project route and exact shortcut without leaking a title or taking action', async () => {
+    const user = userEvent.setup();
+    const onWorkspaceOpened = vi.fn();
+    const cues = { pendingWorkspaceIds: new Set([project.id]), unreadWorkspaceIds: new Set([project.id]) };
+    const view = render(<Sidebar {...cues} onWorkspaceOpened={onWorkspaceOpened} />);
+    const link = screen.getByRole('button', { name: '项目' });
+    expect(link).toHaveAccessibleDescription('待确认');
+    expect(link).toHaveTextContent('待确认');
+    expect(link).not.toHaveAttribute('data-unread-reply');
+    expect(screen.queryByRole('button', { name: project.name })).toBeNull();
+    await user.click(link);
+    const shortcut = screen.getByRole('button', { name: project.name });
+    expect(shortcut).toHaveAttribute('data-pending-approval', 'true');
+    expect(shortcut).toHaveTextContent('待确认');
+    expect(onWorkspaceOpened).not.toHaveBeenCalled();
+    await user.click(shortcut);
+    expect(onWorkspaceOpened).toHaveBeenCalledWith(project.id);
+    view.rerender(<Sidebar unreadWorkspaceIds={cues.unreadWorkspaceIds} />);
+    expect(link).not.toHaveAttribute('data-pending-approval');
+    expect(link).toHaveAccessibleDescription('有新回复');
+  });
+
+  it('keeps the decision text alongside the icon in compact layout B', () => {
+    useThemeStore.setState({ layout: 'B' });
+    useWorkspacesStore.setState({ activeWorkspaceId: project.id });
+    render(<Sidebar pendingWorkspaceIds={new Set([personal.id])} />);
+    const daily = screen.getByRole('button', { name: '日常' });
+    expect(daily).toHaveAttribute('data-pending-approval', 'true');
+    expect(daily).toHaveAttribute('title', '日常 · 待确认');
+    expect(within(daily).getByText('待确认')).toBeVisible();
+    expect(screen.getByRole('button', { name: '项目' })).not.toHaveAttribute('data-pending-approval');
+  });
+
   it('keeps the current project and seven recent shortcuts, with a way to open the full project page', async () => {
     const user = userEvent.setup();
     const onClose = vi.fn();

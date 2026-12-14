@@ -36,6 +36,26 @@ it('uses the project entry to locate an unread reply after opening its Main', as
   expect(useNavigationStore.getState().currentPage).toBe('chat');
 });
 
+it('surfaces a pending project beyond the first batch and restores the catalogue after resolution', async () => {
+  const user = userEvent.setup();
+  const project = useWorkspacesStore.getState().workspaces[0];
+  useWorkspacesStore.setState({ workspaces: Array.from({ length: 22 }, (_, i) => ({
+    ...project, id: String(i), name: '项目 ' + i, directoryConfirmed: true,
+  })) });
+  const onWorkspaceOpened = vi.fn();
+  const cue = new Set(['21']);
+  const view = render(<ProjectsPage pendingWorkspaceIds={cue} unreadWorkspaceIds={cue} onWorkspaceOpened={onWorkspaceOpened} />);
+  const entry = screen.getByRole('button', { name: /项目 21.*待确认/ });
+  expect(entry).toHaveAttribute('data-pending-approval', 'true');
+  expect(entry).not.toHaveAttribute('data-unread-reply');
+  await user.click(entry);
+  expect(onWorkspaceOpened).toHaveBeenCalledWith('21');
+  view.rerender(<ProjectsPage unreadWorkspaceIds={cue} />);
+  expect(screen.queryByText('待确认')).toBeNull();
+  await user.click(screen.getByRole('button', { name: /显示更多/ }));
+  expect(screen.getByRole('button', { name: /项目 21.*查看新回复/ })).toBeVisible();
+});
+
 it('filters the full catalog and restores a short list when the search is cleared', async () => {
   const user = userEvent.setup();
   const workspace = useWorkspacesStore.getState().workspaces[0];

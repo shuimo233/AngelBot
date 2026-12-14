@@ -223,16 +223,7 @@ pub(super) async fn verify(
     }
     let reply = tokio::time::timeout(
         Duration::from_secs(240),
-        send_message_impl(
-            &state,
-            Some(app),
-            input,
-            None,
-            ForegroundUserTurn::Append,
-            None,
-            None,
-            None,
-        ),
+        send_message_impl(&state, Some(app), input),
     )
     .await
     .expect("bounded native-context task timed out")

@@ -2,7 +2,7 @@ import { useId, useState } from 'react';
 import { automationOutcome, delayedReminderPlannedAt, maaTaskSummary, shouldPrioritizeMissedSlot } from '$lib/automation-outcome';
 import type { WorkspaceAutomationStatus } from '$lib/commands/automation';
 import { useNavigationStore } from '$stores/navigation';
-import { receiptNoticeKey, useReceiptNotices } from '$stores/automationReceiptNotices';
+import { canDismissReceipt, receiptNoticeKey, useReceiptNotices } from '$stores/automationReceiptNotices';
 import { useWorkspaceAutomationOverview } from '$stores/workspaceAutomationOverview';
 import { Button, Dialog } from '../ui';
 import './WorkspaceReminders.css';
@@ -32,21 +32,10 @@ function scopedAutomations(automations: WorkspaceAutomationStatus[], workspaceId
   return [...byId.values()];
 }
 
-function pendingAutomations(automations: WorkspaceAutomationStatus[], workspaceId?: string | null): WorkspaceAutomationStatus[] {
+export function pendingAutomations(automations: WorkspaceAutomationStatus[], workspaceId?: string | null): WorkspaceAutomationStatus[] {
   return scopedAutomations(automations, workspaceId)
     .filter((item) => item.enabled && isValidTimestamp(item.nextRunAt))
     .sort((a, b) => (a.nextRunAt! - b.nextRunAt!) || a.id.localeCompare(b.id));
-}
-
-/** Enabled schedules due today, including overdue items not yet triggered. */
-export function pickTodayAutomations(
-  automations: WorkspaceAutomationStatus[],
-  now: Date = new Date(),
-  workspaceId?: string | null,
-): WorkspaceAutomationStatus[] {
-  return pendingAutomations(automations, workspaceId)
-    .filter((item) => isSameLocalDay(new Date(item.nextRunAt! * 1000), now))
-    .slice(0, MAX_REMINDERS);
 }
 
 /** Each automation contributes only its latest recorded trigger, not delivery proof. */
@@ -88,6 +77,19 @@ function resultFor(item: WorkspaceAutomationStatus) {
     previousResult: missedIsLatest ? recorded?.label : undefined,
     tasksSummary: !missedIsLatest && item.executorKind === 'maa' ? maaTaskSummary(run?.maaTasks) : undefined,
   };
+}
+
+function chatNotice({ item, run, outcome }: ReturnType<typeof resultFor>) {
+  if (!run || !outcome) return null;
+  const dismissible = canDismissReceipt(run.status, outcome.unconfirmedTaskCount);
+  const approval = run.status === 'awaiting_confirmation';
+  const review = (run.status === 'attention_required' && run.ownerReviewedAt == null)
+    || (outcome.state === 'verify' && run.status !== 'completed');
+  if (!dismissible && !review && outcome.state !== 'attention') return null;
+  const label = approval ? '等你确认' : review ? '结果待核对'
+    : outcome.unconfirmedTaskCount ? `${outcome.unconfirmedTaskCount} 项待核对` : outcome.label;
+  return { item, run, label, dismissible, history: review || dismissible,
+    priority: approval ? 0 : review ? 1 : dismissible ? 3 : 2 };
 }
 
 function displayTime(timestamp: number, now: Date): string {
@@ -135,32 +137,41 @@ function WorkspaceRemindersContent({ workspaceId, compact = false }: WorkspaceRe
     isValidTimestamp(mostRecentMissAt) && isSameLocalDay(new Date(mostRecentMissAt * 1000), now),
   ).length;
   if (compact) {
-    const active = results.filter(({ outcome }) => outcome?.state === 'attention' || outcome?.state === 'pending');
-    const receipt = refreshFailed ? undefined : results.find(({ item, run, outcome }) =>
-      run && outcome?.unconfirmedTaskCount && seenReceipts[receiptNoticeKey(workspaceId, item.id)] !== run.id);
-    const receiptRunId = receipt?.run?.id;
-    if (!active.length && !refreshFailed && !receipt) return null;
-    const summary = refreshFailed ? '自动化 · 暂未更新' : [
-      '自动化', confirmationCount > 0 && `${confirmationCount} 项待确认`, attentionCount > 0 && `${attentionCount} 项需处理`,
+    if (refreshFailed) {
+      return <span className="workspace-automation-notice">
+        <button type="button" className="workspace-automation-indicator" onClick={() => setPage('tasks')}>
+          自动化 · 暂未更新
+        </button>
+      </span>;
+    }
+
+    const notices = results.map(chatNotice)
+      .filter(notice => notice !== null)
+      .filter(({ item, run, dismissible }) => !dismissible || seenReceipts[receiptNoticeKey(workspaceId, item.id)] !== run.id)
+      .sort((a, b) => a.priority - b.priority || b.run.startedAt - a.run.startedAt);
+    const first = notices[0];
+    if (!first) return null;
+    const { item, run, label, dismissible, history } = first;
+    const otherCount = notices.length - confirmationCount;
+    const summary = [
+      '自动化', confirmationCount > 0 && `${confirmationCount} 项待确认`, otherCount > 0 && `${otherCount} 项需处理`,
       runningCount > 0 && `${runningCount} 项进行中`, queuedCount > 0 && `${queuedCount} 项排队中`,
     ].filter(Boolean).join(' · ');
-    const result = !refreshFailed && active.length === 1 ? active[0] : null;
-    return <>{(active.length > 0 || refreshFailed) && <button type="button" className="workspace-automation-indicator"
-      onClick={() => result ? openAutomation({ automationId: result.item.id, workspaceId }) : setPage('tasks')}
-      title={result ? `${summary} · ${result.item.title}` : summary}>
-      {summary}
-    </button>}
-      {receipt && receiptRunId && <span className="workspace-automation-notice">
-        <button type="button" className="workspace-automation-indicator workspace-automation-receipt"
-          title={`${receipt.item.title} · 查看本次运行记录`}
-          onClick={() => openAutomation({ automationId: receipt.item.id, workspaceId, showHistory: true, runId: receiptRunId })}>
-          <span>{receipt.item.title}</span> · {receipt.outcome?.unconfirmedTaskCount} 项待核对
-        </button>
-        <button type="button" className="workspace-automation-indicator workspace-automation-dismiss"
-          aria-label={`收起${receipt.item.title}的本次提醒`} title="收起本次提醒"
-          onClick={() => useReceiptNotices.getState().acknowledge(workspaceId, receipt.item.id, receiptRunId)}>×</button>
-      </span>}
-    </>;
+    const remaining = notices.length - 1;
+    const name = `${item.title} · ${label}`;
+    const more = remaining ? `，另有 ${remaining} 项待处理` : '';
+    return <span className="workspace-automation-notice">
+      <button type="button" className="workspace-automation-indicator workspace-automation-receipt"
+        aria-label={name + more}
+        title={`${name}${more} · ${history ? '查看本次运行记录' : '查看任务'}\n${summary}`}
+        onClick={() => openAutomation({ automationId: item.id, workspaceId, ...(history ? { showHistory: true, runId: run.id } : {}) })}>
+        <span>{item.title}</span><strong>{label}</strong>
+        {remaining > 0 && <small>+{remaining}</small>}
+      </button>
+      {dismissible && <button type="button" className="workspace-automation-indicator workspace-automation-dismiss"
+        aria-label={`收起${item.title}的本次提醒`} title="收起本次提醒"
+        onClick={() => useReceiptNotices.getState().acknowledge(workspaceId, item.id, run.id)}>×</button>}
+    </span>;
   }
   const hasRecords = pending.length > 0 || triggered.length > 0 || results.length > 0;
   const refreshNotice = currentSnapshot ? '暂时无法刷新事项，保留上次读取的结果。' : '暂时无法读取事项，聊天仍可继续。';
@@ -170,7 +181,9 @@ function WorkspaceRemindersContent({ workspaceId, compact = false }: WorkspaceRe
       <div className="workbench-record__summary">
         <h2 id={headingId} className="workbench-record__title">事项回看</h2>
         {currentSnapshot && (
-          <p className="workbench-record__meta">
+          !hasRecords && !currentSnapshot.truncated && !refreshFailed
+            ? <p className="workbench-record__meta">暂无近期安排</p>
+            : <p className="workbench-record__meta">
             待执行 {pending.length} · 今日已触发 {triggered.length}
             {missedTodayCount > 0 && <> · 今日错过 {missedTodayCount} 项</>}
             {confirmationCount > 0 && <> · 待确认 {confirmationCount}</>}
@@ -185,9 +198,9 @@ function WorkspaceRemindersContent({ workspaceId, compact = false }: WorkspaceRe
         {refreshFailed && <p className="workspace-reminders-note" role={showDetails ? undefined : 'status'}>{refreshNotice}</p>}
       </div>
       <div className="workbench-record__actions">
-        <Button size="small" aria-haspopup="dialog" onClick={() => setShowDetails(true)}>查看事项</Button>
-        <Button size="small" onClick={() => setPage('tasks')}>查看自动化页</Button>
-        <Button size="small" onClick={refresh}>刷新事项</Button>
+        <Button variant="ghost" size="small" aria-haspopup="dialog" onClick={() => setShowDetails(true)}>查看事项</Button>
+        <Button variant="ghost" size="small" onClick={() => setPage('tasks')}>查看自动化页</Button>
+        <Button variant="ghost" size="small" onClick={refresh}>刷新事项</Button>
       </div>
       <Dialog open={showDetails} title="事项记录" className="workbench-record-dialog"
         onClose={() => setShowDetails(false)} initialFocusSelector=".workbench-record-dialog__close">

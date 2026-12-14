@@ -19,6 +19,10 @@ export type ToolActionReceipt = {
 };
 
 export const PENDING_ACTIONS_BLOCKED_MESSAGE = '本任务有操作结果待核对，暂不能继续批准；仍可拒绝剩余请求。';
+export const UNKNOWN_ACTION_CONFIRMATION = `Error: ${JSON.stringify({
+  code: 'RESULT_UNKNOWN',
+  message: '确认请求状态未知；目标应用可能已改变。请先在应用中核对，勿直接重试。',
+})}`;
 
 function structuredResult(raw: string): Record<string, unknown> | null {
   try {
@@ -38,9 +42,27 @@ function structuredResult(raw: string): Record<string, unknown> | null {
   }
 }
 
+export function projectCommandExited(result?: ToolResult): boolean {
+  if (result?.toolName !== 'run_project_command' || !result.success || result.verification?.matched === false
+    || ['pending', 'rejected', 'cancelled'].includes(result.confirmationStatus ?? '')) return false;
+  const receipt = structuredResult(result.output);
+  return receipt?.code === 'COMMAND_EXITED' && receipt.exit_code === 0;
+}
+
 /** An interrupted action is not proof of failure and must never auto-continue. */
 export function isResultUnknown(result: Pick<ToolResult, 'success' | 'output' | 'error'>): boolean {
   return !result.success && structuredResult(result.error ?? result.output)?.code === 'RESULT_UNKNOWN';
+}
+
+export function unknownCommandReason(result?: ToolResult): string | undefined {
+  if (result?.toolName !== 'run_project_command' || result.success) return;
+  const raw = result.error ?? result.output;
+  // A lost approval acknowledgement contains no reason from the command host.
+  if (raw === UNKNOWN_ACTION_CONFIRMATION) return;
+  const receipt = structuredResult(raw);
+  if (receipt?.code !== 'RESULT_UNKNOWN' || typeof receipt.message !== 'string') return;
+  const reason = receipt.message.replace(/\s+/g, ' ').trim();
+  return reason.length > 160 ? reason.slice(0, 159) + '…' : reason || undefined;
 }
 
 /** Tool receipts describe observed execution, not business completion. */
@@ -59,6 +81,19 @@ export function toolActionReceipt(
         ? '命令可能已经改变工作区。请先核对文件和运行结果，再决定是否发起新的命令。'
         : '外部操作可能已部分生效；请先检查目标应用或服务，再决定是否发起新操作。不要重复批准或自动重试。',
     };
+  }
+  if (toolName === 'run_project_command' && !result.success) {
+    const receipt = structuredResult(result.error ?? result.output);
+    if (receipt?.code === 'COMMAND_FAILED' || receipt?.code === 'COMMAND_NOT_STARTED') {
+      const exit = typeof receipt.exit_code === 'number' ? `退出码 ${receipt.exit_code}` : undefined;
+      const lastError = typeof receipt.stderr === 'string' ? receipt.stderr.trim().split(/\r?\n/).at(-1)?.trim() : '';
+      const detail = lastError || (typeof receipt.message === 'string' ? receipt.message : '');
+      return {
+        status: 'failed',
+        label: receipt.code === 'COMMAND_NOT_STARTED' ? '命令未启动' : '命令未成功',
+        explanation: [exit, detail.length > 160 ? detail.slice(0, 159) + '…' : detail].filter(Boolean).join(' · '),
+      };
+    }
   }
   // A refused image is an observation failure, never a verified action. Reuse
   // the existing result presentation without granting a retry or capture scope.

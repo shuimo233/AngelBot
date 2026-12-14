@@ -7,11 +7,9 @@ import { SettingsSection } from '../components/SettingsSection';
 import { Button, Dialog } from '../../../ui';
 import './PersonalityReading.css';
 import { TraitSlider } from '../components/TraitSlider';
-import { LearnedHabits } from '../components/LearnedHabits';
 import { useSettingsStore } from '$stores/settings';
 import { usePreferencesStore } from '$stores/preferences';
 import { TRAIT_LABELS, defaultTraits } from '$lib/presets';
-import { describeUserPreferences } from '$lib/evolution';
 import {
   applyTavernCard,
   exportTavernCard,
@@ -21,15 +19,6 @@ import {
   updatePersonalityCardFields,
   PERSONA_NOTES_LIMIT,
 } from '$lib/tavern-card';
-import {
-  acceptEvolutionProposal,
-  getEvolutionProposals,
-  rejectEvolutionProposal,
-  setMemoryPermanent,
-  getMemories,
-  type EvolutionProposal,
-  type RustMemory,
-} from '$lib/commands/memory';
 import type { Persona, TraitName, TraitConfig } from '$types';
 import './PersonalitySections.css';
 import './PersonalityReviewActions.css';
@@ -39,7 +28,6 @@ type PersonaImportPreview = { kind: 'profile' | 'card'; fileName: string; profil
 const personalityTabs = [
   { id: 'daily', label: '基础人格' },
   { id: 'card', label: '人物卡' },
-  { id: 'learning', label: '自主学习' },
 ] as const;
 type PersonalityTab = typeof personalityTabs[number]['id'];
 
@@ -71,24 +59,8 @@ const UploadIcon = () => (
   </svg>
 );
 
-const PinIcon = ({ permanent }: { permanent: boolean }) =>
-  permanent ? (
-    <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
-      <path d="M16 12V4h1V2H7v2h1v8l-2 2v2h5.2v6h1.6v-6H18v-2l-2-2z"/>
-    </svg>
-  ) : (
-    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-      <path d="M16 12V4h1V2H7v2h1v8l-2 2v2h5.2v6h1.6v-6H18v-2l-2-2z"/>
-    </svg>
-  );
-
-const ShieldIcon = () => (
-  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
-  </svg>
-);
-
-export function PersonalitySettings({ renderFrame }: {
+export function PersonalitySettings({ renderFrame, onNavigateMemory }: {
+  onNavigateMemory?: () => void;
   renderFrame?: (contents: ReactNode, navigation: ReactNode) => ReactNode;
 } = {}) {
   const tabId = useId();
@@ -123,19 +95,6 @@ export function PersonalitySettings({ renderFrame }: {
   const preferences = usePreferencesStore((s) => s.preferences);
   const memoryEnabled = preferences.habits.useLongTermMemory ?? true;
   const learningActive = preferences.evolutionEnabled && memoryEnabled;
-  const learningHint = !preferences.evolutionEnabled
-    ? '偏好学习已关闭。回复时不会再参考自动学到的习惯，已有记录仍可查看和清理。'
-    : !memoryEnabled
-      ? '长期记忆已关闭，偏好学习暂停。可在「默认工作方式」重新开启长期记忆。'
-      : '会不时从对话中整理新的交流偏好，使用当前模型额度。';
-  const setMemoryControls = usePreferencesStore((s) => s.setMemoryControls);
-  const memoryControlsBusy = usePreferencesStore((s) => s.memoryControlsBusy);
-  const memoryControlsError = usePreferencesStore((s) => s.memoryControlsError);
-  const addInterest = usePreferencesStore((s) => s.addInterest);
-  const removeInterest = usePreferencesStore((s) => s.removeInterest);
-  const addAvoidTopic = usePreferencesStore((s) => s.addAvoidTopic);
-  const removeAvoidTopic = usePreferencesStore((s) => s.removeAvoidTopic);
-
   const traits: TraitConfig = {
     ...defaultTraits,
     ...profile.traits,
@@ -145,15 +104,6 @@ export function PersonalitySettings({ renderFrame }: {
       ?? (profile.languageStyle === 'formal' ? 3 : profile.languageStyle === 'concise' ? 2 : 0),
   };
 
-  const [newInterest, setNewInterest] = useState('');
-  const [newAvoidTopic, setNewAvoidTopic] = useState('');
-  const [permanentMemories, setPermanentMemories] = useState<Set<string>>(new Set());
-  const [loadingPermanent, setLoadingPermanent] = useState(false);
-  const [evolutionProposals, setEvolutionProposals] = useState<EvolutionProposal[]>([]);
-  const [proposalDrafts, setProposalDrafts] = useState<Record<string, { content: string; importance: number; permanent: boolean }>>({});
-  const [loadingProposals, setLoadingProposals] = useState(false);
-  const [pendingProposal, setPendingProposal] = useState<string>();
-  const [proposalError, setProposalError] = useState<string | null>(null);
   const [cardDialog, setCardDialog] = useState<'import' | 'chat' | null>(null);
   const [cardStatus, setCardStatus] = useState('');
   const [cardImportMessage, setCardImportMessage] = useState<string | null>(null);
@@ -171,144 +121,9 @@ export function PersonalitySettings({ renderFrame }: {
   useEffect(() => () => {
     importVersion.current += 1;
   }, []);
-  // 加载永久记忆列表
-  const loadPermanentMemories = useCallback(async () => {
-    setLoadingPermanent(true);
-    try {
-      const memories: RustMemory[] = await getMemories();
-      const permanent = new Set(
-        memories.filter((m) => m.is_permanent).map((m) => m.content)
-      );
-      setPermanentMemories(permanent);
-    } catch {
-      // ignore
-    } finally {
-      setLoadingPermanent(false);
-    }
-  }, []);
-
-  const loadEvolutionProposals = useCallback(async () => {
-    setLoadingProposals(true);
-    setProposalError(null);
-    try {
-      const proposals = await getEvolutionProposals('pending');
-      setEvolutionProposals(proposals);
-      setProposalDrafts((prev) => {
-        const next = { ...prev };
-        for (const proposal of proposals) {
-          if (proposal.proposalType !== 'memory') continue;
-          if (!next[proposal.id]) {
-            next[proposal.id] = {
-              content: proposal.content ?? '',
-              importance: proposal.importance ?? 5,
-              permanent: false,
-            };
-          }
-        }
-        return next;
-      });
-    } catch (err) {
-      setProposalError(err instanceof Error ? err.message : '暂时无法读取待确认的建议，请重试。');
-    } finally {
-      setLoadingProposals(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (tab === 'learning') {
-      loadPermanentMemories();
-      loadEvolutionProposals();
-    }
-  }, [tab, loadPermanentMemories, loadEvolutionProposals]);
-
-  // 切换永久标记
-  const togglePermanent = useCallback(async (topic: string, isInterest: boolean) => {
-    try {
-      const memories: RustMemory[] = await getMemories();
-      const category = isInterest ? 'preference' : 'personality';
-      const existing = memories.find(
-        (m) => m.content === topic && m.category === category
-      );
-      if (existing) {
-        await setMemoryPermanent(existing.id, !existing.is_permanent);
-        setPermanentMemories((prev) => {
-          const next = new Set(prev);
-          if (existing.is_permanent) {
-            next.delete(topic);
-          } else {
-            next.add(topic);
-          }
-          return next;
-        });
-      }
-    } catch {
-      // ignore
-    }
-  }, []);
-
   const handleTraitChange = useCallback((trait: TraitName, value: number) => {
     updateProfile({ traits: { ...traits, [trait]: value } });
   }, [traits, updateProfile]);
-
-  const handleAddInterest = () => {
-    if (newInterest.trim()) {
-      addInterest(newInterest.trim());
-      setNewInterest('');
-    }
-  };
-
-  const handleAddAvoidTopic = () => {
-    if (newAvoidTopic.trim()) {
-      addAvoidTopic(newAvoidTopic.trim());
-      setNewAvoidTopic('');
-    }
-  };
-
-  const updateProposalDraft = useCallback((
-    id: string,
-    patch: Partial<{ content: string; importance: number; permanent: boolean }>
-  ) => {
-    setProposalDrafts((prev) => {
-      const current = prev[id] ?? { content: '', importance: 5, permanent: false };
-      return {
-        ...prev,
-        [id]: { ...current, ...patch },
-      };
-    });
-  }, []);
-
-  const handleAcceptProposal = useCallback(async (proposal: EvolutionProposal) => {
-    setPendingProposal(proposal.id);
-    try {
-      setProposalError(null);
-      const draft = proposalDrafts[proposal.id];
-      await acceptEvolutionProposal({
-        id: proposal.id,
-        content: proposal.proposalType === 'memory' ? draft?.content ?? proposal.content ?? '' : undefined,
-        importance: proposal.proposalType === 'memory' ? draft?.importance ?? proposal.importance ?? 5 : undefined,
-        permanent: proposal.proposalType === 'memory' ? draft?.permanent ?? false : undefined,
-      });
-      await loadEvolutionProposals();
-      await loadPermanentMemories();
-    } catch (err) {
-      setProposalError(err instanceof Error ? err.message : '暂时无法采用这条建议，请重试。');
-    } finally {
-      setPendingProposal(undefined);
-    }
-  }, [loadEvolutionProposals, loadPermanentMemories, proposalDrafts]);
-
-  const handleRejectProposal = useCallback(async (id: string) => {
-    setPendingProposal(id);
-    try {
-      setProposalError(null);
-      await rejectEvolutionProposal(id);
-      await loadEvolutionProposals();
-    } catch (err) {
-      setProposalError(err instanceof Error ? err.message : '暂时无法忽略这条建议，请重试。');
-    } finally {
-      setPendingProposal(undefined);
-    }
-  }, [loadEvolutionProposals]);
 
   const handleExport = useCallback(() => {
     const exportData = {
@@ -490,202 +305,6 @@ export function PersonalitySettings({ renderFrame }: {
     </>
   );
 
-  const manualPreferenceSummary = describeUserPreferences(preferences);
-  const learningSettings = tab === 'learning' && (
-    <SettingsSection title="偏好学习">
-      <div className="personality-learning-toggle">
-        <div className="personality-learning-controls">
-          <label className="toggle-label">
-            <input
-              type="checkbox"
-              checked={preferences.evolutionEnabled}
-              disabled={memoryControlsBusy}
-              onChange={(e) => void setMemoryControls({ evolutionEnabled: e.target.checked })}
-            />
-            <span>启用偏好学习</span>
-          </label>
-        </div>
-        <p className="evolution-hint" aria-live="polite">{learningHint}</p>
-        {memoryControlsError && <p role="alert">偏好学习设置暂不可用。{memoryControlsError}</p>}
-      </div>
-
-      <div className="personality-learning-details">
-        <div className="personality-learning-overview">
-          <LearnedHabits enabled={learningActive} />
-          {manualPreferenceSummary && <div className="evolution-summary">
-            <h4>当前设定的偏好</h4>
-            <p className="personality-preference-lines">{manualPreferenceSummary}</p>
-          </div>}
-        </div>
-
-        <div className="evolution-proposals">
-          <div className="evolution-proposals-header">
-            <div>
-              <h4>待确认的建议</h4>
-            </div>
-            <button
-              className="btn btn-ghost btn-sm"
-              aria-label="刷新待确认的建议"
-              onClick={loadEvolutionProposals}
-              disabled={loadingProposals || pendingProposal !== undefined}
-            >
-              {loadingProposals ? '正在刷新…' : '刷新'}
-            </button>
-          </div>
-
-          {proposalError && <p className="proposal-error">{proposalError}</p>}
-
-          {!loadingProposals && evolutionProposals.length === 0 && (
-            <div className="proposal-empty">没有待确认的建议。</div>
-          )}
-
-          <div className="proposal-list">
-            {evolutionProposals.map((proposal) => {
-              const draft = proposalDrafts[proposal.id] ?? {
-                content: proposal.content ?? '',
-                importance: proposal.importance ?? 5,
-                permanent: false,
-              };
-              const isMemory = proposal.proposalType === 'memory';
-              return (
-                <div className="proposal-item" key={proposal.id} aria-busy={pendingProposal === proposal.id}>
-                  <div className="proposal-meta">
-                    <span className="proposal-type">
-                      {isMemory ? '记忆建议' : '偏好建议'}
-                    </span>
-                    {proposal.category && (
-                      <span className="proposal-category">{proposal.category}</span>
-                    )}
-                  </div>
-
-                  {isMemory ? (
-                    <>
-                      <textarea
-                        aria-label="建议记住的内容"
-                        className="proposal-content-input"
-                        value={draft.content}
-                        rows={2}
-                        onChange={(e) => updateProposalDraft(proposal.id, { content: e.target.value })}
-                      />
-                      <div className="proposal-controls">
-                        <label>
-                          重要性
-                          <input
-                            type="number"
-                            min={1}
-                            max={10}
-                            value={draft.importance}
-                            onChange={(e) => updateProposalDraft(proposal.id, { importance: Number(e.target.value) })}
-                          />
-                        </label>
-                        <label className="proposal-permanent">
-                          <input
-                            type="checkbox"
-                            checked={draft.permanent}
-                            onChange={(e) => updateProposalDraft(proposal.id, { permanent: e.target.checked })}
-                          />
-                          永久保留
-                        </label>
-                      </div>
-                    </>
-                  ) : (
-                    <pre className="proposal-json">{proposal.preferencesJson}</pre>
-                  )}
-
-                  {proposal.summary && (
-                    <p className="proposal-summary">{proposal.summary}</p>
-                  )}
-
-                  <div className="proposal-actions">
-                    <button className="btn btn-ghost btn-sm" disabled={loadingProposals || pendingProposal !== undefined} onClick={() => handleRejectProposal(proposal.id)}>
-                      忽略
-                    </button>
-                    <button className="btn btn-secondary btn-sm" disabled={loadingProposals || pendingProposal !== undefined || (isMemory && !draft.content.trim())} onClick={() => handleAcceptProposal(proposal)}>
-                      {isMemory ? '加入长期记忆' : '更新偏好'}
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-
-        <div className="personality-learning-topics">
-          <div className="topic-group">
-            <span className="field-label">
-              感兴趣的话题
-              {loadingPermanent && <span className="loading-dots">...</span>}
-            </span>
-            <div className="topic-tags">
-              {preferences.topics.interests.map((t) => {
-                const isPermanent = permanentMemories.has(t);
-                return (
-                  <span key={t} className={`tag interest${isPermanent ? ' permanent' : ''}`}>
-                    {isPermanent && <ShieldIcon />}
-                    <span className="tag-text">{t}</span>
-                    <button
-                      className="tag-pin"
-                      onClick={() => togglePermanent(t, true)}
-                      title={isPermanent ? '取消永久保留' : '永久保留'}
-                    >
-                      <PinIcon permanent={isPermanent} />
-                    </button>
-                    <button className="tag-remove" aria-label={`移除感兴趣的话题：${t}`} onClick={() => removeInterest(t)}>×</button>
-                  </span>
-                );
-              })}
-            </div>
-            <div className="topic-input-row">
-              <input
-                type="text"
-                aria-label="感兴趣的话题"
-                value={newInterest}
-                onChange={(e) => setNewInterest(e.target.value)}
-                onKeyDown={(e) => e.key === 'Enter' && handleAddInterest()}
-                placeholder="添加话题..."
-              />
-              <button type="button" aria-label="添加感兴趣的话题" disabled={!newInterest.trim()} onClick={handleAddInterest}>添加</button>
-            </div>
-          </div>
-
-          <div className="topic-group">
-            <span className="field-label">想避免的话题</span>
-            <div className="topic-tags">
-              {preferences.topics.avoidTopics.map((t) => {
-                const isPermanent = permanentMemories.has(t);
-                return (
-                  <span key={t} className={`tag avoid${isPermanent ? ' permanent' : ''}`}>
-                    {isPermanent && <ShieldIcon />}
-                    <span className="tag-text">{t}</span>
-                    <button
-                      className="tag-pin"
-                      onClick={() => togglePermanent(t, false)}
-                      title={isPermanent ? '取消永久保留' : '永久保留'}
-                    >
-                      <PinIcon permanent={isPermanent} />
-                    </button>
-                    <button className="tag-remove" aria-label={`移除想避免的话题：${t}`} onClick={() => removeAvoidTopic(t)}>×</button>
-                  </span>
-                );
-              })}
-            </div>
-            <div className="topic-input-row">
-              <input
-                type="text"
-                aria-label="想避免的话题"
-                value={newAvoidTopic}
-                onChange={(e) => setNewAvoidTopic(e.target.value)}
-                onKeyDown={(e) => e.key === 'Enter' && handleAddAvoidTopic()}
-                placeholder="添加话题..."
-              />
-              <button type="button" aria-label="添加想避免的话题" disabled={!newAvoidTopic.trim()} onClick={handleAddAvoidTopic}>添加</button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </SettingsSection>
-  );
-
   const navigation = (
     <div className="personality-tabs" role="tablist" aria-label="性格设置分类" aria-orientation="horizontal">
       {personalityTabs.map(({ id, label }, index) => <button key={id} type="button" role="tab"
@@ -720,21 +339,18 @@ export function PersonalitySettings({ renderFrame }: {
           </div>
           {tab === 'daily' && cardDraftChanged && cardStatus && <p className="personality-note" role="status">{cardStatus}</p>}
         </SettingsSection>
-        <button type="button" className="persona-learning-row" aria-labelledby={`${tabId}-learning-link`}
-          aria-describedby={`${tabId}-learning-state`} onClick={() => activateTab('learning')}>
-          <span id={`${tabId}-learning-link`}>管理学习偏好</span>
-          <span id={`${tabId}-learning-state`}>{learningActive ? '已开启' : preferences.evolutionEnabled ? '已暂停' : '已关闭'}</span>
+        {onNavigateMemory && <button type="button" className="persona-learning-row" aria-labelledby={`${tabId}-learning-link`}
+          aria-describedby={`${tabId}-learning-state`} onClick={onNavigateMemory}>
+          <span id={`${tabId}-learning-link`}>记忆与学习</span>
+          <span id={`${tabId}-learning-state`}>偏好学习{learningActive ? '已开启' : preferences.evolutionEnabled ? '已暂停' : '已关闭'}</span>
           <span aria-hidden="true">›</span>
-        </button>
+        </button>}
       </PersonalityTabPanel>
 
       <PersonalityTabPanel id={tabId} tab="card" active={tab === 'card'}>
         {cardSettings}
       </PersonalityTabPanel>
 
-      <PersonalityTabPanel id={tabId} tab="learning" active={tab === 'learning'}>
-        {learningSettings}
-      </PersonalityTabPanel>
       <input hidden type="file" ref={fileInput} accept=".json,.png,application/json,image/png" onChange={event => {
         const file = event.currentTarget.files?.[0];
         event.currentTarget.value = '';

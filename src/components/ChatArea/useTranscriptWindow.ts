@@ -101,6 +101,15 @@ export function useTranscriptWindow({ sessionId, messages, tail, visible, captur
     if (container && followLatest.current && !hasNewer) container.scrollTop = container.scrollHeight;
   }, [hasNewer]);
 
+  useLayoutEffect(() => {
+    // Opening the workbench reflows the same messages without changing the transcript.
+    const container = containerRef.current;
+    if (!container || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(scrollToLatestIfFollowing);
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, [sessionId, scrollToLatestIfFollowing]);
+
   const returnToLatest = useCallback(() => {
     requestRef.current = null;
     pendingScroll.current = null;

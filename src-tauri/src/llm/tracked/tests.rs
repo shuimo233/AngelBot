@@ -148,7 +148,7 @@ async fn meters_each_request_once_without_replacing_failures_or_inventing_usage(
         rows.iter().filter(|row| row.model == "model-after").count(),
         2
     );
-    let totals = tracker.get_cost_summary().unwrap();
+    let totals = tracker.get_cost_summary(None).unwrap();
     assert_eq!(
         (totals.total_prompt_tokens, totals.total_completion_tokens),
         (40, 8)

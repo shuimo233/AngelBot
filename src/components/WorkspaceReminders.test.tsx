@@ -4,8 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getWorkspaceAutomationOverview, type WorkspaceAutomationOverview, type WorkspaceAutomationStatus } from '$lib/commands/automation';
 import { AUTOMATIONS_UPDATED_EVENT } from '$lib/automation-events';
 import { useNavigationStore } from '$stores/navigation';
+import { useReceiptNotices } from '$stores/automationReceiptNotices';
 import {
-  pickTodayAutomations,
+  pendingAutomations,
   pickTodayTriggeredAutomations,
   WorkspaceReminders,
 } from './WorkspaceReminders';
@@ -49,6 +50,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(now);
   vi.clearAllMocks();
+  useReceiptNotices.setState({ seen: {} });
   getOverviewMock.mockResolvedValue(overview());
   useNavigationStore.setState({ currentPage: 'chat', automationTarget: null });
 });
@@ -61,12 +63,12 @@ afterEach(() => {
 describe('workspace reminder selection', () => {
   it('未确定空间时绝不返回全局提醒', () => {
     const items = [automation()];
-    expect(pickTodayAutomations(items, now)).toEqual([]);
-    expect(pickTodayAutomations(items, now, null)).toEqual([]);
+    expect(pendingAutomations(items)).toEqual([]);
+    expect(pendingAutomations(items, null)).toEqual([]);
     expect(pickTodayTriggeredAutomations([automation({ lastRunAt: todayAt(14) })], now)).toEqual([]);
   });
 
-  it('今日待提醒精确隔离空间，去重、过滤非法时间并限为三条', () => {
+  it('待执行列表保留本空间的未来排期，按时间排序并过滤重复、停用及无效记录', () => {
     const items = [
       automation({ id: 'late', nextRunAt: todayAt(19) }),
       automation({ id: 'early', nextRunAt: todayAt(16) }),
@@ -81,13 +83,15 @@ describe('workspace reminder selection', () => {
       automation({ id: 'missing', nextRunAt: null }),
       automation({ id: 'tomorrow', nextRunAt: todayAt(16) + 86400 }),
     ];
-    expect(pickTodayAutomations(items, now, 'personal').map((item) => item.id)).toEqual(['early', 'middle', 'late']);
+    expect(pendingAutomations(items, 'personal').map((item) => item.id)).toEqual([
+      'early', 'middle', 'late', 'extra', 'tomorrow',
+    ]);
   });
 
   it('同一时间用稳定ID排序，与接口输入顺序无关', () => {
     const items = [automation({ id: 'b' }), automation({ id: 'a' })];
-    expect(pickTodayAutomations(items, now, 'personal').map((item) => item.id)).toEqual(['a', 'b']);
-    expect(pickTodayAutomations([...items].reverse(), now, 'personal').map((item) => item.id)).toEqual(['a', 'b']);
+    expect(pendingAutomations(items, 'personal').map((item) => item.id)).toEqual(['a', 'b']);
+    expect(pendingAutomations([...items].reverse(), 'personal').map((item) => item.id)).toEqual(['a', 'b']);
   });
 
   it('只有今日真实lastRunAt进入记录，取消不是完成且停用的一次提醒仍能回看', () => {
@@ -130,13 +134,76 @@ describe('WorkspaceReminders', () => {
       automation({id:'other',workspaceId:'project',latestRun:run('running')}),
     ]));
     render(<WorkspaceReminders workspaceId="personal" compact />);
-    const link = await screen.findByRole('button',{name:'自动化 · 1 项需处理 · 1 项进行中 · 1 项排队中'});
+    const link = await screen.findByRole('button', { name: '需检查 · 执行失败' });
+    expect(link).toHaveAttribute('title', expect.stringContaining('自动化 · 1 项需处理 · 1 项进行中 · 1 项排队中'));
+    expect(link).not.toHaveTextContent(/进行中|排队中/);
     fireEvent.click(link);
     expect(useNavigationStore.getState().currentPage).toBe('tasks');
+    expect(useNavigationStore.getState().automationTarget).toEqual({
+      workspaceId: 'personal', automationId: 'failed', showHistory: true, runId: 'run-failed',
+    });
+    expect(useReceiptNotices.getState().seen).toEqual({});
     expect(screen.queryByText('运行结果')).not.toBeInTheDocument();
     getOverviewMock.mockRejectedValue(new Error('ipc unavailable'));
     act(() => { fireEvent(window,new Event(AUTOMATIONS_UPDATED_EVENT)); });
     expect(await screen.findByRole('button',{name:'自动化 · 暂未更新'})).toBeVisible();
+  });
+
+  it('keeps ordinary progress in the workbench, without taking space in the conversation', async () => {
+    getOverviewMock.mockResolvedValue(overview([
+      automation({ id: 'preparing', latestRun: run('running') }),
+      automation({ id: 'next', latestRun: run('queued') }),
+    ]));
+    const view = render(<WorkspaceReminders workspaceId="personal" compact />);
+    await act(async () => {});
+    expect(view.container).toBeEmptyDOMElement();
+    view.rerender(<WorkspaceReminders workspaceId="personal" />);
+    expect(await screen.findByText(/等待结果 1 · 排队中 1/)).toBeVisible();
+    const records = await openReminderRecords();
+    expect(within(records).getByText(/等待运行结果 ·/)).toBeVisible();
+    expect(within(records).getByText(/排队中 ·/)).toBeVisible();
+  });
+
+  it('highlights one decision first, then unresolved evidence before a newer failure', async () => {
+    const approval = automation({ id: 'ask', title: '归档笔记', executorKind: 'agent', latestRun: run('awaiting_confirmation', todayAt(10)) });
+    const check = automation({ id: 'check', title: '导出清单', executorKind: 'script', latestRun: run('attention_required', todayAt(11)) });
+    const issue = automation({ id: 'issue', title: '整理文件', executorKind: 'script', latestRun: run('failed') });
+    useReceiptNotices.getState().acknowledge('personal', approval.id, approval.latestRun!.id);
+    useReceiptNotices.getState().acknowledge('personal', check.id, check.latestRun!.id);
+    getOverviewMock.mockResolvedValue(overview([issue, check, approval]));
+    render(<WorkspaceReminders workspaceId="personal" compact />);
+    const ask = await screen.findByRole('button', { name: /归档笔记 · 等你确认/ });
+    expect(screen.getAllByRole('button')).toHaveLength(1);
+    expect(ask).toHaveAttribute('title', expect.stringContaining('另有 2 项待处理'));
+    getOverviewMock.mockResolvedValue(overview([issue, check]));
+    fireEvent(window, new Event(AUTOMATIONS_UPDATED_EVENT));
+    const review = await screen.findByRole('button', { name: /导出清单 · 结果待核对/ });
+    expect(screen.getAllByRole('button')).toHaveLength(1);
+    await userEvent.click(review);
+    expect(useNavigationStore.getState().automationTarget).toEqual({
+      workspaceId: 'personal', automationId: check.id, showHistory: true, runId: check.latestRun!.id,
+    });
+    getOverviewMock.mockResolvedValue(overview([issue, { ...check, latestRun: { ...check.latestRun!, ownerReviewedAt: todayAt(14) } }]));
+    fireEvent(window, new Event(AUTOMATIONS_UPDATED_EVENT));
+    expect(await screen.findByRole('button', { name: '整理文件 · 执行失败' })).toBeVisible();
+  });
+
+  it.each(['failed', 'timed_out', 'interrupted'])('dismisses only this %s receipt, never the task or its next failure', async status => {
+    const item = automation({ id: 'daily', title: '同步项目', executorKind: 'script', latestRun: run(status) });
+    getOverviewMock.mockResolvedValue(overview([item]));
+    const view = render(<WorkspaceReminders workspaceId="personal" compact />);
+    await userEvent.click(await screen.findByRole('button', { name: '收起同步项目的本次提醒' }));
+    expect(view.container).toBeEmptyDOMElement();
+    view.unmount();
+    const reopened = render(<WorkspaceReminders workspaceId="personal" compact />);
+    await act(async () => {});
+    expect(reopened.container).toBeEmptyDOMElement();
+    reopened.rerender(<WorkspaceReminders workspaceId="personal" />);
+    expect(await screen.findByText(/需要处理 1/)).toBeVisible();
+    getOverviewMock.mockResolvedValue(overview([{ ...item, latestRun: { ...item.latestRun!, id: 'new-id' } }]));
+    reopened.rerender(<WorkspaceReminders workspaceId="personal" compact />);
+    fireEvent(window, new Event(AUTOMATIONS_UPDATED_EVENT));
+    expect(await screen.findByRole('button', { name: '收起同步项目的本次提醒' })).toBeVisible();
   });
 
   it('links a partial MAA receipt to its run and dismisses only that occurrence', async () => {
@@ -176,7 +243,9 @@ describe('WorkspaceReminders', () => {
       automation({ id: 'private', workspaceId: 'project', executorKind: 'agent', latestRun: run('awaiting_confirmation') }),
     ]));
     const view = render(<WorkspaceReminders workspaceId="personal" compact />);
-    const indicator = await screen.findByRole('button', { name: '自动化 · 1 项待确认' });
+    const indicator = await screen.findByRole('button', { name: '待确认的整理 · 等你确认' });
+    expect(indicator).toHaveAttribute('title', expect.stringContaining('自动化 · 1 项待确认'));
+    expect(screen.queryByRole('button', { name: /收起/ })).not.toBeInTheDocument();
     await userEvent.click(indicator);
     expect(useNavigationStore.getState().automationTarget).toEqual({ automationId: 'approval', workspaceId: 'personal' });
 
@@ -403,7 +472,8 @@ describe('WorkspaceReminders', () => {
   it('队列失败和脚本非零退出提示实际核对，单独跳过保留日期和记录入口', async () => {
     getOverviewMock.mockResolvedValue(overview([
       automation({ id: 'maa', title: '队列部分失败', executorKind: 'maa', enabled: false, nextRunAt: null,
-        latestRun: run('failed', todayAt(14), 'MAA 执行存在失败；部分操作可能已生效，请核对实际结果。') }),
+        latestRun: { ...run('failed', todayAt(14), 'MAA 执行存在失败；部分操作可能已生效，请核对实际结果。'),
+          maaTasks: { items: [{ taskId: 1, chain: 'Fight', status: 'failed' }], omitted: 0 } } }),
       automation({ id: 'script', title: '脚本失败', executorKind: 'script', enabled: false, nextRunAt: null,
         latestRun: { ...run('failed', todayAt(13), '本次执行失败；请核对实际结果，查询不会自动重试。'), exitCode: 2 } }),
       automation({ id: 'skipped', title: '本次未运行的队列', executorKind: 'maa', enabled: false, nextRunAt: null,
@@ -475,7 +545,7 @@ describe('WorkspaceReminders', () => {
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     const refresh = screen.getByRole('button', { name: '刷新事项' });
     await userEvent.setup().click(refresh);
-    expect(await screen.findByText('待执行 0 · 今日已触发 0')).toBeVisible();
+    expect(await screen.findByText('暂无近期安排')).toBeVisible();
     expect(refresh).toHaveFocus();
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
     const dialog = await openReminderRecords();
@@ -489,7 +559,7 @@ describe('WorkspaceReminders', () => {
     expect(screen.getByText('待执行 1 · 今日已触发 0')).toBeVisible();
 
     await act(async () => { fireEvent(window, new Event(AUTOMATIONS_UPDATED_EVENT)); });
-    expect(screen.getByText('待执行 0 · 今日已触发 0')).toBeVisible();
+    expect(screen.getByText('暂无近期安排')).toBeVisible();
     await act(async () => { fireEvent.focus(window); });
     expect(screen.getByText('待执行 1 · 今日已触发 0')).toBeVisible();
     expect(getOverviewMock).toHaveBeenCalledTimes(3);

@@ -14,7 +14,7 @@ use crate::llm::{
     ProviderConfig, ThinkingSettings, UsageTracker,
 };
 use crate::AppState;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use std::sync::{Arc, Mutex};
 use tauri::AppHandle;
 
@@ -196,7 +196,7 @@ impl<'a> ForegroundModelFactory<'a> {
                     .db
                     .lock()
                     .map_err(|_| ModelResolutionError::SessionBindingFailed)?;
-                crate::commands::foreground_tool_surface::agent_execution_permission_from_conn(&db)
+                super::session_permission::effective(&db, request.session_id)
                     .map_err(|_| ModelResolutionError::SessionBindingFailed)?
             };
             create_session_foreground_provider_for_app(
@@ -408,39 +408,54 @@ pub(crate) fn bind_session_provider_in_conn(
     bind_model_identity_in_conn(conn, session_id, &model_identity(config), now)
 }
 
-pub(crate) fn bind_model_identity_in_conn(
+fn bind_model_identity_in_conn(
     conn: &Connection,
     session_id: &str,
     identity: &ForegroundModelIdentity,
     now: i64,
 ) -> Result<(), ModelResolutionError> {
-    let existing: Option<String> = conn
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| ModelResolutionError::SessionBindingFailed)?;
+    bind_model_identity_in_tx(&tx, session_id, identity, now)?;
+    tx.commit()
+        .map_err(|_| ModelResolutionError::SessionBindingFailed)
+}
+
+pub(crate) fn bind_model_identity_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+    identity: &ForegroundModelIdentity,
+    now: i64,
+) -> Result<(), ModelResolutionError> {
+    let previous: Option<String> = tx
         .query_row(
             "SELECT metadata FROM sessions WHERE id=?1",
             [session_id],
             |row| row.get(0),
         )
-        .optional()
-        .map_err(|_| ModelResolutionError::SessionBindingFailed)?
-        .flatten();
-    let mut metadata = existing
+        .map_err(|_| ModelResolutionError::SessionBindingFailed)?;
+    // Use the same JSON semantics as session_model_binding, including for legacy metadata.
+    let mut metadata = previous
         .as_deref()
-        .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
         .filter(|value| value.is_object())
-        .unwrap_or_else(|| match existing {
-            Some(value) => serde_json::json!({"legacyMetadata":value}),
+        .unwrap_or_else(|| match previous {
+            Some(raw) => serde_json::json!({"legacyMetadata":raw}),
             None => serde_json::json!({}),
         });
     metadata["modelConnectionBinding"] = serde_json::json!({
         "version":1, "profileRef":identity.provider_profile_ref, "credentialRef":identity.credential_handle_ref,
         "modelRef":format!("model:{}",identity.model),
     });
-    conn.execute(
-        "UPDATE sessions SET agent_provider = ?1, agent_model = ?2, updated_at = ?3, metadata=?5 WHERE id = ?4",
-        params![identity.provider, identity.model, now, session_id, metadata.to_string()],
-    )
-    .map_err(|_| ModelResolutionError::SessionBindingFailed)?;
-    Ok(())
+    let changed = tx.execute(
+        "UPDATE sessions SET agent_provider=?1, agent_model=?2, updated_at=?3, metadata=?4 WHERE id=?5",
+        params![identity.provider, identity.model, now, metadata.to_string(), session_id],
+    ).map_err(|_| ModelResolutionError::SessionBindingFailed)?;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(ModelResolutionError::SessionBindingFailed)
+    }
 }
 
 pub(crate) fn session_model_binding(
@@ -676,6 +691,41 @@ mod tests {
             )
             .unwrap();
         assert_eq!(identity, ("deepseek".into(), "v4".into()));
+        assert_eq!(
+            bind_session_provider_in_conn(&conn, "missing", &config("openai", "v2", "key"), 3),
+            Err(ModelResolutionError::SessionBindingFailed)
+        );
+        for original in [
+            r#"{"other":42,"modelConnectionBinding":{},"modelConnectionBinding":{"version":1,"credentialRef":"old"}}"#,
+            "old-format",
+            "[1]",
+            r#"{"large":1e999}"#,
+        ] {
+            conn.execute("UPDATE sessions SET metadata=?1 WHERE id='s1'", [original])
+                .unwrap();
+            bind_session_provider_in_conn(&conn, "s1", &config("openai", "v2", "key"), 3).unwrap();
+            let (provider, model, updated, metadata): (String, String, i64, String) = conn.query_row(
+                "SELECT agent_provider,agent_model,updated_at,metadata FROM sessions WHERE id='s1'",
+                [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            ).unwrap();
+            assert_eq!(
+                (provider.as_str(), model.as_str(), updated),
+                ("openai", "v2", 3)
+            );
+            let metadata: serde_json::Value = serde_json::from_str(&metadata).unwrap();
+            assert_eq!(metadata["modelConnectionBinding"]["modelRef"], "model:v2");
+            let bound = session_model_binding(&conn, "s1", "openai", "v2").unwrap();
+            assert_ne!(bound.credential_handle_ref, "old");
+            assert_eq!(
+                metadata["modelConnectionBinding"]["credentialRef"],
+                bound.credential_handle_ref
+            );
+            if original.contains("\"other\"") {
+                assert_eq!(metadata["other"], 42);
+            } else {
+                assert_eq!(metadata["legacyMetadata"], original);
+            }
+        }
     }
 
     #[test]

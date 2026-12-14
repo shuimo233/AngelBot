@@ -95,12 +95,14 @@ impl ForegroundContextAssembler {
         let mut agent_config = build_agent_config(state, request)?;
         // Continuation input also contains past tool results. Only the
         // admitted goal can select skills for a foreground task.
+        let disabled =
+            super::skill::disabled_skills(&*state.db.lock().map_err(|e| e.to_string())?)?;
         agent_config.skill_instructions = state
             .skills
             .registry
             .lock()
             .map_err(|error| error.to_string())?
-            .prompt_instructions(goal);
+            .prompt_instructions(goal, &disabled);
         Ok(agent_config)
     }
 

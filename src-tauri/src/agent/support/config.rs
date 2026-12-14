@@ -64,12 +64,21 @@ impl Default for PersonalityTraits {
 }
 
 /// User profile from the profile table
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct UserProfile {
     pub name: String,
     pub preferences: String,
     pub habits: String,
     pub background: String,
+}
+
+impl UserProfile {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.name.is_empty()
+            && self.preferences.is_empty()
+            && self.habits.is_empty()
+            && self.background.is_empty()
+    }
 }
 
 /// User communication preferences (mirrors types.ts UserPreferences)
@@ -111,6 +120,8 @@ impl Default for UserPreferences {
 /// A memory context snippet to inject into the system prompt
 #[derive(Debug, Clone)]
 pub struct MemoryContext {
+    /// Stable source for an attributable document in this request.
+    pub knowledge_id: Option<String>,
     /// Memory category: fact, preference, event, knowledge, personality
     pub category: String,
     /// The memory content
@@ -166,6 +177,8 @@ pub struct AgentConfig {
     pub preferences: UserPreferences,
     /// Relevant memories to inject as context
     pub relevant_memories: Vec<MemoryContext>,
+    /// At least one optional source failed on this turn. This never changes tool access.
+    pub memory_context_incomplete: bool,
     /// Bounded saved global rules, loaded independently of query similarity
     /// and conversation compaction. JSON data with source IDs and omissions.
     pub saved_constraint_context: Option<String>,
@@ -238,6 +251,7 @@ impl Default for AgentConfig {
             profile: None,
             preferences: UserPreferences::default(),
             relevant_memories: Vec::new(),
+            memory_context_incomplete: false,
             saved_constraint_context: None,
             adaptive_constraints: Vec::new(),
             adaptive_constraints_omitted: 0,

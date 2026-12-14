@@ -1,3 +1,6 @@
+.file-preview-markdown > * + * { margin-block-start: .65em; }
+.file-preview-markdown :is(ul, ol) { padding-inline-start: 1.6em; }
+
 .document-html-preview {
   display: block;
   width: 100%;

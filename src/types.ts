@@ -33,6 +33,8 @@ export type Message = {
   role: 'user' | 'assistant' | 'tool';
   content: string;
   textAttachments?: TextAttachment[];
+  /** Documents supplied in this turn's context and explicitly cited by this reply. */
+  citedKnowledgeIds?: string[];
   createdAt: number;
   /** 元数据：压缩信息、子任务标记 */
   metadata?: MessageMetadata;
@@ -166,7 +168,10 @@ export type LanguageStyle = 'formal' | 'casual' | 'concise' | 'detailed';
 export type Tone = 'friendly' | 'neutral' | 'professional' | 'tsundere' | 'gentle' | 'energetic';
 export type ResponseFormat = 'text' | 'code' | 'list' | 'mixed';
 
-export type ApiProvider = 'anthropic' | 'openai' | 'google' | 'deepseek' | 'groq' | 'azure' | 'ollama' | 'custom';
+export type ApiProvider =
+  | 'anthropic' | 'openai' | 'google' | 'deepseek' | 'groq' | 'azure'
+  | 'qwen' | 'moonshot' | 'zhipu' | 'minimax' | 'doubao' | 'siliconflow'
+  | 'xai' | 'mistral' | 'openrouter' | 'together' | 'ollama' | 'custom';
 
 export type CostTier = '$' | '$$' | '$$$';
 
@@ -255,6 +260,7 @@ export type McpServer = {
   enabledWorkspaceIds: string[];
   /** Local discovery exists; this is not a running process or permission. */
   catalogReady?: boolean;
+  catalogTools?: Array<{ name: string; description: string }>;
   catalogError?: string | null;
   status?: 'connected' | 'disconnected' | 'starting';
 };

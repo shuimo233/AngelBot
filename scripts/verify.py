@@ -50,6 +50,9 @@ CHECKS = {
         Check("diff hygiene", ("git", "diff", "--check")),
         Check("staged diff hygiene", ("git", "diff", "--cached", "--check")),
         Check("release preflight", (sys.executable, "scripts/release.py", "check")),
+        Check("project and local desktop", (
+            sys.executable, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_project_*.py",
+        )),
         Check("desktop build isolation", (sys.executable, "scripts/test_desktop_e2e.py")),
     ),
     "frontend": (

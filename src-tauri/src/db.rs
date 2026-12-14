@@ -269,6 +269,22 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (90, include_str!("migrations/090_chat_reply_state.sql")),
     (91, include_str!("migrations/091_maa_task_receipts.sql")),
     (92, include_str!("migrations/092_composer_follow_ups.sql")),
+    (
+        93,
+        include_str!("migrations/093_scheduler_and_memory_indexes.sql"),
+    ),
+    (
+        94,
+        include_str!("migrations/094_maa_auto_update_consent.sql"),
+    ),
+    (
+        95,
+        include_str!("migrations/095_library_preference_edits.sql"),
+    ),
+    (
+        96,
+        include_str!("migrations/096_session_execution_permissions.sql"),
+    ),
 ];
 
 /// Short human-readable description for each migration version, used in
@@ -367,6 +383,10 @@ const MIGRATION_DESCRIPTIONS: &[&str] = &[
     "latest interactive reply and read state for each workspace Main",
     "bounded per-task callback evidence on MAA run receipts",
     "session-owned composer follow-up queue and atomic send receipts",
+    "index live automation runs and skip full-text rewrites for memory metadata",
+    "explicit per-schedule consent for official MAA updates",
+    "editable library preferences with original evidence",
+    "session execution permission overrides",
 ];
 
 /// Read an integer setting, returning `default` if the key is missing or unparseable.
@@ -928,6 +948,16 @@ fn migrate_registered(conn: &Connection, migrations: &[(i32, &str)]) -> Result<(
         } else if *version == 91 && automation_runs_has_column(conn, "maa_tasks") {
             // Preserve callback evidence when a recovered schema outlives the journal.
             String::new()
+        } else if *version == 95 && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('adaptive_constraints') WHERE name='user_value')",
+            [], |row| row.get::<_, bool>(0)
+        ).map_err(|e| format!("Migration v95 schema inspection failed: {e}"))? {
+            String::new()
+        } else if *version == 94 && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('maa_automation_options') WHERE name='allow_auto_update')",
+            [], |row| row.get::<_, bool>(0)
+        ).map_err(|e| format!("Migration v94 schema inspection failed: {e}"))? {
+            String::new()
         } else {
             (*sql).to_owned()
         };
@@ -996,7 +1026,7 @@ fn insert_default_settings(conn: &Connection, now: i64) -> Result<(), String> {
         "INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES ('autostart_enabled', 'false', ?1)",
         params![now],
     );
-    let default_work_dir = dirs::document_dir()
+    let default_work_dir = crate::profile_storage::default_workspace_directory()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| ".".to_string());
     let _ = conn.execute(

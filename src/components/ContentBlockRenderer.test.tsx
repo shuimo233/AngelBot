@@ -146,6 +146,21 @@ describe('ContentBlockRenderer', () => {
     expect(container.firstChild).toBeNull();
   });
 
+  it('keeps ongoing and completed memory checks quiet while preserving errors and actions', () => {
+    const { rerender, container } = render(<ContentBlockRenderer blocks={[
+      tool(1, 0, { toolName: 'recall_memories', status: 'running' }),
+      tool(2, 0, { toolName: 'context_compaction', status: 'completed' }),
+      tool(3, 0, { toolName: 'read_conversation', status: 'completed' }),
+    ]} />);
+    expect(container.firstChild).toBeNull();
+    rerender(<ContentBlockRenderer blocks={[
+      tool(1, 0, { toolName: 'read_conversation', status: 'failed', error: '原文无法读取' }),
+      tool(2, 0, { toolName: 'write_file', status: 'needs_approval' }),
+    ]} />);
+    expect(screen.getByText('处理任务需要处理')).toBeInTheDocument();
+    expect(screen.getByText('编辑文件等待确认')).toBeInTheDocument();
+  });
+
   it('renders text segments as paragraphs', () => {
     render(
       <ContentBlockRenderer
@@ -167,7 +182,8 @@ describe('ContentBlockRenderer', () => {
     expect(screen.getByRole('cell', { name: 'Project guide' })).toBeInTheDocument();
   });
 
-  it('renders highlighted and plain fences as single code blocks with their indentation intact', () => {
+  it('renders highlighted and plain fences as single code blocks with their indentation intact', async () => {
+    const user = userEvent.setup();
     const { container } = render(<ContentBlockRenderer blocks={[
       text(1, 0, '```python\nif ready:\n    print(1)\n```\n\n```\n    output\n```'),
     ]} />);
@@ -175,6 +191,9 @@ describe('ContentBlockRenderer', () => {
     expect(blocks).toHaveLength(2);
     expect(blocks[0].querySelector(':scope > code')?.textContent).toBe('if ready:\n    print(1)');
     expect(blocks[1].querySelector(':scope > code')?.textContent).toBe('    output\n');
+    await user.click(screen.getAllByRole('button', { name: '复制代码' })[1]);
+    expect(await navigator.clipboard.readText()).toBe('    output\n');
+    expect(screen.getByText('已复制')).toBeVisible();
   });
 
   it('renders a single-tool slice as a compact status', () => {

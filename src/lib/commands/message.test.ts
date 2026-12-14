@@ -30,6 +30,8 @@ describe('persona supplement foreground payload', () => {
     expect(invoke).toHaveBeenLastCalledWith('continue_agent_task', { req: { ...target, interaction } });
     await continueAgentTask(target);
     expect(invoke).toHaveBeenLastCalledWith('continue_agent_task', { req: target });
+    await continueAgentTask({ ...target, automatic: true, interaction });
+    expect(invoke).toHaveBeenLastCalledWith('continue_agent_task', { req: { ...target, automatic: true, interaction } });
     await continueAgentTask({ ...target, resultsOnly: true, interaction });
     expect(invoke).toHaveBeenLastCalledWith('continue_agent_task', { req: { ...target, resultsOnly: true, interaction } });
   });

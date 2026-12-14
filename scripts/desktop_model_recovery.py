@@ -8,10 +8,11 @@ import json
 import os
 from pathlib import Path
 import sqlite3
-import subprocess
 import sys
 
-from native_uia_smoke import desktop_runtime_directory, isolated_environment
+from desktop_conversation_presentation import run_conversation_presentation
+from desktop_e2e import desktop_environment, run_native_spec
+from native_uia_smoke import desktop_runtime_directory
 
 
 PHASE_SCREENSHOTS = {"first": ("failure.png", "first.png"), "reopen": ("reopen.png",)}
@@ -115,8 +116,7 @@ def _read_phase_evidence(evidence: Path, phase: str) -> dict:
 
 
 def recovery_environment(runtime: Path, evidence: Path, phase: str) -> dict[str, str]:
-    env = {key: value for key, value in isolated_environment().items()
-           if not key.startswith(("ANGELBOT_", "VITE_ANGELBOT_"))}
+    env = desktop_environment(runtime)
     expected = ["native-recovery-initial", "native-recovery-next"]
     # The existing Text assertion deliberately fails after the read-only tool.
     # Failed replies do not advance the script. The next ordinary user message
@@ -137,47 +137,11 @@ def recovery_environment(runtime: Path, evidence: Path, phase: str) -> dict[str,
     else:
         raise ValueError(f"Unknown recovery phase: {phase}")
     env.update({
-        "ANGELBOT_DESKTOP_E2E": "1",
-        "VITE_ANGELBOT_DESKTOP_E2E": "1",
-        "ANGELBOT_DESKTOP_E2E_DATA_DIR": str(runtime / "angelbot-data"),
         "ANGELBOT_DESKTOP_E2E_MODEL_RECOVERY": phase,
         "ANGELBOT_DESKTOP_E2E_RECOVERY_EVIDENCE_DIR": str(evidence),
         "ANGELBOT_DESKTOP_E2E_MODEL_SCRIPT": json.dumps(script, ensure_ascii=False),
-        "WEBVIEW2_USER_DATA_FOLDER": str(runtime / "webview"),
-        "APPDATA": str(runtime), "LOCALAPPDATA": str(runtime),
     })
     return env
-
-
-def run_native_spec(root: Path, npx: str, env: dict[str, str], spec: str | None = None):
-    command = [npx, "wdio", "run", "e2e/wdio.conf.mjs"]
-    if spec:
-        command.extend(["--spec", f"e2e/specs/{spec}"])
-    subprocess.run(command, cwd=root, env=env, check=True)
-
-
-def run_conversation_presentation(root: Path, prepare_binary, configure_port,
-                                  skip_build: bool, *, composer_queue: bool = False) -> int:
-    journey = "composer-queue" if composer_queue else "conversation-presentation"
-    evidence = root / "src-tauri/target/e2e" / journey
-    evidence.mkdir(parents=True, exist_ok=True)
-    npx = "npx.cmd" if os.name == "nt" else "npx"
-    with desktop_runtime_directory("angelbot-recovery-") as runtime:
-        env = recovery_environment(runtime, evidence, "first")
-        prepare_binary(npx, env, skip_build)
-        for phase in ("first", "reopen"):
-            env = recovery_environment(runtime, evidence, phase)
-            replies = [{"type": "pending"}, {"type": "pending"}] if composer_queue else [
-                {"type": "text", "text": "native-ui-idle-ok",
-                 "expectUserContentIncludes": ["native-ui-idle"]},
-                {"type": "pending"},
-            ]
-            env["ANGELBOT_DESKTOP_E2E_MODEL_SCRIPT"] = json.dumps(replies)
-            prepare_binary(npx, env, True)
-            configure_port(env)
-            run_native_spec(root, npx, env, f"{journey}.e2e.mjs")
-    print(f"Native {journey} evidence: {evidence}", flush=True)
-    return 0
 
 
 def run_model_recovery(root: Path, prepare_binary, configure_port, skip_build: bool,
@@ -261,7 +225,7 @@ if __name__ == "__main__":
     import argparse
     from desktop_e2e import ROOT, configure_webdriver_port, prepare_desktop_binary
 
-    parser = argparse.ArgumentParser(description="Run independent native conversation presentation checks")
+    parser = argparse.ArgumentParser(description="Compatibility entry point for desktop_e2e.py --conversation-presentation and --composer-queue.")
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--composer-queue", action="store_true", help="Check queued messages across an app restart")
     args = parser.parse_args()

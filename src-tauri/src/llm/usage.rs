@@ -32,12 +32,6 @@ fn read_provider_usage(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Provi
 /// Cost per 1M tokens for different providers/models
 /// Based on current pricing (2024-2025)
 pub mod pricing {
-    /// Cost per million tokens (input, output)
-    pub struct ModelPricing {
-        pub input_per_m: f64,
-        pub output_per_m: f64,
-    }
-
     /// Default pricing table
     pub fn get_pricing(provider: &str, model: &str) -> (f64, f64) {
         match (
@@ -95,6 +89,25 @@ pub struct UsageStats {
     pub provider_usage: Option<ProviderUsage>,
     /// Kept for compatibility; cost_usd is not an observed bill or plan charge.
     pub cost_basis: String,
+}
+
+impl UsageStats {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            session_id: row.get(1)?,
+            provider: row.get(2)?,
+            model: row.get(3)?,
+            prompt_tokens: row.get::<_, i32>(4)? as u32,
+            completion_tokens: row.get::<_, i32>(5)? as u32,
+            total_tokens: row.get::<_, i32>(6)? as u32,
+            cost_usd: row.get(7)?,
+            latency_ms: row.get(8)?,
+            created_at: row.get(9)?,
+            provider_usage: read_provider_usage(row)?,
+            cost_basis: legacy_cost_basis(),
+        })
+    }
 }
 
 /// Aggregated cost summary
@@ -236,17 +249,6 @@ impl UsageTracker {
                 ],
             )?;
 
-            // Update cache
-            conn.execute(
-                "UPDATE cost_summary_cache SET 
-                 total_prompt_tokens = (SELECT COALESCE(SUM(prompt_tokens), 0) FROM usage_stats),
-                 total_completion_tokens = (SELECT COALESCE(SUM(completion_tokens), 0) FROM usage_stats),
-                 total_cost_usd = (SELECT COALESCE(SUM(cost_usd), 0.0) FROM usage_stats),
-                 updated_at = ?1
-                 WHERE id = 1",
-                params![now],
-            )?;
-
             Ok(UsageStats {
                 id,
                 session_id: session_id.map(String::from),
@@ -272,101 +274,70 @@ impl UsageTracker {
                  FROM usage_stats WHERE session_id = ?1 ORDER BY created_at DESC LIMIT 100",
             )?;
 
-            let rows = stmt.query_map(params![session_id], |r| {
-                Ok(UsageStats {
-                    id: r.get(0)?,
-                    session_id: r.get(1)?,
-                    provider: r.get(2)?,
-                    model: r.get(3)?,
-                    prompt_tokens: r.get::<_, i32>(4)? as u32,
-                    completion_tokens: r.get::<_, i32>(5)? as u32,
-                    total_tokens: r.get::<_, i32>(6)? as u32,
-                    cost_usd: r.get(7)?,
-                    latency_ms: r.get(8)?,
-                    created_at: r.get(9)?,
-                    provider_usage: read_provider_usage(r)?,
-                    cost_basis: legacy_cost_basis(),
-                })
-            })?;
-
+            let rows = stmt.query_map(params![session_id], UsageStats::from_row)?;
             rows.collect()
         })
     }
 
-    /// Get total cost summary
-    pub fn get_cost_summary(&self) -> Result<CostSummary, rusqlite::Error> {
+    /// Sum all receipts or just the inclusive timestamp range.
+    pub fn get_cost_summary(
+        &self,
+        range: Option<[i64; 2]>,
+    ) -> Result<CostSummary, rusqlite::Error> {
+        let filter = if range.is_some() {
+            "WHERE created_at BETWEEN ?1 AND ?2"
+        } else {
+            ""
+        };
+        let bounds = || rusqlite::params_from_iter(range.into_iter().flatten());
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(total_tokens), 0), COALESCE(SUM(cost_usd), 0.0)
-                 FROM usage_stats",
-            )?;
+                 FROM usage_stats {filter}"
+            ))?;
 
             let (total_prompt, total_completion, total_tokens, total_cost): (i64, i64, i64, f64) = stmt
-                .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+                .query_row(bounds(), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
 
-            // Get breakdown by provider
-            let mut by_provider: HashMap<String, ProviderCost> = HashMap::new();
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT provider, SUM(prompt_tokens), SUM(completion_tokens), SUM(total_tokens), SUM(cost_usd)
-                 FROM usage_stats GROUP BY provider",
-            )?;
+                 FROM usage_stats {filter} GROUP BY provider"
+            ))?;
 
-            let rows = stmt.query_map([], |r| {
+            let rows = stmt.query_map(bounds(), |r| {
                 Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)? as u64,
-                    r.get::<_, i64>(2)? as u64,
-                    r.get::<_, i64>(3)? as u64,
-                    r.get::<_, f64>(4)?,
-                ))
-            })?;
-
-            for row in rows.flatten() {
-                by_provider.insert(
-                    row.0.clone(),
+                    r.get(0)?,
                     ProviderCost {
-                        prompt_tokens: row.1,
-                        completion_tokens: row.2,
-                        total_tokens: row.3,
-                        cost_usd: row.4,
+                        prompt_tokens: r.get::<_, i64>(1)? as u64,
+                        completion_tokens: r.get::<_, i64>(2)? as u64,
+                        total_tokens: r.get::<_, i64>(3)? as u64,
+                        cost_usd: r.get(4)?,
                         cost_basis: legacy_cost_basis(),
                     },
-                );
-            }
-
-            // Get breakdown by model
-            let mut by_model: HashMap<String, ModelCost> = HashMap::new();
-            let mut stmt = conn.prepare(
-                "SELECT model, provider, SUM(prompt_tokens), SUM(completion_tokens), SUM(total_tokens), SUM(cost_usd), COUNT(*)
-                 FROM usage_stats GROUP BY model",
-            )?;
-
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)? as u64,
-                    r.get::<_, i64>(3)? as u64,
-                    r.get::<_, i64>(4)? as u64,
-                    r.get::<_, f64>(5)?,
-                    r.get::<_, i64>(6)? as u64,
                 ))
             })?;
+            let by_provider = rows.collect::<rusqlite::Result<_>>()?;
 
-            for row in rows.flatten() {
-                by_model.insert(
-                    row.0.clone(),
+            let mut stmt = conn.prepare(&format!(
+                "SELECT model, provider, SUM(prompt_tokens), SUM(completion_tokens), SUM(total_tokens), SUM(cost_usd), COUNT(*)
+                 FROM usage_stats {filter} GROUP BY model"
+            ))?;
+
+            let rows = stmt.query_map(bounds(), |r| {
+                Ok((
+                    r.get(0)?,
                     ModelCost {
-                        provider: row.1,
-                        prompt_tokens: row.2,
-                        completion_tokens: row.3,
-                        total_tokens: row.4,
-                        cost_usd: row.5,
-                        call_count: row.6,
+                        provider: r.get(1)?,
+                        prompt_tokens: r.get::<_, i64>(2)? as u64,
+                        completion_tokens: r.get::<_, i64>(3)? as u64,
+                        total_tokens: r.get::<_, i64>(4)? as u64,
+                        cost_usd: r.get(5)?,
+                        call_count: r.get::<_, i64>(6)? as u64,
                         cost_basis: legacy_cost_basis(),
                     },
-                );
-            }
+                ))
+            })?;
+            let by_model = rows.collect::<rusqlite::Result<_>>()?;
 
             Ok(CostSummary {
                 total_prompt_tokens: total_prompt as u64,
@@ -392,45 +363,9 @@ impl UsageTracker {
                  FROM usage_stats WHERE created_at >= ?1 AND created_at <= ?2 ORDER BY created_at DESC LIMIT 1000",
             )?;
 
-            let rows = stmt.query_map(params![from_timestamp, to_timestamp], |r| {
-                Ok(UsageStats {
-                    id: r.get(0)?,
-                    session_id: r.get(1)?,
-                    provider: r.get(2)?,
-                    model: r.get(3)?,
-                    prompt_tokens: r.get::<_, i32>(4)? as u32,
-                    completion_tokens: r.get::<_, i32>(5)? as u32,
-                    total_tokens: r.get::<_, i32>(6)? as u32,
-                    cost_usd: r.get(7)?,
-                    latency_ms: r.get(8)?,
-                    created_at: r.get(9)?,
-                    provider_usage: read_provider_usage(r)?,
-                    cost_basis: legacy_cost_basis(),
-                })
-            })?;
-
+            let rows = stmt.query_map(params![from_timestamp, to_timestamp], UsageStats::from_row)?;
             rows.collect()
         })
-    }
-}
-
-/// Wrapper for LLM responses that includes usage information
-#[derive(Debug, Clone)]
-pub struct UsageWrapper<T> {
-    pub inner: T,
-    pub usage: Option<UsageStats>,
-}
-
-impl<T> UsageWrapper<T> {
-    pub fn new(inner: T) -> Self {
-        Self { inner, usage: None }
-    }
-
-    pub fn with_usage(inner: T, usage: UsageStats) -> Self {
-        Self {
-            inner,
-            usage: Some(usage),
-        }
     }
 }
 
@@ -451,16 +386,41 @@ mod tests {
     }
 
     #[test]
-    fn test_cost_calculation() {
-        // 1000 prompt tokens, 500 completion tokens at $3/$15 per million
-        let prompt_tokens = 1000u32;
-        let completion_tokens = 500u32;
-        let (input_cost, output_cost) = (3.0, 15.0);
+    fn cost_summary_reads_receipts_and_reports_unreadable_breakdowns() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::migrate(&conn).unwrap();
+        conn.execute_batch("CREATE TEMP TRIGGER reject_cache_writes BEFORE UPDATE ON cost_summary_cache BEGIN SELECT RAISE(ABORT, 'unused cache'); END;").unwrap();
+        let db = Arc::new(Mutex::new(conn));
+        let tracker = UsageTracker::new(db.clone());
+        tracker
+            .record_usage(None, "anthropic", "claude-3-5-sonnet", 1000, 500, None)
+            .unwrap();
+        let summary = tracker.get_cost_summary(None).unwrap();
+        assert!((summary.total_cost_usd - 0.0105).abs() < 1e-12);
+        assert_eq!(summary.by_provider["anthropic"].total_tokens, 1500);
+        assert_eq!(summary.by_model["claude-3-5-sonnet"].call_count, 1);
 
-        let cost = (prompt_tokens as f64 * input_cost / 1_000_000.0)
-            + (completion_tokens as f64 * output_cost / 1_000_000.0);
+        db.lock()
+            .unwrap()
+            .execute("UPDATE usage_stats SET model=x'ff'", [])
+            .unwrap();
+        assert!(tracker.get_cost_summary(None).is_err());
+    }
 
-        assert!(cost > 0.0 && cost < 0.1);
+    #[test]
+    fn period_summary_includes_every_receipt_at_both_time_boundaries() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::migrate(&conn).unwrap();
+        conn.execute_batch(
+            "WITH RECURSIVE ticks(t) AS (VALUES(0) UNION ALL SELECT t+1 FROM ticks WHERE t<1002)
+             INSERT INTO usage_stats(id,provider,model,prompt_tokens,completion_tokens,total_tokens,cost_usd,created_at)
+             SELECT CAST(t AS TEXT),'fixture','model',2,1,3,0.5,t FROM ticks"
+        ).unwrap();
+        let tracker = UsageTracker::new(Arc::new(Mutex::new(conn)));
+        let summary = tracker.get_cost_summary(Some([1, 1001])).unwrap();
+        assert_eq!(summary.total_tokens, 3003);
+        assert_eq!(summary.by_provider["fixture"].cost_usd, 500.5);
+        assert_eq!(summary.by_model["model"].call_count, 1001);
     }
 
     #[test]

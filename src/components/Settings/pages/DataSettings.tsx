@@ -134,8 +134,8 @@ export function DataSettings() {
     </SettingsSection>
     <SettingsSection title="存储与隐私">
       <div className="settings-rows">
-        <SettingsRow title="默认资料目录" description="兼容或迁移回滚模式可能使用旧目录。">
-          <code className="data-default-path">%LOCALAPPDATA%\com.angelbot.desktop</code>
+        <SettingsRow title="默认资料目录" description={import.meta.env.MODE === 'desktop-trial' ? '位于试用程序旁。' : '兼容或迁移回滚模式可能使用旧目录。'}>
+          <code className="data-default-path">{import.meta.env.MODE === 'desktop-trial' ? 'trial-data/profile' : '%LOCALAPPDATA%\\com.angelbot.desktop'}</code>
         </SettingsRow>
         <p className="settings-muted settings-rows-note">消息会发给所选模型服务商。模型 API 密钥存于系统凭据库。</p>
       </div>

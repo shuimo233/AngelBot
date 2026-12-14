@@ -159,6 +159,19 @@ describe('workspace store', () => {
     expect(useWorkspacesStore.getState().activeWorkspaceId).toBe(project.id);
   });
 
+  it.each([
+    { current: null, personalHint: undefined, expected: project },
+    { current: personal.id, personalHint: undefined, expected: personal },
+    { current: null, personalHint: 'another-task', expected: personal },
+  ])('opens the only interrupted workspace on cold start without guessing or overriding a selection ($current, $personalHint)', async ({ current, personalHint, expected }) => {
+    useWorkspacesStore.setState({ activeWorkspaceId: current });
+    getWorkspacesMock.mockResolvedValue([{ ...personal, autoContinueMessageId: personalHint }, { ...project, autoContinueMessageId: 'task' }]);
+    openWorkspaceMock.mockResolvedValue(opened(expected));
+    await useWorkspacesStore.getState().loadWorkspaces();
+    expect(openWorkspaceMock.mock.calls).toEqual([[expected.id]]);
+    expect(useSessionsStore.getState().activeSessionId).toBe(expected.activeSessionId);
+  });
+
   it('loads the retained workspace and opens only its main session', async () => {
     useWorkspacesStore.setState({ activeWorkspaceId: project.id });
     getWorkspacesMock.mockResolvedValue([personal, project]);

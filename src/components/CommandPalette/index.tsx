@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigationStore } from '$stores/navigation';
 import { useWorkspacesStore } from '$stores/workspaces';
 import { normalizeProjectSearch, projectsByRecentUse } from '$lib/project-search';
+import { useDialogFocus } from '$lib/useDialogFocus';
+import { settingsNavItems } from '../Settings/components/SettingsIcons';
 import './CommandPalette.css';
 
 type CommandCategory = 'workspace' | 'navigate' | 'action' | 'settings';
@@ -9,14 +11,16 @@ type CommandCategory = 'workspace' | 'navigate' | 'action' | 'settings';
 interface Command {
   id: string;
   label: string;
-  description: string;
+  description?: string;
+  keywords?: string;
+  icon?: React.ReactNode;
   category: CommandCategory;
   action: () => void | boolean | Promise<void | boolean>;
 }
 
 interface CommandPaletteProps {
   isOpen: boolean;
-  onClose: () => void;
+  onClose: (reason: 'selected' | 'dismissed') => void;
   onWorkspaceOpened?: (workspaceId: string) => void;
 }
 
@@ -38,10 +42,12 @@ const SearchIcon = () => (
 
 export function CommandPalette({ isOpen, onClose, onWorkspaceOpened }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
-  const [selectedIndex, setSelectedIndex] = useState(0);
+  const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const [runningCommandId, setRunningCommandId] = useState<string | null>(null);
   const [actionError, setActionError] = useState('');
-  const inputRef = useRef<HTMLInputElement>(null);
+  const dialogRef = useDialogFocus<HTMLElement>({
+    isOpen, onClose: () => onClose('dismissed'), initialFocusSelector: '#command-palette-input',
+  });
   const resultsRef = useRef<HTMLDivElement>(null);
   const generationRef = useRef(0);
   const workspaces = useWorkspacesStore((state) => state.workspaces);
@@ -97,33 +103,21 @@ export function CommandPalette({ isOpen, onClose, onWorkspaceOpened }: CommandPa
       category: 'action',
       action: () => { window.dispatchEvent(new CustomEvent('new-project')); },
     },
-    {
-      id: 'settings-api',
-      label: '模型与 API',
-      description: '配置模型服务、凭据和生成参数',
-      category: 'settings',
-      action: () => { window.dispatchEvent(new CustomEvent('open-settings', { detail: 'api' })); },
-    },
-    {
-      id: 'settings-desktop',
-      label: '电脑操作',
-      description: '管理 Windows 应用和桌面操作能力',
-      category: 'settings',
-      action: () => { window.dispatchEvent(new CustomEvent('open-settings', { detail: 'desktop-control' })); },
-    },
-    {
-      id: 'settings-mcp',
-      label: 'MCP 服务',
-      description: '管理外部工具及工作区准入范围',
-      category: 'settings',
-      action: () => { window.dispatchEvent(new CustomEvent('open-settings', { detail: 'mcp' })); },
-    },
+    ...settingsNavItems.map(({ id, label, keywords, icon }) => ({
+      id: `settings-${id}`,
+      label,
+      icon,
+      keywords: `${CATEGORY_LABEL.settings} ${keywords ?? ''}`,
+      category: 'settings' as const,
+      action: () => { window.dispatchEvent(new CustomEvent('open-settings', { detail: id })); },
+    })),
   ], [onWorkspaceOpened, openWorkspace, recentProjectIds, setPage, workspaces]);
 
   const filteredCommands = useMemo(() => {
     const search = normalizeProjectSearch(query);
     if (!search) return commands;
-    return commands.filter((command) => normalizeProjectSearch(`${command.label} ${command.description}`).includes(search));
+    return commands.filter(({ label, description, keywords }) =>
+      normalizeProjectSearch(`${label} ${description ?? ''} ${keywords ?? ''}`).includes(search));
   }, [commands, query]);
 
   const { groupedCommands, visibleCommands, truncatedWorkspaces } = useMemo(() => {
@@ -142,33 +136,30 @@ export function CommandPalette({ isOpen, onClose, onWorkspaceOpened }: CommandPa
     return { groupedCommands, visibleCommands: groupedCommands.flatMap(({ commands }) => commands),
       truncatedWorkspaces: workspaceCount > PROJECT_RESULT_LIMIT };
   }, [filteredCommands]);
+  const selectedIndex = Math.max(0, visibleCommands.findIndex(command => command.id === highlightedId));
   const selectedCommand = visibleCommands[selectedIndex];
+  const selectedId = selectedCommand?.id;
 
   useEffect(() => {
     if (!isOpen) return undefined;
     ++generationRef.current;
-    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setQuery('');
-    setSelectedIndex(0);
+    setHighlightedId(null);
     setActionError('');
     setRunningCommandId(null);
-    const timer = window.setTimeout(() => inputRef.current?.focus(), 0);
     return () => {
       ++generationRef.current;
-      window.clearTimeout(timer);
-      previousFocus?.focus();
     };
   }, [isOpen]);
 
   useEffect(() => {
-    if (selectedIndex >= visibleCommands.length) setSelectedIndex(Math.max(visibleCommands.length - 1, 0));
-  }, [visibleCommands.length, selectedIndex]);
+    if (isOpen && highlightedId !== (selectedId ?? null)) setHighlightedId(selectedId ?? null);
+  }, [isOpen, highlightedId, selectedId]);
 
-  const selectedId = selectedCommand?.id;
   useEffect(() => {
     if (!isOpen || !selectedId) return;
     resultsRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: 'nearest' });
-  }, [isOpen, selectedId]);
+  }, [isOpen, selectedId, selectedIndex]);
 
   const execute = async (command: Command) => {
     if (runningCommandId) return;
@@ -177,7 +168,7 @@ export function CommandPalette({ isOpen, onClose, onWorkspaceOpened }: CommandPa
     const generation = generationRef.current;
     try {
       const accepted = await command.action();
-      if (generation === generationRef.current && accepted !== false) onClose();
+      if (generation === generationRef.current && accepted !== false) onClose('selected');
     } catch (reason) {
       if (generation === generationRef.current) setActionError(reason instanceof Error ? reason.message : `无法执行“${command.label}”`);
     } finally {
@@ -186,19 +177,17 @@ export function CommandPalette({ isOpen, onClose, onWorkspaceOpened }: CommandPa
   };
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
-    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      onClose();
+    if (event.nativeEvent.isComposing || event.keyCode === 229) {
+      event.stopPropagation();
       return;
     }
     if (visibleCommands.length === 0) return;
     if (event.key === 'ArrowDown') {
       event.preventDefault();
-      setSelectedIndex((index) => (index + 1) % visibleCommands.length);
+      setHighlightedId(visibleCommands[(selectedIndex + 1) % visibleCommands.length].id);
     } else if (event.key === 'ArrowUp') {
       event.preventDefault();
-      setSelectedIndex((index) => (index - 1 + visibleCommands.length) % visibleCommands.length);
+      setHighlightedId(visibleCommands[(selectedIndex - 1 + visibleCommands.length) % visibleCommands.length].id);
     } else if (event.key === 'Enter' && selectedCommand) {
       event.preventDefault();
       void execute(selectedCommand);
@@ -207,26 +196,27 @@ export function CommandPalette({ isOpen, onClose, onWorkspaceOpened }: CommandPa
 
   if (!isOpen) return null;
 
-  let optionIndex = -1;
   return (
     <div className="command-palette-overlay" onMouseDown={(event) => {
-      if (event.target === event.currentTarget) onClose();
+      if (event.target === event.currentTarget) onClose('dismissed');
     }}>
-      <section className="command-palette" role="dialog" aria-modal="true" aria-labelledby="command-palette-title">
+      <section ref={dialogRef} className="command-palette" role="dialog" aria-modal="true" aria-labelledby="command-palette-title">
         <div className="command-palette-input-wrapper">
           <SearchIcon />
           <label id="command-palette-title" className="sr-only" htmlFor="command-palette-input">快速切换</label>
           <input
-            ref={inputRef}
             id="command-palette-input"
             type="text"
+            role="combobox"
+            aria-expanded="true"
+            aria-autocomplete="list"
             className="command-palette-input"
             placeholder="搜索项目、功能或设置"
             autoComplete="off"
             aria-controls="command-palette-results"
             aria-activedescendant={selectedId ? `command-${selectedId}` : undefined}
             value={query}
-            onChange={(event) => { setQuery(event.target.value); setSelectedIndex(0); setActionError(''); }}
+            onChange={(event) => { setQuery(event.target.value); setHighlightedId(null); setActionError(''); }}
             onKeyDown={handleKeyDown}
           />
           <kbd className="command-palette-hint">Esc</kbd>
@@ -241,28 +231,28 @@ export function CommandPalette({ isOpen, onClose, onWorkspaceOpened }: CommandPa
               <span>试试项目名称、“自动化”、“模型”或“MCP”。</span>
             </div>
           ) : groupedCommands.map((group) => (
-            <div key={group.category} className="command-palette-group" role="group" aria-label={CATEGORY_LABEL[group.category]}>
+            <div key={group.category} className="command-palette-group" data-category={group.category} role="group" aria-label={CATEGORY_LABEL[group.category]}>
               <div className="command-palette-group-label">{CATEGORY_LABEL[group.category]}</div>
               {group.commands.map((command) => {
-                optionIndex += 1;
-                const currentIndex = optionIndex;
+                const selected = command.id === selectedId;
                 const running = runningCommandId === command.id;
                 return (
-                  <button
+                  <div
                     key={command.id}
                     id={`command-${command.id}`}
-                    type="button"
-                    className={`command-item${currentIndex === selectedIndex ? ' selected' : ''}`}
-                    disabled={Boolean(runningCommandId)}
+                    className={`command-item${selected ? ' selected' : ''}`}
+                    aria-disabled={Boolean(runningCommandId)}
+                    onMouseDown={event => event.preventDefault()}
                     onClick={() => void execute(command)}
-                    onMouseEnter={() => setSelectedIndex(currentIndex)}
+                    onMouseEnter={() => { if (!runningCommandId) setHighlightedId(command.id); }}
                     role="option"
-                    aria-selected={currentIndex === selectedIndex}
+                    aria-selected={selected}
                   >
+                    {command.icon && <span className="command-item-icon" aria-hidden="true">{command.icon}</span>}
                     <span className="command-item-label">{running ? '正在打开…' : command.label}</span>
-                    <span className="command-item-description">{command.description}</span>
+                    {command.description && <span className="command-item-description">{command.description}</span>}
                     {command.id === `workspace-${activeWorkspaceId}` && <span className="command-item-state">当前</span>}
-                  </button>
+                  </div>
                 );
               })}
             </div>

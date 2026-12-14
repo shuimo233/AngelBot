@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useState } from 'react';
+import { Button } from '../../../ui';
 import {
   deleteMemory,
   findRelatedMemories,
@@ -13,10 +14,12 @@ import {
   type MemoryHistoryEntry,
   type RustMemory,
 } from '$lib/commands/memory';
+import { useMemoryScopes } from '../../Memory/memoryScopes';
 import { memoryCategoryLabel, memoryCategoryLabels, memoryScopeLabel } from '../../Memory/memoryPresentation';
 import { SettingsDisclosureSummary } from '../components/SettingsSection';
 
 type MemoryDraft = {
+  expectedScope: string;
   scope: string;
   category: string;
   content: string;
@@ -32,6 +35,7 @@ const historyLabels = new Map([['pause', '暂停召回'], ['resume', '恢复召�
 
 function toDraft(memory: RustMemory): MemoryDraft {
   return {
+    expectedScope: memory.scope,
     scope: memory.scope,
     category: memory.category,
     content: memory.content,
@@ -47,6 +51,7 @@ function formatDate(timestamp: number | null) {
 
 export function MemoryGovernanceSettings({ focusedMemoryId }: { focusedMemoryId?: string } = {}) {
   const instanceId = useId();
+  const scopes = useMemoryScopes();
   const [memories, setMemories] = useState<RustMemory[]>([]);
   const [drafts, setDrafts] = useState<Record<string, MemoryDraft>>({});
   const [query, setQuery] = useState('');
@@ -100,15 +105,15 @@ export function MemoryGovernanceSettings({ focusedMemoryId }: { focusedMemoryId?
       const stage = memory.superseded_by ? 'replaced' : memory.forget_stage;
       if (stageFilter === 'all' ? stage === 'replaced' : stage !== stageFilter) return false;
       if (!q) return true;
-      return [memory.content, memory.category, memoryCategoryLabel(memory.category), memory.scope, memoryScopeLabel(memory.scope), memory.source]
+      return [memory.content, memory.category, memoryCategoryLabel(memory.category), memory.scope, memoryScopeLabel(memory.scope), scopes.label(memory.scope), memory.source]
         .some((value) => value.toLowerCase().includes(q));
     });
-  }, [categoryFilter, focusedMemoryId, memories, query, stageFilter]);
+  }, [categoryFilter, focusedMemoryId, memories, query, stageFilter, scopes]);
 
   const updateDraft = useCallback((id: string, patch: Partial<MemoryDraft>) => {
     setDrafts((prev) => ({
       ...prev,
-      [id]: { ...(prev[id] ?? { scope: 'global', category: 'fact', content: '', importance: 5, isPermanent: false }), ...patch },
+      [id]: { ...(prev[id] ?? { expectedScope: 'global', scope: 'global', category: 'fact', content: '', importance: 5, isPermanent: false }), ...patch },
     }));
   }, []);
 
@@ -117,12 +122,17 @@ export function MemoryGovernanceSettings({ focusedMemoryId }: { focusedMemoryId?
     setError(null);
     await updateMemory({
       id: memory.id,
+      expectedScope: draft.expectedScope,
       scope: draft.scope,
       category: draft.category,
       content: draft.content,
       importance: draft.importance,
       isPermanent: draft.isPermanent,
     });
+    setDrafts(previous => ({
+      ...previous,
+      [memory.id]: { ...previous[memory.id], expectedScope: draft.scope },
+    }));
     await loadMemories();
   }, [drafts, loadMemories]);
 
@@ -197,9 +207,9 @@ export function MemoryGovernanceSettings({ focusedMemoryId }: { focusedMemoryId?
     <div className="memory-governance">
       {!focusedMemoryId && <div className="memory-summary-row">
         <span role="status">{filteredMemories.length} 条显示中 · {memories.filter((m) => m.is_permanent && !m.superseded_by).length} 条长期保留</span>
-        <button type="button" className="ui-button ui-button--ghost" onClick={loadMemories} disabled={loading}>
+        <Button variant="ghost" onClick={loadMemories} disabled={loading}>
           {loading ? '加载中' : '刷新'}
-        </button>
+        </Button>
       </div>}
       {!focusedMemoryId && <div className="memory-toolbar">
         <input
@@ -236,7 +246,7 @@ export function MemoryGovernanceSettings({ focusedMemoryId }: { focusedMemoryId?
                 <div className="memory-item-header">
                   <div className="memory-badges">
                     <span className="memory-badge">{memoryCategoryLabel(memory.category)}</span>
-                    <span className="memory-badge muted">{memoryScopeLabel(memory.scope)}</span>
+                    <span className="memory-badge muted">{memory.scope === 'global' ? memoryScopeLabel(memory.scope) : scopes.label(memory.scope)}</span>
                     <span className="memory-badge muted">已替代</span>
                   </div>
                   <div className="memory-meta">来源 {sourceLabel(memory.source)}</div>
@@ -251,9 +261,9 @@ export function MemoryGovernanceSettings({ focusedMemoryId }: { focusedMemoryId?
                   </details>
                 )}
                 <div className="memory-actions">
-                  <button className="btn btn-secondary btn-sm" disabled={restoringId !== null || loading} onClick={() => runAction(restoreReplacement(memory.id, replacementId))}>
+                  <Button size="small" disabled={restoringId !== null || loading} onClick={() => runAction(restoreReplacement(memory.id, replacementId))}>
                     {restoringId === memory.id ? '正在撤销替代' : '撤销替代'}
-                  </button>
+                  </Button>
                   <span>原记录会移到「已暂停召回」。需要再次使用时，可手动恢复召回。</span>
                 </div>
               </section>
@@ -264,6 +274,7 @@ export function MemoryGovernanceSettings({ focusedMemoryId }: { focusedMemoryId?
           const related = candidates[memory.id];
           const active = memory.forget_stage === 'active';
           const paused = memory.forget_stage === 'paused';
+          const supportsRecall = memory.scope === 'global' && (active || paused);
           const dirty = draft.content !== memory.content || draft.scope !== memory.scope
             || draft.category !== memory.category || draft.importance !== memory.importance || draft.isPermanent !== memory.is_permanent;
           return (
@@ -271,8 +282,8 @@ export function MemoryGovernanceSettings({ focusedMemoryId }: { focusedMemoryId?
               <div className="memory-item-header">
                 <div className="memory-badges">
                   <span className="memory-badge">{memoryCategoryLabel(memory.category)}</span>
-                  <span className="memory-badge muted">{memoryScopeLabel(memory.scope)}</span>
-                  <span className="memory-badge muted">{stageLabels[memory.forget_stage] ?? memory.forget_stage}</span>
+                  <span className="memory-badge muted">{memory.scope === 'global' ? memoryScopeLabel(memory.scope) : scopes.label(memory.scope)}</span>
+                  <span className="memory-badge muted">{memory.scope !== 'global' && (active || paused) ? '仅手动查看' : stageLabels[memory.forget_stage] ?? memory.forget_stage}</span>
                 </div>
                 <div className="memory-meta">
                   <span>来源 {sourceLabel(memory.source)}</span>
@@ -293,16 +304,16 @@ export function MemoryGovernanceSettings({ focusedMemoryId }: { focusedMemoryId?
               <div className="memory-record-footer">
                 <label className="memory-check">
                   <input type="checkbox" aria-label="长期保留" aria-describedby={recordId + '-retention'} checked={draft.isPermanent} onChange={(e) => updateDraft(memory.id, { isPermanent: e.target.checked })} />
-                  <span>长期保留<small id={recordId + '-retention'}>不参与自动衰减，仍按问题需要检索。</small></span>
+                  <span>长期保留<small id={recordId + '-retention'}>免于自动淡忘，按需引用。</small></span>
                 </label>
                 <div className="memory-save-area">
                   <span className="memory-save-state" aria-live="polite">{dirty ? '有未保存的修改' : '已保存'}</span>
-                  {focusedMemoryId && (active || paused) && (
-                    <button className="btn btn-secondary btn-sm" disabled={loading} onClick={() => runAction(togglePause(memory))}>
+                  {focusedMemoryId && supportsRecall && (
+                    <Button size="small" disabled={loading} onClick={() => runAction(togglePause(memory))}>
                       {paused ? '恢复使用这条记忆' : '暂时不用这条记忆'}
-                    </button>
+                    </Button>
                   )}
-                  <button className="btn btn-primary btn-sm" onClick={() => runAction(saveDraft(memory))}>保存</button>
+                  <Button variant="primary" size="small" onClick={() => runAction(saveDraft(memory))}>保存</Button>
                 </div>
               </div>
 
@@ -312,13 +323,13 @@ export function MemoryGovernanceSettings({ focusedMemoryId }: { focusedMemoryId?
                   <label>
                     适用范围标识
                     <input aria-label="适用范围标识" aria-describedby={recordId + '-scope'} value={draft.scope} onChange={(e) => updateDraft(memory.id, { scope: e.target.value })} />
-                    <small id={recordId + '-scope'}>global 表示所有对话；其他值是限定范围的标识。修改此处不会改变文件或操作权限。</small>
+                    <small id={recordId + '-scope'}>global 适用于所有对话，其他范围仅供手动查看。</small>
                   </label>
                   <label>
                     分类标识
                     <input aria-label="分类标识" aria-describedby={recordId + '-category'} list={recordId + '-categories'} value={draft.category} onChange={(e) => updateDraft(memory.id, { category: e.target.value })} />
                     <datalist id={recordId + '-categories'}>{Object.entries(memoryCategoryLabels).map(([value, label]) => <option key={value} value={value} label={label} />)}</datalist>
-                    <small id={recordId + '-category'}>当前为“{memoryCategoryLabel(draft.category)}”。可保留或输入自定义分类，不会自动转换原值。</small>
+                    <small id={recordId + '-category'}>{memoryCategoryLabel(draft.category)} · 支持自定义分类</small>
                   </label>
                   <label>
                     重要度
@@ -331,25 +342,25 @@ export function MemoryGovernanceSettings({ focusedMemoryId }: { focusedMemoryId?
                       value={draft.importance}
                       onChange={(e) => updateDraft(memory.id, { importance: Number(e.target.value) })}
                     />
-                    <small id={recordId + '-importance'}>1–10，用于记忆排序，越大权重越高；不是准确率，也不保证每轮引用。</small>
+                    <small id={recordId + '-importance'}>1–10，数值越高，检索时越优先。</small>
                   </label>
                 </div>
                 <p>此处操作立即生效，编辑内容需另行保存。</p>
                 <div className="memory-actions">
-                  <button className="btn btn-secondary btn-sm" onClick={() => runAction(togglePermanent(memory))}>
+                  <Button size="small" onClick={() => runAction(togglePermanent(memory))}>
                     {memory.is_permanent ? '立即取消长期保留' : '立即设为长期保留'}
-                  </button>
-                  <button className="btn btn-secondary btn-sm" onClick={() => runAction(loadHistory(memory.id))}>历史记录</button>
-                  {!focusedMemoryId && (active || paused) && (
-                    <button className="btn btn-secondary btn-sm" onClick={() => runAction(togglePause(memory))}>
+                  </Button>
+                  <Button size="small" onClick={() => runAction(loadHistory(memory.id))}>历史记录</Button>
+                  {!focusedMemoryId && supportsRecall && (
+                    <Button size="small" onClick={() => runAction(togglePause(memory))}>
                       {paused ? '恢复召回' : '暂停召回'}
-                    </button>
+                    </Button>
                   )}
-                  {active && <button className="btn btn-secondary btn-sm" disabled={dirty} onClick={() => runAction(checkRelated(memory))}>查找相关记忆</button>}
+                  {active && <Button size="small" disabled={dirty} onClick={() => runAction(checkRelated(memory))}>查找相关记忆</Button>}
                 </div>
                 <details className="settings-disclosure memory-delete">
                   <SettingsDisclosureSummary title="删除这条记忆" description="删除后无法在记忆页撤销。" tone="danger" />
-                  <button className="btn btn-danger btn-sm" onClick={() => runAction(removeMemory(memory.id))}>确认删除</button>
+                  <Button variant="danger" size="small" onClick={() => runAction(removeMemory(memory.id))}>确认删除</Button>
                 </details>
 
                 {selectedMemoryId === memory.id && (
@@ -378,9 +389,9 @@ export function MemoryGovernanceSettings({ focusedMemoryId }: { focusedMemoryId?
                         </div>
                         <details>
                           <summary>用当前记忆替代此条</summary>
-                          <p>以下当前记录会继续参与召回。候选记录的原文将保留在数据库中，并退出召回。</p>
+                          <p>以后引用下方记忆。候选记忆保留原文，停止引用。</p>
                           <blockquote>{memory.content}</blockquote>
-                          <button className="btn btn-secondary btn-sm" onClick={() => runAction(replaceWithCurrent(candidate, memory))}>确认替代</button>
+                          <Button size="small" onClick={() => runAction(replaceWithCurrent(candidate, memory))}>确认替代</Button>
                         </details>
                       </div>
                     ))}

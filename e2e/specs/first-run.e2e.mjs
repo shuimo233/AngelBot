@@ -27,7 +27,7 @@ async function revealSidebar() {
 
 async function navigatePrimary(label) {
   await revealSidebar();
-  await browser.$('.sidebar-primary-nav').$(`button=${label}`).click();
+  await browser.$('.sidebar-primary-nav').$(`button[aria-label="${label}"]`).click();
 }
 
 async function returnToProjectConversation() {
@@ -193,24 +193,37 @@ describe('first-run desktop experience', () => {
     }, process.env.ANGELBOT_DESKTOP_E2E_DOCX_BASE64, process.env.ANGELBOT_DESKTOP_E2E_XLSX_BASE64, process.env.ANGELBOT_DESKTOP_E2E_UTF16_BASE64);
     assert.deepEqual(dropAccepted, { over: true, drop: true });
     await browser.$('.composer-file-chip').waitForDisplayed({ timeout: 5_000 });
-    assert.match(await browser.$('.composer-attachment-note').getText(), /普通附件的文字随消息发给模型/);
+    assert.match(await browser.$('.composer-attachment-note').getText(), /正文随消息发给模型/);
     assert.equal((await browser.$$('.composer-file-chip')).length, 3);
     assert.equal((await browser.$$('.composer-attachment-error')).length, 0);
     await browser.saveScreenshot(join(screenshotDir, 'docx-draft.png'));
-    const draftDocument = await browser.$('.composer-file-chip:nth-child(1) details');
-    await draftDocument.$('summary').click();
-    assert.match(await draftDocument.$('.text-attachment-details__note').getText(), /DOCX 只读取正文和表格文字/);
-    await draftDocument.$('summary').click();
-    const draftSheet = await browser.$('.composer-file-chip:nth-child(2) details');
-    await draftSheet.$('summary').click();
-    await draftSheet.$('pre').waitForDisplayed({ timeout: 5_000 });
-    assert.match(await draftSheet.$('.text-attachment-details__note').getText(), /XLSX 读取保存的原始单元格值/);
-    assert.equal(await browser.execute(() => document.activeElement.tagName), 'SUMMARY');
-    await draftSheet.$('summary').click();
-    await browser.waitUntil(async () => !(await draftSheet.$('pre').isDisplayed()), { timeout: 5_000 });
-    await draftSheet.$('summary').click();
-    await draftSheet.$('pre').waitForDisplayed({ timeout: 5_000 });
-    const draftSheetText = await browser.execute(() => document.querySelector('.composer-file-chip:nth-child(2) pre').textContent);
+    const previewSelector = '[role="dialog"].text-attachment-preview';
+    const previewBody = previewSelector + ' pre';
+    const stripHeight = () => browser.execute(() => document.querySelector('.composer-files-strip').getBoundingClientRect().height);
+    const previousStripHeight = await stripHeight();
+    const openPreview = async (trigger) => {
+      await trigger.click();
+      await browser.$(previewBody).waitForDisplayed({ timeout: 5_000 });
+      await browser.waitUntil(async () => browser.$(previewBody).isFocused(), { timeout: 5_000 });
+      return browser.$(previewSelector);
+    };
+    const closePreview = async (trigger, escape = false) => {
+      if (escape) await browser.keys(['Escape']);
+      else await browser.$(previewSelector + ' button[aria-label="关闭"]').click();
+      await browser.$(previewSelector).waitForExist({ reverse: true, timeout: 5_000 });
+      await browser.waitUntil(async () => trigger.isFocused(), { timeout: 5_000 });
+    };
+    const draftDocument = await browser.$('.composer-file-chip:nth-child(1) button.text-attachment-details');
+    const documentPreview = await openPreview(draftDocument);
+    assert.match(await documentPreview.$('.text-attachment-details__note').getText(), /DOCX 只读取正文和表格文字/);
+    await closePreview(draftDocument);
+    const draftSheet = await browser.$('.composer-file-chip:nth-child(2) button.text-attachment-details');
+    const sheetPreview = await openPreview(draftSheet);
+    assert.match(await sheetPreview.$('.text-attachment-details__note').getText(), /XLSX 读取保存的原始单元格值/);
+    assert.equal(await stripHeight(), previousStripHeight, 'opening a preview cannot expand the composer');
+    await closePreview(draftSheet, true);
+    await openPreview(draftSheet);
+    const draftSheetText = await browser.execute(selector => document.querySelector(selector).textContent, previewBody);
     assert.match(draftSheetText, /A1 = "native-xlsx-marker"/);
     assert.match(draftSheetText, /数字未按日期、百分比或货币格式换算/);
     assert.equal((await browser.$$('.message-row.user')).length, 0, 'preview must not send a turn');
@@ -255,13 +268,13 @@ describe('first-run desktop experience', () => {
     await browser.saveScreenshot(join(screenshotDir, 'attachment-preview-compact.png'));
     await browser.setWindowSize(1200, 800);
     await browser.execute((restoreDark) => document.documentElement.classList.toggle('dark', restoreDark), previewPreferredDark);
-    await draftSheet.$('summary').click();
+    await closePreview(draftSheet);
     await composer.setValue('帮我设置一个本地提醒，稍后核对今天的安排。');
     await sendButton.waitForEnabled({ timeout: 5_000 });
     await sendButton.click();
     await waitForVisible(browser, '//*[contains(text(), "本地提醒已设置，你可以在当前对话中回看")]', { timeout: 20_000 });
-    const attachment = await browser.$('.message-text-attachments details');
-    await attachment.$('summary').click();
+    const sentDocument = await browser.$('.message-text-attachments button.text-attachment-details');
+    const attachment = await openPreview(sentDocument);
     assert.match(await attachment.getText(), /DOCX 正文文字/);
     assert.match(await attachment.$('pre').getText(), /今天核对安排 & 本地提醒/);
     assert.match(await attachment.$('pre').getText(), /事项\s+核对今天的安排/);
@@ -284,13 +297,13 @@ describe('first-run desktop experience', () => {
     assert.doesNotMatch(savedAttachment[1].text, /private-comment/);
     assert.deepEqual(savedAttachment[2], { name: 'Windows.log', text: 'Windows 日志\r\nnative-utf16-marker' });
     assert.equal((await browser.tauri.execute(({ core }) => core.invoke('get_workspaces')))[0].rootPath, undefined);
-    await attachment.$('summary').click();
-    const sheetAttachment = (await browser.$$('.message-text-attachments details'))[1];
-    await sheetAttachment.$('summary').click();
+    await closePreview(sentDocument);
+    const sentSheet = (await browser.$$('.message-text-attachments button.text-attachment-details'))[1];
+    const sheetAttachment = await openPreview(sentSheet);
     assert.match(await sheetAttachment.getText(), /XLSX 单元格值/);
     assert.match(await sheetAttachment.$('pre').getText(), /数字未按日期、百分比或货币格式换算/);
     await browser.saveScreenshot(join(screenshotDir, 'xlsx-sent.png'));
-    await sheetAttachment.$('summary').click();
+    await closePreview(sentSheet);
   }).timeout(90_000);
 
   it('settles Daily reminders and automation consent, and creates a project', async () => {
@@ -545,16 +558,22 @@ describe('first-run desktop experience', () => {
     // Viewing that result returns to its existing Main conversation, not a rerun.
     await browser.$('[aria-label="关闭工作侧栏"]').click();
     await navigatePrimary('自动化');
-    const dailyAutomationCard = await browser.$('//article[contains(@class,"automation-card")][.//h3[text()="每日邮件行动清单"]]');
+    const dailyAutomationCard = await browser.$('article.automation-card[aria-label="每日邮件行动清单"]');
     await dailyAutomationCard.waitForDisplayed({ timeout: 10_000 });
-    assert.doesNotMatch(await dailyAutomationCard.getText(), /已暂停|已完成/);
+    const nextDailyRun = await dailyAutomationCard.$('[aria-label="执行计划"]').getText();
+    assert.doesNotMatch(nextDailyRun, /已暂停|已完成/);
+    assert.match(nextDailyRun, /09:00/);
+    assert.match(nextDailyRun, /每天/);
+    assert.equal(await dailyAutomationCard.$('[aria-label="最近结果"] .automation-status').getText(), '已完成');
     assert.equal(await dailyAutomationCard.$('[role="switch"]').getAttribute('aria-checked'), 'true');
-    await dailyAutomationCard.$('button=详情').click();
+    await dailyAutomationCard.$('button[aria-label="每日邮件行动清单 任务详情"]').click();
     const dailyHistory = await browser.$('.automation-history-dialog[role="dialog"]');
     await dailyHistory.waitForDisplayed({ timeout: 5_000 });
     assert.match(await dailyHistory.getText(), /每日邮件行动清单 · 任务详情/);
     assert.match(await dailyHistory.$('.automation-status').getText(), /已完成/);
-    await dailyHistory.$('[aria-label="运行记录"]').waitForDisplayed();
+    await dailyHistory.$('button=运行记录').click();
+    await dailyHistory.$('[aria-label="选择运行"] button[aria-pressed="true"]').waitForDisplayed();
+    await dailyHistory.$('button=计划').click();
     const viewDailyResult = await dailyHistory.$('button=查看结果');
     await viewDailyResult.waitForDisplayed({ timeout: 5_000 });
     await viewDailyResult.click();
@@ -644,7 +663,8 @@ describe('first-run desktop experience', () => {
     const settingsRoutes = () => browser.execute(() =>
       Array.from(document.querySelectorAll('.settings-nav-item'), item => item.textContent));
     const initialRoutes = await settingsRoutes();
-    assert.equal(initialRoutes.length, 14);
+    assert.deepEqual(initialRoutes, ['常规', '外观', '对话', '模型与 API', '记忆与学习', '工具与连接', '权限与安全', '数据管理']);
+    assert.equal((await settingsDialog.$$('.settings-nav-compact option')).length, 14);
     await settingsDialog.$('button=外观').click();
     await browser.waitUntil(async () => (await settingsDialog.$('.settings-page-title').getText()) === '外观', { timeout: 5_000 });
     assert.equal(await settingsDialog.$('button=外观').getAttribute('aria-current'), 'page');
@@ -652,15 +672,15 @@ describe('first-run desktop experience', () => {
     await settingsDialog.$('button=模型与 API').click();
     await browser.waitUntil(async () => (await settingsDialog.$('.settings-page-title').getText()) === '模型与 API', { timeout: 5_000 });
     assert.equal(await settingsDialog.$('button=模型与 API').getAttribute('aria-current'), 'page');
-    assert.equal(await settingsDialog.$('input[aria-label="模型标识"]').isExisting(), false);
+    assert.equal(await settingsDialog.$('input[role="combobox"]').isExisting(), false);
     await settingsDialog.$('button=配置当前连接').click();
     const modelDialog = await browser.$('.model-connection-dialog[role="dialog"]');
     await modelDialog.waitForDisplayed({ timeout: 5_000 });
     // The isolated default is Anthropic, which has a fixed API-key method.
     assert.equal(await modelDialog.$('label=认证方式').isExisting(), false);
     await modelDialog.$('#model-api-key').waitForDisplayed({ timeout: 5_000 });
-    await modelDialog.$('h3=默认模型').waitForDisplayed({ timeout: 5_000 });
-    await modelDialog.$('input[aria-label="模型标识"]').waitForDisplayed({ timeout: 5_000 });
+    await modelDialog.$('label=默认模型').waitForDisplayed({ timeout: 5_000 });
+    await modelDialog.$('input[role="combobox"]').waitForDisplayed({ timeout: 5_000 });
     await browser.execute(() => document.documentElement.classList.remove('dark'));
     await browser.pause(200);
     await browser.saveScreenshot(join(screenshotDir, 'model-settings.png'));
@@ -698,8 +718,10 @@ describe('first-run desktop experience', () => {
     // The real local stdio child exercises settings, Tauri lifecycle commands,
     // and fresh tool discovery without a network service or model credential.
     assert.ok(existsSync(mcpFixturePath), `MCP E2E fixture is missing: ${mcpFixturePath}`);
-    await settingsDialog.$('button=工具服务 MCP').click();
-    assert.equal(await settingsDialog.$('.settings-page-title').getText(), 'MCP 服务');
+    await settingsDialog.$('button=工具与连接').click();
+    await settingsDialog.$('button=MCP 服务').click();
+    assert.equal(await settingsDialog.$('.settings-page-title').getText(), '工具与连接');
+    assert.equal(await settingsDialog.$('.settings-section-nav [aria-current="page"]').getText(), 'MCP 服务');
     await settingsDialog.$('button=添加服务').click();
     const mcpForm = await settingsDialog.$('.add-server-form');
     await mcpForm.$('input[placeholder="服务名称"]').setValue('Desktop E2E MCP');
@@ -815,7 +837,8 @@ describe('first-run desktop experience', () => {
     // This stays entirely local: it verifies the configuration guardrails
     // without entering a key, saving a provider, or issuing a search request.
     await settingsDialog.$('button=联网搜索').click();
-    assert.equal(await settingsDialog.$('.settings-page-title').getText(), '联网搜索');
+    assert.equal(await settingsDialog.$('.settings-page-title').getText(), '工具与连接');
+    assert.equal(await settingsDialog.$('.settings-section-nav [aria-current="page"]').getText(), '联网搜索');
     assert.equal(await settingsDialog.$('button=联网搜索').getAttribute('aria-current'), 'page');
     const hostedEndpoint = await settingsDialog.$('#web-search-trusted-endpoint');
     await hostedEndpoint.waitForDisplayed({ timeout: 5_000 });
@@ -873,15 +896,18 @@ describe('first-run desktop experience', () => {
     }));
     const desktopStatuses = await browser.tauri.execute(({ core }) => core.invoke('get_desktop_trusted_app_statuses'));
     assert.deepEqual(desktopStatuses, [{ id: 'notepad', status: 'available' }]);
+    await settingsDialog.$('button=权限与安全').click();
     await settingsDialog.$('button=电脑操作').click();
-    assert.equal(await settingsDialog.$('.settings-page-title').getText(), '电脑操作');
+    assert.equal(await settingsDialog.$('.settings-page-title').getText(), '权限与安全');
+    assert.equal(await settingsDialog.$('.settings-section-nav [aria-current="page"]').getText(), '电脑操作');
     assert.equal(await settingsDialog.$('button=电脑操作').getAttribute('aria-current'), 'page');
     await settingsDialog.$('//*[contains(text(), "Windows Notepad")]').waitForDisplayed({ timeout: 5_000 });
     assert.match(await settingsDialog.getText(), /可供 AngelBot 使用/);
     await browser.saveScreenshot(join(screenshotDir, 'desktop-control-settings.png'));
 
     await settingsDialog.$('button=文件访问').click();
-    assert.equal(await settingsDialog.$('.settings-page-title').getText(), '文件访问');
+    assert.equal(await settingsDialog.$('.settings-page-title').getText(), '权限与安全');
+    assert.equal(await settingsDialog.$('.settings-section-nav [aria-current="page"]').getText(), '文件访问');
     assert.equal(await settingsDialog.$('button=文件访问').getAttribute('aria-current'), 'page');
     assert.match(await settingsDialog.getText(), /执行权限/);
     await browser.saveScreenshot(join(screenshotDir, 'file-access-settings.png'));
@@ -1128,7 +1154,7 @@ describe('first-run desktop experience', () => {
     if (await returnToFiles.isDisplayed()) {
       await returnToFiles.click();
     } else {
-      await approvedPreview.$('button=关闭').click();
+      await approvedPreview.$('button[aria-label="关闭文件预览"]').click();
     }
     await approvedPreview.waitForExist({ reverse: true, timeout: 5_000 });
     const approvedFileEntry = await browser.$('button[aria-label="打开 approved-by-e2e.txt"]');
@@ -1144,8 +1170,10 @@ describe('first-run desktop experience', () => {
     await browser.$('button[aria-label="设置"]').click();
     const projectSettingsDialog = await browser.$('[role="dialog"][aria-modal="true"]');
     await projectSettingsDialog.waitForDisplayed({ timeout: 5_000 });
+    await projectSettingsDialog.$('button=权限与安全').click();
     await projectSettingsDialog.$('button=项目联网权限').click();
-    assert.equal(await projectSettingsDialog.$('.settings-page-title').getText(), '项目联网权限');
+    assert.equal(await projectSettingsDialog.$('.settings-page-title').getText(), '权限与安全');
+    assert.equal(await projectSettingsDialog.$('.settings-section-nav [aria-current="page"]').getText(), '项目联网权限');
     await projectSettingsDialog.$('//*[contains(text(), "docs.example.test")]').waitForDisplayed({ timeout: 5_000 });
     await projectSettingsDialog.$('button[aria-label="撤销 docs.example.test 的联网授权"]').click();
     await projectSettingsDialog.$('//*[contains(text(), "尚无联网授权")]').waitForDisplayed({ timeout: 5_000 });
@@ -1252,7 +1280,7 @@ describe('first-run desktop experience', () => {
     await navigatePrimary('自动化');
     const automationPage = await browser.$('.automation-page');
     await automationPage.waitForDisplayed({ timeout: 10_000 });
-    await waitForVisible(browser, '//article[contains(@class,"automation-card")][.//h3[text()="每日邮件行动清单"]]', { timeout: 10_000 });
+    await waitForVisible(browser, 'article.automation-card[aria-label="每日邮件行动清单"]', { timeout: 10_000 });
     await browser.saveScreenshot(join(screenshotDir, 'automation-workspace.png'));
     const closeStopWorkbench = await browser.$('[aria-label="关闭工作侧栏"]');
     if (await closeStopWorkbench.isDisplayed()) await closeStopWorkbench.click();
@@ -1280,9 +1308,9 @@ describe('first-run desktop experience', () => {
       timeout: 10_000, interval: 100, timeoutMsg: 'owned stop fixture did not actually start',
     });
     await automationPage.$('button[aria-label="刷新"]').click();
-    const ownedStopCard = await browser.$('//article[contains(@class,"automation-card")][.//h3[text()="停止本次执行检查"]]');
+    const ownedStopCard = await browser.$('article.automation-card[aria-label="停止本次执行检查"]');
     await ownedStopCard.waitForDisplayed({ timeout: 10_000 });
-    await ownedStopCard.$('button=详情').click();
+    await ownedStopCard.$('button[aria-label="停止本次执行检查 任务详情"]').click();
     const stopDetails = await browser.$('.automation-history-dialog[role="dialog"]');
     const stopButton = await stopDetails.$('button=停止本次执行');
     await stopButton.waitForDisplayed({ timeout: 10_000 });
@@ -1396,27 +1424,58 @@ describe('first-run desktop experience', () => {
     await browser.$('.automation-page').waitForDisplayed({ timeout: 10_000 });
     const stoppedTask = await browser.$('article[aria-label="停止本次执行检查"]');
     await stoppedTask.waitForDisplayed();
-    assert.doesNotMatch(await stoppedTask.getText(), /已停止/);
-    await stoppedTask.$('button=详情').click();
+    assert.doesNotMatch(await stoppedTask.$('[aria-label="执行计划"]').getText(), /已停止/);
+    assert.equal(await stoppedTask.$('[aria-label="最近结果"] .automation-status').getText(), '已停止');
+    await stoppedTask.$('button[aria-label="停止本次执行检查 任务详情"]').click();
     const stoppedDetails = await browser.$('.automation-history-dialog[role="dialog"]');
     await browser.waitUntil(async () => (await stoppedDetails.getText()).includes('已停止'), { timeout: 5_000 });
     await browser.saveScreenshot(join(screenshotDir, 'automation-owned-stop.png'));
+    await stoppedDetails.$('button=运行记录').click();
+    const receipt = await browser.tauri.execute(async ({ core }, { id, runId }) =>
+      (await core.invoke('get_automation_runs', { automationId: id })).find(run => run.id === runId),
+    { id: ownedStopDefinition.id, runId: stopArgs.run_id });
+    assert.ok(receipt?.summary?.trim(), 'expected a durable stop receipt for the selected execution');
+    const history = await stoppedDetails.$('[aria-label="回执详情"]');
+    await browser.waitUntil(async () => (await history.getText()).includes(receipt.summary.trim()),
+      { timeout: 5000, timeoutMsg: 'History did not show the stop receipt for this execution' });
+    assert.match(await stoppedDetails.$('[aria-label="选择运行"] [aria-pressed="true"]').getText(), /已停止/);
     await stoppedDetails.$('button=关闭').click();
-    await browser.tauri.execute(async ({ core }) => {
-      await core.invoke('delete_automation', { id: window.__angelbotE2eOwnedStopId });
-      await core.invoke('set_work_directory', { path: window.__angelbotE2ePreviousScriptRoot });
-    });
+    try {
+      const expectedFocus = await browser.execute(row => {
+        const tasks = Array.from(row.parentElement.querySelectorAll(':scope > article.automation-card'));
+        const index = tasks.indexOf(row);
+        const neighbor = tasks[index + 1] ?? tasks[index - 1];
+        return neighbor ? `${neighbor.getAttribute('aria-label')} 任务详情` : '刷新';
+      }, stoppedTask);
+      await stoppedTask.$('button[aria-label="删除 停止本次执行检查"]').click();
+      const deleteDialog = await browser.$('[role="alertdialog"]');
+      await deleteDialog.waitForDisplayed({ timeout: 5_000 });
+      assert.match(await deleteDialog.getText(), /删除 停止本次执行检查？/);
+      await deleteDialog.$('button=删除任务').click();
+      await stoppedTask.waitForExist({ reverse: true, timeout: 5_000 });
+      await browser.waitUntil(() => browser.execute(label =>
+        document.activeElement?.tagName === 'BUTTON' && document.activeElement.getAttribute('aria-label') === label,
+      expectedFocus), { timeout: 5_000, timeoutMsg: `删除任务后焦点应落在「${expectedFocus}」` });
+    } finally {
+      await browser.tauri.execute(({ core }) =>
+        core.invoke('set_work_directory', { path: window.__angelbotE2ePreviousScriptRoot }));
+    }
 
     await navigatePrimary('资料库');
     const libraryPage = await browser.$('.library-page');
     await libraryPage.waitForDisplayed({ timeout: 10_000 });
     assert.equal(await libraryPage.$('h1').getText(), '资料库');
-    const referenceTab = await libraryPage.$('.//button[@role="tab" and normalize-space(.)="参考资料"]');
+    const referenceTab = await libraryPage.$('[role="tab"][aria-label="参考资料"]');
     assert.equal(await referenceTab.getAttribute('aria-selected'), 'true');
-    const memoryTab = await libraryPage.$('.//button[@role="tab" and normalize-space(.)="关于我的记忆"]');
+    const memoryTab = await libraryPage.$('[role="tab"][aria-label="记忆"]');
     await memoryTab.click();
     assert.equal(await memoryTab.getAttribute('aria-selected'), 'true');
-    await libraryPage.$('.memory-page').waitForDisplayed({ timeout: 10_000 });
+    const factsFilter = await libraryPage.$('[aria-label="记忆类型"] button[data-memo="facts"]');
+    await factsFilter.waitForDisplayed({ timeout: 10_000 });
+    assert.equal(await factsFilter.getText(), '关于我');
+    await factsFilter.click();
+    assert.equal(await factsFilter.getAttribute('aria-pressed'), 'true');
+    await libraryPage.$('input[aria-label="搜索关于我"]').waitForDisplayed();
     await browser.saveScreenshot(join(screenshotDir, 'library-memory.png'));
 
     await returnToProjectConversation();
@@ -1458,8 +1517,8 @@ describe('first-run desktop experience', () => {
 
     // The compact workbench covers the conversation until it is dismissed.
     await browser.setWindowSize(1000, 760);
-    const compactBack = await browser.$('.right-panel-back');
-    await compactBack.waitForDisplayed({ timeout: 5_000 });
+    await browser.waitUntil(async () => browser.execute(() =>
+      getComputedStyle(document.querySelector('.right-panel')).position === 'fixed'), { timeout: 5_000 });
     const compactWorkbenchState = await browser.execute(() => {
       const panel = document.querySelector('.right-panel');
       const chat = document.querySelector('.chat-area');
@@ -1479,6 +1538,12 @@ describe('first-run desktop experience', () => {
     assert.equal(compactWorkbenchState.panelWidth, compactWorkbenchState.viewportWidth);
     assert.equal(compactWorkbenchState.panelHeight, compactWorkbenchState.viewportHeight);
     await browser.saveScreenshot(join(screenshotDir, 'compact-workbench.png'));
+    // A full-window workbench can still fit the tree beside the preview.
+    const treeVisible = await browser.$('.workbench-file-browser').isDisplayed();
+    const compactBack = await browser.$(treeVisible
+      ? '.file-preview button[aria-label="关闭文件预览"]' : '.right-panel-back');
+    await compactBack.waitForDisplayed({ timeout: 5_000 });
+    if (treeVisible) assert.equal(await readmeEntry.getAttribute('aria-current'), 'true');
     await compactBack.click();
     await preview.waitForExist({ reverse: true, timeout: 5_000 });
     await readmeEntry.waitForDisplayed({ timeout: 5_000 });
@@ -1557,7 +1622,8 @@ describe('first-run desktop experience', () => {
     await browser.saveScreenshot(join(screenshotDir, 'daily-file-draft.png'));
     assert.ok(fileDraftLayout.messagesHeight >= 120, `file draft must leave reading space: ${JSON.stringify(fileDraftLayout)}`);
     assert.ok(fileDraftLayout.composerBottom <= fileDraftLayout.viewportHeight + 1, `file draft clips Composer: ${JSON.stringify(fileDraftLayout)}`);
-    const removeButtons = await browser.$$('.composer-file-chip button');
+    const removeButtons = await browser.$$('.composer-file-chip .composer-file-remove');
+    assert.equal(removeButtons.length, 4);
     for (let index = removeButtons.length - 1; index >= 1; index--) await removeButtons[index].click();
     await browser.waitUntil(async () => (await browser.$$('.composer-file-chip')).length === 1, { timeout: 5_000 });
     await browser.$('button[title="发送"]').waitForEnabled({ timeout: 5_000 });
@@ -1595,7 +1661,7 @@ describe('first-run desktop experience', () => {
     await returnToDailyConversation();
     const attachedRow = await browser.$('//div[contains(@class,"message-row") and contains(@class,"user")][contains(.,"daily-actions.csv")]');
     await attachedRow.waitForDisplayed({ timeout: 10_000 });
-    await attachedRow.$('button[title="编辑消息"]').click();
+    await attachedRow.$('button[aria-label="编辑"]').click();
     await attachedRow.$('textarea[aria-label="编辑后的消息内容"]').setValue('按优先级重新整理这份附件。');
     await attachedRow.$('button=重新发送').click();
     await waitForVisible(browser, '//*[contains(text(), "已按编辑后的要求重新整理")]', { timeout: 20_000 });
@@ -1739,7 +1805,7 @@ describe('first-run desktop experience', () => {
     await allowImageOnce.click();
     const imageReply = '已看到测试窗口中的两组色块；这是只读观察，没有点击或填写。';
     await waitForVisible(browser, `//*[contains(text(), "${imageReply}")]`, { timeout: 20_000 });
-    await browser.waitUntil(async () => !(await browser.$('button[title="停止运行"]').isExisting()),
+    await browser.waitUntil(async () => !(await browser.$('button[aria-label="停止运行"]').isExisting()),
       { timeout: 10_000, timeoutMsg: 'composed image continuation did not settle' });
     const imageMessages = await readImageJourneyMessages();
     const imageResults = imageMessages.flatMap((message) => message.toolResults ?? [])
@@ -1817,7 +1883,7 @@ describe('first-run desktop experience', () => {
     await waitForOwnedCheckboxState(false, 1, 1);
     const controlTaskReply = '已按两次确认将 A 区复选框勾选并恢复为未选中；控件状态由操作回读确认，未提交其他操作。';
     await waitForVisible(browser, `//*[contains(text(), "${controlTaskReply}")]`, { timeout: 20_000 });
-    await browser.waitUntil(async () => !(await browser.$('button[title="停止运行"]').isExisting()),
+    await browser.waitUntil(async () => !(await browser.$('button[aria-label="停止运行"]').isExisting()),
       { timeout: 10_000, timeoutMsg: 'approved desktop control task did not settle' });
     await waitForOwnedCheckboxState(false, 1, 1);
     const controlTaskMessages = await readImageJourneyMessages();
@@ -1888,7 +1954,7 @@ describe('first-run desktop experience', () => {
     await browser.$('textarea[placeholder="给 AngelBot 发消息…"]').setValue('请说明今天安排，不操作任何文件或应用。');
     await browser.$('button[title="发送"]').click();
     await waitForVisible(browser, '//*[contains(text(), "回复达到模型输出长度限制")]', { timeout: 20_000 });
-    await browser.waitUntil(async () => !(await browser.$('button[title="停止运行"]').isExisting()),
+    await browser.waitUntil(async () => !(await browser.$('button[aria-label="停止运行"]').isExisting()),
       { timeout: 10_000, timeoutMsg: 'truncated reply did not pause' });
     const partial = (await readImageJourneyMessages()).filter((message) => message.role === 'assistant').at(-1);
     assert.ok(partial.content.startsWith('今日安排已整理到这一步。\n\n回复状态：'));

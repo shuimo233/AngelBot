@@ -175,6 +175,49 @@
 .document-approval-page:has(> .document-html-preview) { padding: 0; }
 .document-approval-page > .document-html-preview { min-height: 0; }
 
+.edit-approval-summary,
+.edit-approval-dialog .ui-dialog-header {
+  display: flex;
+  align-items: center;
+  gap: var(--ui-space-3);
+  overflow-wrap: anywhere;
+}
+.edit-approval-summary { flex-wrap: wrap; row-gap: var(--ui-space-1); }
+.edit-approval-entry { white-space: nowrap; }
+.ui-dialog.edit-approval-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ui-space-3);
+  width: min(40rem, 100%);
+  max-height: min(80dvh, 44rem);
+}
+.edit-approval-dialog .ui-dialog-header { justify-content: space-between; }
+.edit-approval-dialog .ui-dialog-title { margin: 0; min-width: 0; max-height: 4.5em; overflow: auto; }
+.edit-approval-changes {
+  overflow: auto;
+  overscroll-behavior: contain;
+  font-size: var(--ui-size-base);
+  line-height: 1.65;
+}
+.edit-approval-changes h4 {
+  margin: 0 0 var(--ui-space-1);
+  color: var(--ui-muted);
+  font-size: var(--ui-size-sm);
+  font-weight: 500;
+}
+.edit-approval-changes pre + h4 { margin-top: var(--ui-space-4); }
+.edit-approval-changes :is(pre, p) {
+  margin: 0;
+  padding: var(--ui-space-2) var(--ui-space-3);
+  border-radius: var(--ui-radius-control);
+  background: var(--ui-subtle);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.edit-approval-changes pre { font: inherit; font-family: var(--ui-font-mono); }
+.edit-approval-changes > :last-child { background: var(--ui-accent-soft); }
+
 .content-block-tool-confirmation-preview > pre {
   max-height: 12rem;
   overflow: auto;
@@ -190,6 +233,7 @@
 }
 
 .content-block-tool-confirmation-preview > pre:focus-visible,
+.edit-approval-changes:focus-visible,
 .document-approval-page:focus-visible {
   outline: 2px solid var(--ui-focus);
   outline-offset: 2px;

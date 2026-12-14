@@ -95,14 +95,21 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE profile (id INTEGER PRIMARY KEY, updated_at INTEGER);
              CREATE TABLE sessions (id TEXT PRIMARY KEY, work_dir TEXT);
-             CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT);
-             CREATE TABLE task_runs (id TEXT PRIMARY KEY, session_id TEXT);
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY, session_id TEXT, role TEXT, parent_id TEXT,
+                 is_provisional INTEGER, metadata TEXT
+             );
+             CREATE INDEX idx_messages_parent ON messages(parent_id);
+             CREATE TABLE task_runs (
+                 id TEXT PRIMARY KEY, session_id TEXT, message_id TEXT, status TEXT, resumable INTEGER
+             );
              CREATE TABLE attention_states (
                  id TEXT PRIMARY KEY,
                  session_id TEXT NOT NULL,
                  goal_ref TEXT NOT NULL,
                  status TEXT NOT NULL,
                  category TEXT DEFAULT 'runtime_failure',
+                 impact TEXT DEFAULT 'recoverable',
                  next_action TEXT DEFAULT 'retry',
                  recovery_ref TEXT,
                  scope_owner_profile_id INTEGER,

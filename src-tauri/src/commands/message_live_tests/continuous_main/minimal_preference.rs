@@ -131,7 +131,7 @@ fn seed_case(state: &AppState, case: &Case) {
 fn minimal_preference_live_fixtures_seed_only_long_term_quotes() {
     for case in CASES {
         let root = tempfile::tempdir().unwrap();
-        let state = preference_test_state(&root.path().join("fixture.db"));
+        let state = open_test_state(&root.path().join("fixture.db"));
         seed_case(&state, case);
     }
 }
@@ -174,7 +174,7 @@ async fn run_case(
     model: &crate::llm::ProviderConfig,
     case: &Case,
 ) -> Value {
-    let state = preference_test_state(&root.join(format!("{}.db", case.id)));
+    let state = open_test_state(&root.join(format!("{}.db", case.id)));
     seed_case(&state, case);
     let view = project_for_task(&state.db.lock().unwrap(), "current", case.question).unwrap();
     let mut config = AgentConfig {

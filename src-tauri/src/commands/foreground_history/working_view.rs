@@ -262,12 +262,12 @@ fn plan_native_bytes(
     session: &str,
     history: &[LlmMessage],
 ) -> Result<Option<usize>, String> {
-    if let Some(bytes) = bounded_json_len(&history, PLAN_NATIVE_BYTES)? {
-        return Ok(Some(bytes));
-    }
-    let Some(total) = bounded_json_len(&history, PLAN_NATIVE_TOTAL_BYTES)? else {
+    let Some(total) = bounded_json_len(history, PLAN_NATIVE_TOTAL_BYTES)? else {
         return Ok(None);
     };
+    if total <= PLAN_NATIVE_BYTES {
+        return Ok(Some(total));
+    }
     let model: Option<String> = conn
         .query_row(
             "SELECT agent_model FROM sessions WHERE id=?1 AND agent_provider='openai'",
@@ -334,13 +334,23 @@ fn bounded_json_len<T: serde::Serialize + ?Sized>(
     value: &T,
     limit: usize,
 ) -> Result<Option<usize>, String> {
-    // Reuse the standard bounded slice writer: no full-history copy, persisted
-    // size index, tokenizer dependency, or allocation proportional to history.
-    let mut storage = vec![0u8; limit];
-    let mut remaining = &mut storage[..limit];
+    // The standard writer's write_all stops on a zero-byte write. Count the
+    // actual encoded bytes (including JSON escapes) without keeping a copy.
+    struct Remaining(usize);
+    impl std::io::Write for Remaining {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let accepted = self.0.min(bytes.len());
+            self.0 -= accepted;
+            Ok(accepted)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut remaining = Remaining(limit);
     match serde_json::to_writer(&mut remaining, value) {
-        Ok(()) => Ok(Some(limit - remaining.len())),
-        Err(_) if remaining.is_empty() => Ok(None),
+        Ok(()) => Ok(Some(limit - remaining.0)),
+        Err(_) if remaining.0 == 0 => Ok(None),
         Err(_) => Err("无法核对历史编码大小；未改写原始会话。".into()),
     }
 }

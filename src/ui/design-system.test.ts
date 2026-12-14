@@ -8,7 +8,11 @@ const productStyles = readFileSync('src/styles/product.css', 'utf8');
 
 function themeColors(selector: string) {
   const block = tokens.match(new RegExp(`${selector}\\s*\\{([^}]+)\\}`))?.[1] ?? '';
-  return Object.fromEntries([...block.matchAll(/(--ui-[\w-]+):\s*(#[a-f\d]{6});/gi)].map((m) => [m[1], m[2]]));
+  const values = Object.fromEntries([...block.matchAll(/(--ui-[\w-]+):\s*(#[a-f\d]{6});/gi)].map((m) => [m[1], m[2]]));
+  for (const [, alias, source] of tokens.matchAll(/(--ui-morning-[\w-]+): var\((--ui-[\w-]+)\)/g)) {
+    values[alias] = values[source];
+  }
+  return values;
 }
 
 function luminance(hex: string) {
@@ -35,11 +39,28 @@ describe('AngelBot visual foundations', () => {
     expect(contrast(c['--ui-focus'], c['--ui-surface'])).toBeGreaterThanOrEqual(3);
   });
 
+  it.each([':root', '\\.dark'])('keeps Morning actions, selection and focus distinguishable in %s', (selector) => {
+    const c = themeColors(selector);
+    for (const [foreground, background] of [
+      ['--ui-morning-action-ink', '--ui-morning-action'],
+      ['--ui-morning-action-ink', '--ui-morning-action-hover'],
+      ['--ui-morning-ink', '--ui-morning-selected'],
+      ['--ui-morning-secondary', '--ui-morning-selected'],
+      ['--ui-morning-ink', '--ui-canvas'],
+      ['--ui-morning-secondary', '--ui-surface'],
+    ]) expect(contrast(c[foreground], c[background]), `${foreground} on ${background}`).toBeGreaterThanOrEqual(4.5);
+    for (const background of ['--ui-canvas', '--ui-surface', '--ui-morning-selected']) {
+      expect(contrast(c['--ui-morning-focus'], c[background]), `Morning focus on ${background}`).toBeGreaterThanOrEqual(3);
+    }
+  });
+
   it('has one theme owner, without global wildcard reskinning', () => {
     for (const styles of [globalStyles, productStyles]) {
       expect(styles).not.toMatch(/--color-(?:bg|surface|accent)\s*:/);
       expect(styles).not.toContain("[class*='card']");
     }
+    expect(tokens).not.toMatch(/\.ui-morning\s*\{/);
+    expect(tokens).toContain('--ui-morning-action: var(--ui-accent)');
     expect(tokens).toContain('--color-accent-fill: var(--ui-accent)');
     expect(tokens).toContain('--color-accent-hover: var(--ui-accent-text-hover)');
   });

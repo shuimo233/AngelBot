@@ -362,16 +362,7 @@ pub(super) async fn verify(
 async fn send(app: &AppHandle, state: &AppState, content: String) -> Message {
     tokio::time::timeout(
         Duration::from_secs(180),
-        send_message_impl(
-            state,
-            Some(app),
-            request(content),
-            None,
-            ForegroundUserTurn::Append,
-            None,
-            None,
-            None,
-        ),
+        send_message_impl(state, Some(app), request(content)),
     )
     .await
     .expect("bounded MCP Main task timed out")

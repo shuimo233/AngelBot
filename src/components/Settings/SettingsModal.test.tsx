@@ -66,23 +66,28 @@ describe('SettingsModal', () => {
 
     expect(screen.getByRole('navigation', { name: '设置分类' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '模型与 API' })).toHaveAttribute('aria-current', 'page');
-    const personality = screen.getByRole('button', { name: '性格' });
-    expect(personality.closest('[role="group"]')).toHaveAccessibleName('常规');
-    expect(personality).not.toHaveAttribute('aria-current');
+    expect(screen.getByRole('button', { name: '常规' })).not.toHaveAttribute('aria-current');
+    expect(screen.getAllByRole('button').map(button => button.textContent)).toEqual([
+      '常规', '外观', '对话', '模型与 API', '记忆与学习', '工具与连接', '权限与安全', '数据管理',
+    ]);
     nav.unmount();
     render(<SettingsModal isOpen initialPage="memory" onClose={vi.fn()} />);
     expect(screen.getByRole('dialog', { name: '设置' })).not.toHaveAttribute('aria-describedby');
     expect(screen.queryByText('此页设置即时生效')).not.toBeInTheDocument();
   });
 
-  it('shares page selection and the current five-group order with compact navigation', async () => {
+  it('preserves all direct destinations in compact navigation with the same page selection', async () => {
     const user = userEvent.setup();
     const onNavigate = vi.fn();
     const { rerender } = render(<SettingsNav activePage="api" onNavigate={onNavigate} />);
     const select = screen.getByRole('combobox', { name: '设置页面' });
     expect(select).toHaveValue('api');
     expect(Array.from(select.querySelectorAll('optgroup')).map(group => group.label)).toEqual([
-      '常规', '模型与连接', '工具与应用', '隐私与权限', '记忆与数据',
+      '工具与连接', '权限与安全',
+    ]);
+    expect(Array.from(select.querySelectorAll('option')).map(option => option.value)).toEqual([
+      'notifications', 'appearance', 'workMode', 'personality', 'api', 'memory', 'webSearch', 'mcp',
+      'channels', 'executionPermission', 'desktopControl', 'fileAccess', 'projectNetwork', 'data',
     ]);
     await user.selectOptions(select, 'appearance');
     expect(onNavigate).toHaveBeenCalledWith('appearance');

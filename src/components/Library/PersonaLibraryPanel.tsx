@@ -1,131 +1,144 @@
-import { useId, useMemo, useRef, useState } from 'react';
-import { useSettingsStore } from '$stores/settings';
-import { appendTavernNotes, getPersonalityCardFields, PERSONA_NOTES_LIMIT, readTavernBook, type TavernBookEntry } from '$lib/tavern-card';
+import { useRef, useState } from 'react';
+import type { Persona } from '$types';
+import { useSettingsStore, type LibraryPersonaEdits } from '$stores/settings';
+import { previewPersonalityCard } from '$lib/commands/settings';
+import { applyTavernCard, getPersonalityCardFields, parseTavernCardFile, personalityCardForModel } from '$lib/tavern-card';
+import { Button, Dialog, TextField } from '../../ui';
+import { PersonaLibraryBook } from './PersonaLibraryBook';
+import './PersonaLibraryPanel.css';
 
-const PAGE_SIZE = 20;
+const trialScenarios = [
+  { label: '日常', question: '今天有点累。还有三件事没做，能帮我理一理吗？' },
+  { label: '讨论', question: '我有两个想法，还没决定往哪个方向走。你会怎么和我讨论？' },
+  { label: '任务', question: '首页原型做完了，搜索还在等接口。周报怎么开头？' },
+] as const;
+const maxTrialLength = 4096;
+const nameOf = (persona: Persona) => persona.name.trim() || 'AngelBot';
+const errorText = (error: unknown) => String(error instanceof Error ? error.message : error);
 
-function WorldbookExcerpt({ entry, notes, canAdd, onAdd }: {
-  entry: TavernBookEntry;
-  notes: string;
-  canAdd: boolean;
-  onAdd: (excerpt: string) => void;
+type Trial = { question: string; pending?: boolean; reply?: string; error?: string };
+
+function PersonaChoice({ profile, equipped, onPreview, onEquip, trial, question, onTry }: {
+  profile: Persona; equipped: boolean; onPreview: () => void; onEquip: () => void;
+  trial?: Trial; question: string; onTry: () => void;
 }) {
-  const sourceRef = useRef<HTMLDivElement>(null);
-  const editButton = useRef<HTMLButtonElement>(null);
-  const selectedBeforeClick = useRef('');
-  const excerptId = useId();
-  const budgetId = useId();
-  const [excerpt, setExcerpt] = useState<string | null>(null);
-  const excerptText = excerpt?.trim() ?? '';
-  const used = notes.trim().length;
-  const remaining = PERSONA_NOTES_LIMIT - used - (used ? 2 : 0) - `${entry.label}：\n`.length;
-
-  const selectedSourceText = () => {
-    const selection = window.getSelection();
-    const source = sourceRef.current;
-    return source?.contains(selection?.anchorNode ?? null) && source?.contains(selection?.focusNode ?? null)
-      ? selection?.toString().trim() ?? '' : '';
-  };
-  const closeExcerpt = () => { setExcerpt(null); editButton.current?.focus(); };
-
-  return <>
-    <div ref={sourceRef} className="library-book-content">{entry.content}</div>
-    {canAdd && <>
-      <button type="button" ref={editButton} aria-expanded={excerpt !== null} aria-controls={excerpt !== null ? excerptId : undefined}
-        onPointerDown={() => { selectedBeforeClick.current = selectedSourceText(); }}
-        onClick={() => {
-          if (excerpt !== null) closeExcerpt();
-          else setExcerpt(selectedBeforeClick.current || selectedSourceText() || entry.content);
-          selectedBeforeClick.current = '';
-        }}>编辑摘录</button>
-      {excerpt !== null && <div className="library-excerpt" id={excerptId}>
-        <label>摘录<textarea rows={4} autoFocus value={excerpt} onChange={event => setExcerpt(event.target.value)} aria-describedby={budgetId} /></label>
-        <p id={budgetId} className="library-catalog-note">{remaining >= excerptText.length
-          ? `加入后还剩 ${remaining - excerptText.length} 字。`
-          : `超出人设补充上限 ${excerptText.length - remaining} 字，请缩短摘录。`}</p>
-        <div className="library-excerpt-actions">
-          <button type="button" disabled={!excerptText || excerptText.length > remaining} onClick={() => { onAdd(excerptText); closeExcerpt(); }}>加入人设草稿</button>
-          <button type="button" onClick={closeExcerpt}>取消摘录</button>
-        </div>
-      </div>}
-    </>}
-  </>;
+  const response = trial?.question === question ? trial : undefined;
+  return <article className="loadout-persona-card" data-equipped={equipped} aria-label={nameOf(profile)}>
+    <header><h3>{nameOf(profile)}</h3>{equipped && <span className="loadout-persona-state">使用中</span>}</header>
+    {response?.reply && <blockquote>{response.reply}</blockquote>}
+    {response?.error && <p role="alert">{response.error}</p>}
+    <footer>
+      <Button size="small" variant="ghost" onClick={onPreview}>预览</Button>
+      <Button size="small" variant="ghost" busy={trial?.pending} disabled={!question} onClick={onTry}
+        title="使用当前模型回答上方的问题">{trial?.pending ? '试答中' : response?.reply ? '重新试答' : '试答'}</Button>
+      {!equipped && <Button size="small" onClick={onEquip}>换用</Button>}
+    </footer>
+  </article>;
 }
 
+function PersonaForm({ profile, onSave, onCancel }: {
+  profile?: Persona; onSave: (edits: LibraryPersonaEdits) => void; onCancel: () => void;
+}) {
+  const [name, setName] = useState(profile ? nameOf(profile) : '');
+  const [role, setRole] = useState(profile ? getPersonalityCardFields(profile).roleBackground : '');
+  const [habits, setHabits] = useState(profile ? getPersonalityCardFields(profile).interactionHabits : '');
+  return <form className="loadout-persona-form" onSubmit={event => {
+    event.preventDefault();
+    if (name.trim()) onSave({ name: name.trim(), roleBackground: role.trim(), interactionHabits: habits.trim() });
+  }}>
+    <label>名字<input required value={name} onChange={event => setName(event.target.value)} /></label>
+    <label>角色底色<textarea rows={2} value={role} onChange={event => setRole(event.target.value)} /></label>
+    <label>相处方式<textarea rows={4} value={habits} onChange={event => setHabits(event.target.value)} /></label>
+    <footer><Button variant="ghost" onClick={onCancel}>取消</Button><Button type="submit" disabled={!name.trim()}>保存</Button></footer>
+  </form>;
+}
+
+type Detail = { id: string; view: 'preview' | 'edit' | 'book' };
+
 export function PersonaLibraryPanel() {
-  const profile = useSettingsStore(state => state.activeProfile);
-  const draftProfile = useSettingsStore(state => state.profile);
-  const updateProfile = useSettingsStore(state => state.updateProfile);
-  const notes = draftProfile.personaNotes ?? '';
-  const notesDirty = notes !== (profile.personaNotes ?? '');
-  const notesStatusId = useId();
-  const canAdd = draftProfile.characterCard?.rawData?.character_book === profile.characterCard?.rawData?.character_book;
-  const displayName = profile.name.trim() || 'AngelBot';
-  const book = useMemo(() => readTavernBook(profile.characterCard), [profile.characterCard]);
-  const [query, setQuery] = useState('');
-  const [page, setPage] = useState(0);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const detailRef = useRef<HTMLElement>(null);
-  const filtered = useMemo(() => {
-    const search = query.trim().toLowerCase();
-    return (book?.entries ?? []).filter(entry => !search || [entry.label, entry.content].some(value => value.toLowerCase().includes(search)));
-  }, [book, query]);
-  const pages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
-  const currentPage = Math.min(page, pages - 1);
-  const visible = filtered.slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE);
-  const selected = visible.find(entry => entry.sourceId === selectedId) ?? visible[0];
-  const manage = () => window.dispatchEvent(new CustomEvent('open-settings', { detail: 'personality' }));
-  const addExcerpt = (entry: TavernBookEntry, content: string) => {
-    updateProfile({ personaNotes: appendTavernNotes(notes, [{ ...entry, content }]) });
+  const active = useSettingsStore(s => s.activeProfile);
+  const alternatives = useSettingsStore(s => s.personaAlternatives);
+  const [detail, setDetail] = useState<Detail>();
+  const [adding, setAdding] = useState(false);
+  const [error, setError] = useState('');
+  const [importing, setImporting] = useState(false);
+  const [question, setQuestion] = useState<string>(trialScenarios[2].question);
+  const [trials, setTrials] = useState(() => new Map<Persona, Trial>());
+  const fileInput = useRef<HTMLInputElement>(null);
+  const cards = [{ id: 'active', profile: active }, ...alternatives];
+  const card = cards.find(entry => entry.id === detail?.id)?.profile;
+  const fields = card && getPersonalityCardFields(card);
+  const close = () => { setDetail(undefined); setAdding(false); setError(''); };
+  const manage = () => { close(); window.dispatchEvent(new CustomEvent('open-settings', { detail: 'personality' })); };
+  const save = (operation: () => void, after: () => void) => {
+    try { operation(); setError(''); after(); } catch (cause) { setError(errorText(cause)); }
   };
-  const { roleBackground, interactionHabits } = getPersonalityCardFields(profile);
-  const habits = interactionHabits.trim();
-  const fields = [
-    ['名字', displayName],
-    ['角色底色', roleBackground.trim() || '未单独设置'],
-    ['相处习惯', habits || '未单独设置'],
-    ...(profile.characterCard ? [['角色性格', profile.characterCard.personality || '未提供']] : []),
-    ['开场风格', profile.greeting || '未单独设置'],
-  ];
-  return <div className="library-persona">
-    <div className="library-section-heading">
-      <h2>人物卡与世界书</h2>
-      <button type="button" className="library-primary-action" onClick={manage}>管理人物卡与人设</button>
+  const equip = (id: string) => save(() => useSettingsStore.getState().equipLibraryPersona(id), close);
+  const tryReply = async (profile: Persona) => {
+    const asked = question.trim();
+    if (!asked || trials.get(profile)?.pending) return;
+    const update = (trial: Omit<Trial, 'question'>) => setTrials(previous => new Map(previous).set(profile, { question: asked, ...trial }));
+    update({ pending: true });
+    try {
+      const { reply } = await previewPersonalityCard({ currentCard: personalityCardForModel(profile), message: asked });
+      update({ reply });
+    } catch (cause) { update({ error: errorText(cause) }); }
+  };
+  const importFile = async (file: File) => {
+    setImporting(true); setError('');
+    try {
+      const imported = applyTavernCard(await parseTavernCardFile(file));
+      useSettingsStore.getState().addLibraryPersona(imported);
+    } catch (cause) { setError(errorText(cause)); }
+    finally { setImporting(false); }
+  };
+  return <section className="loadout-personas" aria-label="性格设置">
+    <header className="library-section-heading">
+      <h2>回应方式</h2><div className="loadout-persona-tools">
+        <Button size="small" variant="ghost" busy={importing} onClick={() => fileInput.current?.click()}>导入人物卡</Button>
+        <input ref={fileInput} type="file" hidden accept=".json,.png" aria-label="导入人物卡文件" onChange={event => {
+          const file = event.target.files?.[0]; event.target.value = ''; if (file) void importFile(file);
+        }} />
+        <Button size="small" onClick={() => { setError(''); setAdding(true); }}>添加性格</Button>
+      </div>
+    </header>
+    <div className="loadout-persona-trial">
+      <TextField multiline label="同题试答" wrapperClassName="loadout-persona-question" rows={2}
+        value={question} maxLength={maxTrialLength} onChange={event => setQuestion(event.target.value)} />
+      <div className="loadout-persona-scenarios" role="group" aria-label="示例问题">
+        {trialScenarios.map(({ label, question: example }) => <Button key={label} size="small" variant="ghost"
+          aria-pressed={question === example} onClick={() => setQuestion(example)}>{label}</Button>)}
+      </div>
     </div>
-    <h3 className="library-persona-name">{displayName}</h3>
-    <p className="library-catalog-note">{profile.characterCard ? '已导入人物卡' : '日常人设 · 未导入人物卡'} · {habits.slice(0, 240) || '未单独设置相处习惯'}{habits.length > 240 && '…'}</p>
-    <details className="library-persona-overview">
-      <summary>人物卡详情</summary>
-      <dl className="library-persona-facts">{fields.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value.slice(0, 1200)}{value.length > 1200 && '…（完整设定见性格设置）'}</dd></div>)}</dl>
-    </details>
-    <section className="library-book" aria-label="随卡世界书">
-      <div className="library-section-heading"><h3>人设补充</h3>{notesDirty && <button type="button" onClick={manage}>前往性格设置保存</button>}</div>
-      <textarea className="library-persona-notes" rows={4} aria-label="人设补充草稿" aria-describedby={notesStatusId}
-        placeholder="添加角色背景、喜好或相处细节" value={notes} maxLength={PERSONA_NOTES_LIMIT}
-        onChange={event => updateProfile({ personaNotes: event.target.value })} />
-      <p id={notesStatusId} className="library-catalog-note" role="status">{notesDirty ? '未保存' : '当前生效'} · 剩余 {Math.max(0, PERSONA_NOTES_LIMIT - notes.length)} 字</p>
-      <h3>随卡世界书原文</h3>
-      {book ? <>
-        <p className="library-catalog-note">{canAdd ? '可摘录条目中的文字，保存为对话背景。' : '人物卡有未保存的更换，请先在性格设置中保存或放弃。'}</p>
-        <p className="library-catalog-note"><strong>{book.name}</strong><span>原卡 {book.totalEntries} 条 · 可预览 {book.entries.length} 条 · 另 {book.omittedEntries} 条仅随原卡保留</span></p>
-        {book.entries.length > 0 ? <>
-          <div className="library-catalog-toolbar"><input type="search" aria-label="搜索世界书条目" placeholder="搜索标题或内容…" value={query} onChange={event => { setQuery(event.target.value); setPage(0); setSelectedId(null); }} /><span className="library-catalog-count">{filtered.length} 条匹配</span></div>
-          {selected ? <div className="library-book-browser">
-            <div className="library-book-list" aria-label="世界书条目列表">{visible.map(entry => <button type="button" key={entry.sourceId} className="library-book-entry" aria-pressed={entry.sourceId === selected.sourceId} onClick={event => {
-              setSelectedId(entry.sourceId);
-              const detail = detailRef.current;
-              const list = event.currentTarget.parentElement?.getBoundingClientRect();
-              if (detail && list && list.width > 0 && detail.getBoundingClientRect().top >= list.bottom) { detail.scrollIntoView({ block: 'start' }); detail.focus({ preventScroll: true }); }
-            }}><strong>{entry.label}</strong><span>{entry.content.slice(0, 80)}</span></button>)}</div>
-            <article ref={detailRef} tabIndex={-1} className="library-book-detail" aria-label="世界书条目详情">
-              <h4>{selected.label}</h4>
-              <WorldbookExcerpt key={`${selected.sourceId}:${selected.content}`} entry={selected} notes={notes} canAdd={canAdd} onAdd={excerpt => addExcerpt(selected, excerpt)} />
-              <p className="library-catalog-note">{book.name} · {selected.sourceId}</p>
-            </article>
-          </div> : <p className="library-empty-skills">没有匹配条目，试试其他关键词。</p>}
-          {pages > 1 && <div className="library-book-pagination"><button type="button" disabled={currentPage === 0} onClick={() => { setPage(currentPage - 1); setSelectedId(null); }}>上一页</button><span>第 {currentPage + 1} / {pages} 页，每页最多 {PAGE_SIZE} 条</span><button type="button" disabled={currentPage + 1 >= pages} onClick={() => { setPage(currentPage + 1); setSelectedId(null); }}>下一页</button></div>}
-        </> : <p className="library-empty-skills">没有当前版本可读取的条目；原始数据仍随卡保留。</p>}
-      </> : <p className="library-empty-skills">暂无随卡世界书，可导入含世界书的人物卡。</p>}
-    </section>
-  </div>;
+    {error && !adding && !detail && <p role="alert">{error}</p>}
+    <div className="loadout-persona-grid">{cards.map(({ id, profile }) => <PersonaChoice key={id} profile={profile}
+      equipped={id === 'active'} trial={trials.get(profile)} question={question.trim()} onTry={() => void tryReply(profile)}
+      onPreview={() => { setError(''); setDetail({ id, view: 'preview' }); }} onEquip={() => equip(id)} />)}</div>
+    {(adding || (detail && card)) && <Dialog open title={adding ? '添加性格' : (detail?.view === 'edit' ? '编辑 · ' : detail?.view === 'book' ? '人设补充 · ' : '预览 · ') + nameOf(card!)}
+      onClose={close} initialFocusSelector={adding || detail?.view === 'edit' ? 'input' : undefined} className="loadout-persona-dialog">
+      {adding || detail?.view === 'edit'
+        ? <PersonaForm profile={adding ? undefined : card} onCancel={close} onSave={edits => save(() => {
+          const store = useSettingsStore.getState();
+          if (adding) store.addLibraryPersona({ name: edits.name, bio: edits.roleBackground, interactionHabits: edits.interactionHabits });
+          else store.saveLibraryPersona(detail!.id, edits);
+        }, close)} />
+        : detail?.view === 'book' ? <PersonaLibraryBook onManage={manage} /> : <>
+          <p className="loadout-persona-origin">{card?.characterCard ? '导入人物卡' : '本机人设'}{detail?.id === 'active' ? ' · 使用中' : ' · 备选'}</p>
+          <dl className="library-persona-facts">{[
+            ['角色底色', fields?.roleBackground], ['相处习惯', fields?.interactionHabits],
+            ['角色性格', card?.characterCard?.personality], ['开场风格', card?.greeting],
+            ['对话示例', fields?.dialogueExamples], ['人设补充', card?.personaNotes],
+          ].filter(([, value]) => value?.trim()).map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
+          <div className="loadout-persona-tools">
+            <Button size="small" onClick={() => setDetail({ ...detail!, view: 'edit' })}>编辑设定</Button>
+            {detail?.id === 'active'
+              ? <><Button size="small" variant="ghost" onClick={() => setDetail({ ...detail, view: 'book' })}>人设补充与世界书</Button>
+                <Button size="small" variant="ghost" onClick={manage}>性格设置</Button></>
+              : <Button size="small" onClick={() => equip(detail!.id)}>换用</Button>}
+          </div>
+        </>}
+      {error && <p role="alert">{error}</p>}
+      {!adding && detail?.view !== 'edit' && <footer><Button variant="ghost" onClick={close}>关闭</Button></footer>}
+    </Dialog>}
+  </section>;
 }

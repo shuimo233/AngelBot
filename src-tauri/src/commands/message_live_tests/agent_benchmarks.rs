@@ -1436,7 +1436,7 @@ impl ToolHandler for DailyWriteOnce {
                 "The one write was already dispatched; do not retry",
             );
         }
-        crate::agent::handlers::WriteFileHandler.execute(args, root)
+        crate::agent::handlers::WriteFileHandler::default().execute(args, root)
     }
 }
 

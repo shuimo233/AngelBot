@@ -1,0 +1,40 @@
+.memory-settings .personality-learning-topics {
+  border-block-start: 0;
+  padding-block-start: 0;
+}
+
+.memory-topic-input {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--ui-space-2);
+  align-items: center;
+}
+
+.memory-settings .tag {
+  max-width: 100%;
+}
+.memory-settings .tag .tag-text { flex-shrink: 1; }
+.memory-settings .tag button { min-width: 20px; min-height: 22px; justify-content: center; }
+
+.ui-dialog.memory-learning-records {
+  width: min(620px, 100%);
+  --settings-font-caption: var(--ui-size-sm);
+  --settings-font-ui: var(--ui-size-base);
+  --settings-font-body: var(--ui-size-base);
+  container-type: inline-size;
+}
+
+.memory-learning-records .ui-dialog-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-block-end: var(--ui-space-3);
+}
+
+.memory-learning-records .ui-dialog-title { margin: 0; }
+.memory-learning-records .evolution-summary { margin-block-start: var(--ui-space-4); }
+.memory-learning-records .evolution-proposals {
+  background: transparent;
+  border: 0;
+  padding: 0;
+}

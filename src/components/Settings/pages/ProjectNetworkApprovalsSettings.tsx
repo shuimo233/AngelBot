@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { Button } from '../../../ui';
 import {
   getProjectNetworkApprovals,
   revokeProjectNetworkApproval,
@@ -143,8 +144,9 @@ export function ProjectNetworkApprovalsSettings() {
                     </div>
                   </dl>
                 </div>
-                <button
-                  type="button"
+                <Button
+                  variant="danger"
+                  size="small"
                   className="project-network-approval-revoke"
                   disabled={revokingRef !== null}
                   onClick={() => { void revoke(approval); }}
@@ -152,7 +154,7 @@ export function ProjectNetworkApprovalsSettings() {
                   aria-describedby={revokeNoticeId}
                 >
                   {revokingRef === approval.approvalRef ? '正在撤销…' : '撤销授权'}
-                </button>
+                </Button>
               </article>
             );
           })}

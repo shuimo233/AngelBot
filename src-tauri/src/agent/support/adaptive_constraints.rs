@@ -32,7 +32,12 @@ const RECURRING_PREFERENCE_MARKERS: &[&str] = &[
 // Delayed reviews and imported history must not make an old statement look
 // newer than a correction. Derive order from existing original evidence,
 // including for records written before this rule; never rewrite the archive.
-const PREFERENCE_SOURCES: &str = "WITH preference_sources AS (
+const PREFERENCE_SOURCES: &str = "WITH effective_preferences AS (
+    SELECT id,scope,session_id,constraint_key,COALESCE(user_value,constraint_value) AS constraint_value,
+           CASE WHEN user_value IS NOT NULL THEN 'explicit_user_preference' ELSE source END AS source,
+           confidence,evidence_count,status,updated_at,expires_at,user_value
+    FROM adaptive_constraints
+), preference_sources AS (
     SELECT e.constraint_key, m.created_at, m.rowid AS source_order,
       ROW_NUMBER() OVER (PARTITION BY e.constraint_key ORDER BY m.created_at DESC,m.rowid DESC) AS rank
     FROM adaptive_constraint_evidence e JOIN messages m
@@ -100,18 +105,54 @@ pub(crate) fn render_preference_timeline(mut evidence: Vec<PreferenceEvidence<'_
         .collect()
 }
 
-pub(crate) fn render_opening_preference_timeline(records: &[AdaptiveConstraint]) -> String {
-    let evidence = records
+/// The projection is a bounded candidate pool, not a list of instructions.
+/// Choose evidence before spending the opening budget. Guesses and weak
+/// character matches remain available for explicit inspection.
+pub(crate) fn render_opening_preference_timeline(
+    records: &[AdaptiveConstraint],
+    query: &str,
+) -> String {
+    if records.is_empty() || query.trim().is_empty() {
+        return String::new();
+    }
+    let matcher = crate::fts::MemoryQuery::new(query);
+    let mut matches = Vec::new();
+    let mut defaults = Vec::new();
+    for record in records.iter().filter(|r| r.explicit) {
+        let text = record.value.trim().to_lowercase();
+        let body = after_recurring_marker(&text).unwrap_or(&text);
+        if matcher.direct_score(body).is_some() {
+            matches.push(record);
+        } else if [
+            "叫我",
+            "称呼我",
+            "回复先",
+            "回答先",
+            "每个回答",
+            "每条回复",
+            "所有回答",
+            "所有回复",
+            "call me ",
+            "every answer ",
+            "every reply ",
+        ]
         .iter()
+        .any(|prefix| body.starts_with(prefix))
+        {
+            // Unqualified address and reply defaults still work on greetings.
+            defaults.push(record);
+        }
+    }
+    let evidence = matches
+        .into_iter()
+        .chain(defaults)
         .take(3)
         .map(|record| {
             let source_position = record.source_created_at.zip(record.source_order);
             let status = if source_position.is_some() {
                 "用户明确表达"
-            } else if record.explicit {
-                "已保存的显式偏好，未核实原话"
             } else {
-                "可作为回应参考"
+                "已保存的显式偏好，未核实原话"
             };
             PreferenceEvidence {
                 reference: None,
@@ -174,7 +215,7 @@ fn preference_lookup_sql() -> String {
     format!("{PREFERENCE_SOURCES}
          SELECT c.id, c.constraint_value, c.source='explicit_user_preference' OR (c.evidence_count >= ?1 AND c.confidence >= ?2),
            COALESCE(s.created_at,c.updated_at),c.source='explicit_user_preference',s.created_at,s.source_order
-         FROM adaptive_constraints c LEFT JOIN preference_sources s ON s.constraint_key=c.constraint_key AND s.rank=1
+         FROM effective_preferences c LEFT JOIN preference_sources s ON s.constraint_key=c.constraint_key AND s.rank=1 AND c.user_value IS NULL
          WHERE c.scope='global' AND c.status='active' AND c.constraint_key LIKE 'interaction_preference:%'
            AND c.constraint_value != '' AND (c.expires_at IS NULL OR c.expires_at > ?3)
            AND (?5=1 OR c.source='explicit_user_preference')
@@ -381,7 +422,7 @@ pub(crate) fn dismiss_learned_preference(conn: &Connection, id: &str) -> Result<
         .map_err(|e| e.to_string())?;
     let key = key.ok_or("这条习惯记录已不存在")?;
     tx.execute(
-        "UPDATE adaptive_constraints SET status='disabled', constraint_value='',
+        "UPDATE adaptive_constraints SET status='disabled', constraint_value='', user_value=NULL,
          confidence=0, evidence_count=1, source='user_dismissed', expires_at=NULL, updated_at=?2 WHERE id=?1",
         params![id, Utc::now().timestamp()],
     ).map_err(|e| e.to_string())?;
@@ -446,7 +487,7 @@ pub(crate) fn record_preferences(
                status = 'active',
                updated_at = CASE WHEN adaptive_constraints.source='explicit_user_preference' THEN adaptive_constraints.updated_at ELSE excluded.updated_at END,
                expires_at = CASE WHEN adaptive_constraints.source='explicit_user_preference' THEN NULL ELSE excluded.expires_at END
-             WHERE adaptive_constraints.status != 'disabled'",
+             WHERE adaptive_constraints.status != 'disabled' AND adaptive_constraints.user_value IS NULL",
                 params![
                     uuid::Uuid::new_v4().to_string(),
                     key,
@@ -612,7 +653,7 @@ pub(crate) fn project_for_session(
            CASE WHEN c.scope='global' AND c.source='explicit_user_preference' THEN s.created_at END,
            CASE WHEN c.scope='global' AND c.source='explicit_user_preference' THEN s.source_order END,
            COUNT(*) OVER ()
-         FROM adaptive_constraints c LEFT JOIN preference_sources s ON s.constraint_key=c.constraint_key AND s.rank=1
+         FROM effective_preferences c LEFT JOIN preference_sources s ON s.constraint_key=c.constraint_key AND s.rank=1 AND c.user_value IS NULL
          WHERE c.status = 'active'
            AND (c.source='explicit_user_preference' OR (c.evidence_count >= ?1 AND c.confidence >= ?2))
            AND (c.expires_at IS NULL OR c.expires_at > ?3)
@@ -765,13 +806,33 @@ pub(crate) fn has_preference_revision_cue(text: &str) -> bool {
         .any(|p| text.contains(p))
 }
 
-fn is_temporary_preference(text: &str) -> bool {
+pub(crate) fn is_temporary_preference(text: &str) -> bool {
     let text = text.to_ascii_lowercase().replace("今天我", "今天");
-    let today = text
-        .trim_start()
+    let statement = text
+        .trim()
+        .trim_end_matches(['。', '！', '.', '!'])
+        .trim_end();
+    // Only a bare reaction lacks its referent. Keep specific dislikes and
+    // conditional preferences even when they mention jokes or wording.
+    let reaction = statement
+        .strip_prefix("我不喜欢")
+        .or_else(|| statement.strip_prefix("我喜欢"));
+    if reaction.is_some_and(|target| {
+        matches!(
+            target.strip_prefix('你').unwrap_or(target),
+            "这个说法" | "这个玩笑" | "这么说"
+        )
+    }) {
+        return true;
+    }
+    let today = statement
         .strip_prefix("我今天")
-        .or_else(|| text.trim_start().strip_prefix("今天"));
-    if today.is_some_and(|rest| rest.starts_with(['写', '说', '讲'])) {
+        .or_else(|| statement.strip_prefix("今天"));
+    if today.is_some_and(|rest| {
+        rest.starts_with(['写', '说', '讲'])
+            || rest.starts_with("累了")
+            || rest.starts_with("有点累")
+    }) {
         return true;
     }
     [
@@ -880,9 +941,9 @@ fn supports_preference_scope(original: &str, quote: &str, candidate: &str) -> bo
         ) {
             return true;
         }
-        // A comma can introduce a new timeframe. Keep the entire new clause,
-        // including its own commas, and never cut away a preceding condition.
-        temporary
+        // A bare reaction before a comma can introduce a new timeframe
+        // without making the whole message temporary. Keep earlier conditions.
+        (temporary || !before.contains(comma))
             && recurring.iter().any(|marker| lowered.starts_with(marker))
             && is_temporary_preference(before.rsplit(comma).next().unwrap_or_default())
     })
@@ -909,6 +970,34 @@ mod temporary_lifecycle_tests {
                 !supports_preference_scope(source, shortened, shortened),
                 "{source} → {shortened}"
             );
+        }
+    }
+
+    #[test]
+    fn bare_reactions_do_not_override_contextual_preferences() {
+        let standing = "以后聊工作失误时，别拿我开玩笑";
+        for local in [
+            "我不喜欢你这个说法",
+            "我喜欢这个玩笑",
+            "今天累了说短点",
+            "我今天有点累",
+        ] {
+            assert!(!supports_preference_scope(local, local, local));
+            let mixed = format!("{local}，{standing}。");
+            assert!(supports_preference_scope(&mixed, standing, standing));
+            let clipped = "别拿我开玩笑";
+            assert!(!supports_preference_scope(&mixed, clipped, clipped));
+        }
+        let conditional = "聊工作时，我不喜欢你这个说法，以后别拿我开玩笑";
+        let clipped = "以后别拿我开玩笑";
+        assert!(!supports_preference_scope(conditional, clipped, clipped));
+        for stable in [
+            "我不喜欢拿别人的失误开玩笑",
+            "从今天起，解释术语时说短点",
+            "我累了的时候，回答简短一点",
+            "以后聊工作时别再默认我讨厌玩笑了",
+        ] {
+            assert!(supports_preference_scope(stable, stable, stable));
         }
     }
 
@@ -1061,7 +1150,7 @@ pub(crate) fn record_explicit_preference(
     let changed=conn.execute("INSERT INTO adaptive_constraints(id,scope,session_id,constraint_key,constraint_value,confidence,evidence_count,source,status,created_at,updated_at,expires_at)
         VALUES(?1,'global',NULL,?2,?3,1,1,'explicit_user_preference','active',?4,?4,NULL)
         ON CONFLICT DO UPDATE SET constraint_value=excluded.constraint_value,confidence=1,source=excluded.source,status='active',updated_at=excluded.updated_at,expires_at=NULL
-        WHERE adaptive_constraints.status!='disabled'",params![uuid::Uuid::new_v4().to_string(),key,value,now]).map_err(|e|e.to_string())?;
+        WHERE adaptive_constraints.status!='disabled' AND adaptive_constraints.user_value IS NULL",params![uuid::Uuid::new_v4().to_string(),key,value,now]).map_err(|e|e.to_string())?;
     if changed == 0 {
         return Ok(false);
     };

@@ -66,6 +66,20 @@ struct Install {
     journal: PathBuf,
 }
 
+enum PendingUpdate {
+    Package,
+    Unverified(&'static str),
+}
+
+impl PendingUpdate {
+    fn notice(&self) -> &'static str {
+        match self {
+            Self::Package => "MAA 有待安装的更新，本次未派发队列。请在 MAA 中完成更新并退出，下次运行将使用新版。",
+            Self::Unverified(reason) => reason,
+        }
+    }
+}
+
 impl Install {
     fn open(executable: &str) -> Result<Self, String> {
         let exe = fs::canonicalize(executable).map_err(|_| "找不到 MAA 程序")?;
@@ -99,6 +113,32 @@ impl Install {
         let bytes = read_bounded(&self.config)?;
         let config = serde_json::from_slice(&bytes).map_err(|_| "MAA 配置不是有效 JSON")?;
         Ok((bytes, config))
+    }
+
+    fn pending_update(&self, config: &Value) -> Option<PendingUpdate> {
+        // PendingUpdateApplier in MAA checks these two fields and File.Exists
+        // before the GUI can poll for tasks. Relative packages use MAA's cwd.
+        let update = &config["Update"];
+        update["Name"].as_str().filter(|tag| !tag.is_empty())?;
+        let package = Path::new(update["UpdatePackage"].as_str().filter(|p| !p.is_empty())?);
+        #[cfg(windows)]
+        if let Some(std::path::Component::Prefix(prefix)) = package.components().next() {
+            use std::path::Prefix;
+            if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+                || !package.is_absolute()
+            {
+                return Some(PendingUpdate::Unverified(
+                    "MAA 已登记更新包，但无法在本机核实路径。本次未派发队列，请打开 MAA 检查更新。",
+                ));
+            }
+        }
+        match fs::metadata(self.root.join(package)) {
+            Ok(info) => info.is_file().then_some(PendingUpdate::Package),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => Some(PendingUpdate::Unverified(
+                "无法检查 MAA 登记的更新包，本次未派发队列。请在 MAA 中检查更新。",
+            )),
+        }
     }
 }
 
@@ -146,6 +186,26 @@ fn remote_mut<'a>(
         .ok_or_else(|| "MAA 配置已改变，保留恢复记录以供检查".into())
 }
 
+fn selected_tasks<'a>(config: &'a Value, profile: &str) -> Result<Vec<&'a Value>, String> {
+    Ok(config["Configurations"][profile]["TaskQueue"]
+        .as_array()
+        .ok_or("MAA 当前任务队列格式不受支持")?
+        .iter()
+        .filter(|task| task["IsEnable"].as_bool() == Some(true))
+        .collect())
+}
+
+fn recheck_run_config(saved: &Value, current: &Value) -> Result<(), String> {
+    validate_config(current)?;
+    let profile = profile_name(saved)?;
+    if profile_name(current)? != profile
+        || selected_tasks(saved, profile)? != selected_tasks(current, profile)?
+    {
+        return Err("MAA 启动后改动了当前配置或已勾选任务，请核对队列。本次未派发。".into());
+    }
+    Ok(())
+}
+
 fn validate_config(config: &Value) -> Result<(), String> {
     let profile = profile_name(config)?;
     let gui = &config["Configurations"][profile]["Gui"];
@@ -153,11 +213,18 @@ fn validate_config(config: &Value) -> Result<(), String> {
     if gui["StartUpSettings"]["RunDirectly"].as_bool() != Some(false) {
         return Err("请先关闭 MAA 的启动后直接运行，避免重复执行；AngelBot 不会修改该设置".into());
     }
-    if ["StartEmulator", "RestartEmulatorWhenAdbFailed"]
-        .iter()
-        .any(|key| gui["StartUpSettings"][*key].as_bool() == Some(true))
+    if [
+        "StartEmulator",
+        "RestartEmulatorWhenAdbFailed",
+        "StartPcClient",
+        "RestartPcClientWhenConnectFailed",
+    ]
+    .iter()
+    .any(|key| gui["StartUpSettings"][*key].as_bool() == Some(true))
     {
-        return Err("请关闭 MAA 的自动启动/连接失败重启模拟器，由本次流程明确控制启动；AngelBot 不会修改该设置".into());
+        return Err(
+            "请关闭 MAA 的自动启动或连接失败重启模拟器、PC 客户端设置，由本次流程控制启动".into(),
+        );
     }
     if config["Gui"]["MinimizeToTray"].as_bool() == Some(true) {
         return Err("请先关闭 MAA 的关闭时最小化到托盘，让本次运行能够正常退出".into());
@@ -172,15 +239,7 @@ fn validate_config(config: &Value) -> Result<(), String> {
     {
         return Err("请先关闭 MAA 原生定时，避免与 AngelBot 的按需执行冲突".into());
     }
-    if !config["Configurations"][profile]["TaskQueue"].is_array() {
-        return Err("MAA 当前任务队列格式不受支持".into());
-    }
-    if !config["Configurations"][profile]["TaskQueue"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|task| task["IsEnable"].as_bool() == Some(true))
-    {
+    if selected_tasks(config, profile)?.is_empty() {
         return Err("MAA 当前没有勾选任务，请先在 MAA 中选择日常任务".into());
     }
     Ok(())
@@ -333,6 +392,8 @@ fn restore_remote(install: &Install) -> Result<(), String> {
 
 #[derive(Default)]
 struct QueueEvidence {
+    update_handoff: bool,
+    update_applied: bool,
     ready: bool,
     delivered: bool,
     reported: bool,
@@ -527,9 +588,8 @@ impl QueueEvidence {
         owned_started: bool,
     ) -> MaaRunResult {
         let mut outcome = result(
-            // A started interactive MAA can have user-triggered work which
-            // has not flushed to logs. Absence of callbacks proves no safety.
-            if self.delivered || self.is_uncertain() || (cancellation_observed && owned_started) {
+            // A started MAA can have work that has not flushed to its logs.
+            if self.delivered || self.is_uncertain() || owned_started {
                 "attention_required"
             } else if cancellation_observed {
                 "cancelled"
@@ -594,6 +654,17 @@ impl LogParser {
             };
             let line = String::from_utf8_lossy(&self.pending[..end]);
             if gui {
+                if line.contains("[Bootstrapper]") {
+                    if line.contains("Pending update package handed off to external updater, exiting current process") {
+                        evidence.update_handoff = true;
+                        evidence.update_applied = false;
+                        evidence.ready = false;
+                    } else if (evidence.update_handoff && line.contains("Delegated pending update completed successfully"))
+                        || line.contains("Pending update package applied, restarting application") {
+                        evidence.update_applied = true;
+                        evidence.ready = false;
+                    }
+                }
                 if line.contains("[RunningState]") && line.contains("Init: false to true") {
                     evidence.ready = true;
                 }
@@ -665,12 +736,6 @@ fn json_end(bytes: &[u8]) -> Option<usize> {
     None
 }
 
-#[cfg(not(windows))]
-pub fn run_once(_: &str, _: bool, _: &str, _: Duration, _: &dyn Fn() -> bool) -> MaaRunResult {
-    result("failed", "MAA 按需执行目前只支持 Windows")
-}
-
-#[cfg(windows)]
 pub fn run_once(
     executable: &str,
     launch_emulator: bool,
@@ -678,11 +743,38 @@ pub fn run_once(
     timeout: Duration,
     cancelled: &dyn Fn() -> bool,
 ) -> MaaRunResult {
+    run_once_with_update(executable, launch_emulator, run_id, timeout, None, &|_| {
+        cancelled()
+    })
+}
+
+#[cfg(not(windows))]
+pub fn run_once_with_update(
+    _: &str,
+    _: bool,
+    _: &str,
+    _: Duration,
+    _: Option<Duration>,
+    _: &dyn Fn(bool) -> bool,
+) -> MaaRunResult {
+    result("failed", "MAA 按需执行目前只支持 Windows")
+}
+
+#[cfg(windows)]
+pub fn run_once_with_update(
+    executable: &str,
+    launch_emulator: bool,
+    run_id: &str,
+    timeout: Duration,
+    update_window: Option<Duration>,
+    cancelled: &dyn Fn(bool) -> bool,
+) -> MaaRunResult {
     native::run(
         executable,
         launch_emulator,
         run_id,
         timeout,
+        update_window,
         cancelled,
         false,
     )
@@ -696,21 +788,27 @@ pub fn cleanup_install(executable: &str) -> Result<(), String> {
     if !pending.try_exists().map_err(|_| "无法检查 MAA 恢复记录")? {
         return Ok(());
     }
+    #[cfg(windows)]
+    native::update_idle(Path::new(executable))?;
     let install = Install::open(executable)?;
     #[cfg(windows)]
     {
         let _lock = native::InstallationLock::acquire(&install.exe)?;
+        native::update_idle(&install.exe)?;
         if native::app_running(&install.exe)? {
             return Err("MAA 仍在运行，不会改写其配置或关闭用户实例".into());
         }
+        restore_remote(&install)
     }
+    #[cfg(not(windows))]
     restore_remote(&install)
 }
 
 #[cfg(windows)]
 mod native {
     use super::*;
-    use crate::child_process_tree::ProcessTree;
+    mod update;
+    use crate::child_process_tree::{ProcessTree, ProcessTreeSpawnError};
     use sha2::{Digest, Sha256};
     use std::io;
     use std::net::{TcpListener, TcpStream};
@@ -761,6 +859,7 @@ mod native {
     fn matching_pids(exe: &Path) -> Result<Vec<u32>, String> {
         let mut matching = Vec::new();
         let mut pids = vec![0u32; 16384];
+        let mut buffer = vec![0u16; 32768];
         let mut needed = 0;
         let size = (pids.len() * std::mem::size_of::<u32>()) as u32;
         if unsafe { K32EnumProcesses(pids.as_mut_ptr(), size, &mut needed) } == 0 || needed >= size
@@ -777,7 +876,6 @@ mod native {
                 continue;
             }
             let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
-            let mut buffer = vec![0u16; 32768];
             let mut length = buffer.len() as u32;
             if unsafe {
                 QueryFullProcessImageNameW(
@@ -791,15 +889,18 @@ mod native {
                 continue;
             }
             let path = PathBuf::from(String::from_utf16_lossy(&buffer[..length as usize]));
-            let same = fs::canonicalize(&path).ok().as_ref() == Some(&exe.to_path_buf());
+            let same_name = exe.file_name().zip(path.file_name()).is_some_and(|(a, b)| {
+                a.to_string_lossy()
+                    .eq_ignore_ascii_case(&b.to_string_lossy())
+            });
+            if !same_name {
+                continue;
+            }
             // MAA's GUI single-instance gate is shared across installations.
-            let maa = exe
+            let global_gui = exe
                 .file_name()
-                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("MAA.exe"))
-                && path
-                    .file_name()
-                    .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("MAA.exe"));
-            if same || maa {
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("MAA.exe"));
+            if global_gui || fs::canonicalize(&path).ok().as_deref() == Some(exe) {
                 matching.push(pid);
             }
         }
@@ -808,6 +909,21 @@ mod native {
 
     pub(super) fn app_running(exe: &Path) -> Result<bool, String> {
         Ok(!matching_pids(exe)?.is_empty())
+    }
+
+    /// MAA may temporarily replace its GUI executable while the updater is alive.
+    pub(super) fn update_idle(exe: &Path) -> Result<(), String> {
+        let root = exe.parent().ok_or("MAA 路径无效")?;
+        let path = root.join("MAA.Updater.exe");
+        let updater = match fs::canonicalize(path) {
+            Ok(updater) => updater,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err("无法核对当前 MAA 更新程序，未更改配置或派发队列。".into()),
+        };
+        if app_running(&updater)? {
+            return Err("此安装的 MAA 更新程序仍在运行，本次未更改配置或派发队列。".into());
+        }
+        Ok(())
     }
 
     struct LogTail {
@@ -936,7 +1052,7 @@ mod native {
         fn poll(
             &self,
             evidence: &mut QueueEvidence,
-            before_reply: &mut dyn FnMut(&mut QueueEvidence) -> Result<(), String>,
+            before_reply: &mut dyn FnMut(&str, &mut QueueEvidence) -> Result<(), String>,
             probe: bool,
         ) -> Result<bool, String> {
             let (mut request, addr) = match self.server.accept() {
@@ -963,7 +1079,7 @@ mod native {
                 let _ = respond(&mut request, 403, &json!({"error":"rejected"}));
                 return Ok(false);
             }
-            before_reply(evidence)?;
+            before_reply(&path, evidence)?;
             let (status, response) = if probe {
                 (200, json!({"tasks":[]}))
             } else {
@@ -974,8 +1090,8 @@ mod native {
                     evidence,
                 )
             };
-            let _ = respond(&mut request, status, &response);
-            Ok(path == "/tasks")
+            let responded = respond(&mut request, status, &response).is_ok();
+            Ok(path == "/tasks" && responded)
         }
     }
 
@@ -1105,21 +1221,6 @@ mod native {
         serde_json::from_slice(&bytes).map_err(|_| "辅助程序启动信息无效".into())
     }
 
-    fn supported_version(version: &str) -> bool {
-        let version = version.trim_start_matches('v');
-        version.starts_with("6.18.") || version == "6.22.0"
-    }
-
-    fn validate_version(install: &Install) -> Result<(), String> {
-        let version = powershell("[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); (Get-Item -LiteralPath $env:ANGELBOT_MAA_INSPECT_PATH).VersionInfo.ProductVersion | ConvertTo-Json -Compress", &install.exe)?;
-        if !version.as_str().is_some_and(supported_version) {
-            return Err(
-                "当前按需控制已核验 MAA 6.18 系列及 6.22.0，其他版本请先做兼容性验收".into(),
-            );
-        }
-        Ok(())
-    }
-
     fn start_emulator(config: &Value) -> Result<Option<ProcessTree>, String> {
         let settings = &config["Configurations"][profile_name(config)?]["Gui"]["StartUpSettings"];
         let mut path = PathBuf::from(
@@ -1213,32 +1314,83 @@ mod native {
         Ok(())
     }
 
+    fn launch_failure(error: ProcessTreeSpawnError) -> MaaRunResult {
+        match error {
+            ProcessTreeSpawnError::NotStarted(detail) => {
+                result("failed", format!("MAA 未能启动：{detail}"))
+            }
+            ProcessTreeSpawnError::Started(detail) => result(
+                "attention_required",
+                format!("MAA 已启动，但无法确认其进程状态。请核对 MAA 后再运行。{detail}"),
+            ),
+        }
+    }
+
     pub(super) fn run(
         executable: &str,
         launch_emulator: bool,
         run_id: &str,
         timeout: Duration,
-        cancelled: &dyn Fn() -> bool,
+        update_window: Option<Duration>,
+        cancelled: &dyn Fn(bool) -> bool,
         probe: bool,
     ) -> MaaRunResult {
         let started = Instant::now();
         let timeout = timeout.clamp(Duration::from_secs(10), Duration::from_secs(3600));
         let deadline = started + timeout;
-        let setup = || -> Result<(Install, InstallationLock), MaaRunResult> {
+        let setup = || -> Result<_, MaaRunResult> {
+            update_idle(Path::new(executable)).map_err(|s| result("update_pending", s))?;
             let install = Install::open(executable).map_err(|error| result("failed", error))?;
             let lock = InstallationLock::acquire(&install.exe)
                 .map_err(|error| result("skipped", error))?;
-            if app_running(&install.exe).map_err(|error| result("attention_required", error))? {
-                return Err(result(
-                    "skipped",
-                    "MAA 已打开，本次跳过；不会接管或关闭现有实例",
-                ));
+            let require_idle = || {
+                if app_running(&install.exe).map_err(|error| result("attention_required", error))? {
+                    return Err(result(
+                        "skipped",
+                        "MAA 已打开，本次跳过；不会接管或关闭现有实例",
+                    ));
+                }
+                Ok(())
+            };
+            let pending_restore = install
+                .journal
+                .try_exists()
+                .map_err(|_| result("attention_required", "无法检查 MAA 恢复记录"))?;
+            if pending_restore {
+                require_idle()?;
+                update_idle(&install.exe).map_err(|s| result("update_pending", s))?;
+                restore_remote(&install).map_err(|error| result("attention_required", error))?;
             }
-            restore_remote(&install).map_err(|error| result("attention_required", error))?;
-            validate_version(&install).map_err(|error| result("failed", error))?;
-            Ok((install, lock))
+            if cancelled(false) {
+                return Err(result("cancelled", "本次 MAA 已请求停止，未派发任务"));
+            }
+            let (mut bytes, mut config) = install
+                .read_config()
+                .map_err(|error| result("failed", error))?;
+            let mut updated = false;
+            if let Some(pending) = install.pending_update(&config) {
+                if update_window.is_none() || !matches!(pending, PendingUpdate::Package) {
+                    return Err(result("update_pending", pending.notice()));
+                }
+                if update_window.is_some_and(|window| started.elapsed() >= window) {
+                    return Err(result(
+                        "missed",
+                        "本次已超过启动宽限，未开始更新或派发队列。",
+                    ));
+                }
+                require_idle()?;
+                update::apply(&install, &config, deadline, cancelled)?;
+                updated = true;
+                let (new_bytes, new_config) =
+                    install.read_config().map_err(|e| result("failed", e))?;
+                recheck_run_config(&config, &new_config).map_err(|e| result("failed", e))?;
+                bytes = new_bytes;
+                config = new_config;
+            }
+            require_idle()?;
+            Ok((install, lock, bytes, config, updated))
         };
-        let (install, _lock) = match setup() {
+        let (install, _lock, bytes, config, updated) = match setup() {
             Ok(v) => v,
             Err(error) => return error,
         };
@@ -1246,25 +1398,35 @@ mod native {
         let mut emulator: Option<ProcessTree> = None;
         let mut evidence = QueueEvidence::default();
         let cancellation_observed = std::cell::Cell::new(false);
+        let update_consent_before_dispatch = std::cell::Cell::new(updated);
         let is_cancelled = || {
-            let stopped = cancelled();
+            let stopped =
+                cancelled(false) || (update_consent_before_dispatch.get() && cancelled(true));
             if stopped {
                 cancellation_observed.set(true);
             }
             stopped
         };
-        let operation = || -> Result<(), String> {
+        let update_late =
+            || updated && update_window.is_some_and(|window| started.elapsed() >= window);
+        let late_summary = "MAA 更新已完成，本次超过启动宽限，未派发队列。";
+        let operation = || -> Result<MaaRunResult, String> {
+            if update_late() {
+                return Ok(result("missed", late_summary));
+            }
             if is_cancelled() {
                 return Err("本次 MAA 已请求停止，未派发任务".into());
             }
             if Instant::now() >= deadline {
                 return Err("MAA 已超过运行时限，未启动任务".into());
             }
-            let (bytes, config) = install.read_config()?;
             validate_config(&config)?;
             let bridge = Bridge::new(run_id)?;
             let mut gui = LogTail::new(install.root.join("debug/gui.log"))?;
             let mut core = LogTail::new(install.root.join("debug/asst.log"))?;
+            if let Err(reason) = update_idle(&install.exe) {
+                return Ok(result("update_pending", reason));
+            }
             patch_remote(&install, &config, &bytes, bridge.values()?)?;
             if launch_emulator {
                 emulator = start_emulator(&config)?;
@@ -1290,14 +1452,29 @@ mod native {
             if Instant::now() >= deadline || app_running(&install.exe)? {
                 return Err("MAA 启动前权限或实例状态改变，已停止启动".into());
             }
+            if update_late() {
+                return Ok(result("missed", late_summary));
+            }
+            if let Err(reason) = update_idle(&install.exe) {
+                return Ok(result("update_pending", reason));
+            }
+            let (_, launch_config) = install.read_config()?;
+            if let Some(pending) = install.pending_update(&launch_config) {
+                return Ok(result("update_pending", pending.notice()));
+            }
+            recheck_run_config(&config, &launch_config)?;
             let mut command = Command::new(&install.exe);
             command
+                .arg("--skip-startup-auto-run")
                 .current_dir(&install.root)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             crate::child_process_env::apply_minimal_child_environment(&mut command);
-            owned = Some(ProcessTree::spawn(&mut command).map_err(|_| "无法启动 MAA")?);
+            owned = Some(match ProcessTree::spawn_with_outcome(&mut command) {
+                Ok(process) => process,
+                Err(error) => return Ok(launch_failure(error)),
+            });
             let gui_started = Instant::now();
             loop {
                 if is_cancelled() {
@@ -1310,8 +1487,11 @@ mod native {
                 if evidence.is_uncertain() {
                     return Err("MAA 队列被停止或证据不完整，结果需要检查".into());
                 }
+                if !evidence.delivered && update_late() {
+                    return Ok(result("missed", late_summary));
+                }
                 if evidence.complete() {
-                    return Ok(());
+                    return Ok(evidence.outcome());
                 }
                 if let Some(status) = owned
                     .as_mut()
@@ -1327,7 +1507,7 @@ mod native {
                     // full Core completion is also terminal, never exit alone.
                     evidence.exited = status.success();
                     return if evidence.complete() {
-                        Ok(())
+                        Ok(evidence.outcome())
                     } else {
                         Err("MAA 提前退出，任务结果未知".into())
                     };
@@ -1335,8 +1515,12 @@ mod native {
                 if Instant::now() >= deadline {
                     return Err("MAA 超过运行时限，结果未知；不会自动重试".into());
                 }
-                if !evidence.ready && gui_started.elapsed() > Duration::from_secs(120) {
-                    return Err("MAA 未能完成初始化，未派发任务".into());
+                if !evidence.delivered && gui_started.elapsed() > Duration::from_secs(120) {
+                    return Err(if evidence.ready {
+                        "MAA 已初始化，但未建立本机控制连接，本次未派发队列".into()
+                    } else {
+                        "MAA 未能完成初始化，本次未派发队列".into()
+                    });
                 }
                 if evidence.ready
                     && !evidence.delivered
@@ -1346,7 +1530,7 @@ mod native {
                 }
                 let connected = bridge.poll(
                     &mut evidence,
-                    &mut |current| {
+                    &mut |path, current| {
                         gui.drain(current, true)?;
                         core.drain(current, false)?;
                         if current.is_uncertain() {
@@ -1367,23 +1551,36 @@ mod native {
                         if Instant::now() >= deadline {
                             return Err("MAA 派发前授权或运行时限已变化".into());
                         }
+                        if path == "/tasks" && current.ready && !current.delivered {
+                            recheck_run_config(&config, &install.read_config()?.1)?;
+                            if update_late() {
+                                return Err(late_summary.into());
+                            }
+                        }
                         Ok(())
                     },
                     probe,
                 )?;
+                if evidence.delivered {
+                    update_consent_before_dispatch.set(false);
+                }
                 if probe && connected && evidence.ready {
-                    return Ok(());
+                    return Ok(result(
+                        "completed",
+                        "MAA 本机初始化与控制连接已核验；未派发游戏任务",
+                    ));
                 }
             }
         };
         let mut operation = operation;
         let execution = operation();
         let mut outcome = match execution {
-            Ok(()) if probe => result(
-                "completed",
-                "MAA 本机初始化与控制连接已核验；未派发游戏任务",
-            ),
-            Ok(()) => evidence.outcome(),
+            Ok(outcome) => outcome,
+            Err(error)
+                if error == late_summary && !evidence.delivered && !evidence.is_uncertain() =>
+            {
+                result("missed", error)
+            }
             Err(error) => evidence.interrupted(error, cancellation_observed.get(), owned.is_some()),
         };
         if let Some(process) = &mut owned {
@@ -1404,18 +1601,23 @@ mod native {
             }
         }
         drop(emulator);
-        match app_running(&install.exe).and_then(|running| {
-            if running {
-                Err("MAA 仍在运行，未覆盖配置；恢复记录已保留".into())
-            } else {
-                restore_remote(&install)
-            }
-        }) {
+        match update_idle(&install.exe)
+            .and_then(|_| app_running(&install.exe))
+            .and_then(|running| {
+                if running {
+                    Err("MAA 仍在运行，未覆盖配置；恢复记录已保留".into())
+                } else {
+                    restore_remote(&install)
+                }
+            }) {
             Ok(()) => {}
             Err(error) => outcome = result("attention_required", error),
         }
         if outcome.status == "attention_required" && outcome.tasks.is_none() {
             outcome.tasks = evidence.recorded_tasks();
+        }
+        if updated {
+            outcome.output = format!("MAA 官方更新已完成，已核验新版实例。\n{}", outcome.output);
         }
         outcome
     }
@@ -1425,13 +1627,31 @@ mod native {
         use super::*;
 
         #[test]
-        fn version_allowlist_includes_only_validated_releases() {
-            for version in ["6.18.0", "v6.18.4", "6.22.0", "v6.22.0"] {
-                assert!(supported_version(version), "{version}");
-            }
-            for version in ["", "6.21.4", "6.22.0-beta.1", "6.22.1", "7.0.0"] {
-                assert!(!supported_version(version), "{version}");
-            }
+        fn successor_requires_fresh_update_and_initialization_evidence() {
+            let mut log = LogParser::default();
+            let mut e = QueueEvidence::default();
+            let init = b"[RunningState] Init: false to true\n";
+            let success = b"[INF][Bootstrapper] Delegated pending update completed successfully\n";
+            log.feed(init, &mut e, true);
+            log.feed(success, &mut e, true);
+            assert!(!e.update_applied);
+            log.feed(b"[INF][Bootstrapper] Pending update package handed off to external updater, exiting current process\n", &mut e, true);
+            assert!(!e.ready);
+            log.feed(success, &mut e, true);
+            assert!(e.update_applied && !e.ready);
+            log.feed(init, &mut e, true);
+            assert!(e.update_applied && e.ready);
+            log.feed(b"[RunningState] BeginRun: true\n", &mut e, true);
+            assert!(e.is_uncertain());
+        }
+
+        #[test]
+        fn launch_failure_preserves_whether_an_unowned_process_may_have_run() {
+            let missing = launch_failure(ProcessTreeSpawnError::NotStarted("fixture".into()));
+            assert_eq!(missing.status, "failed");
+            let unowned = launch_failure(ProcessTreeSpawnError::Started("fixture".into()));
+            assert_eq!(unowned.status, "attention_required");
+            assert!(unowned.exit_code.is_none() && unowned.tasks.is_none());
         }
 
         #[test]
@@ -1462,12 +1682,27 @@ mod native {
                 "existing MAA is never adopted"
             );
             let original = install.read_config().unwrap().1;
+            let verify_update =
+                std::env::var("ANGELBOT_MAA_UPDATE_PREFLIGHT").as_deref() == Ok("1");
+            let expect_missed =
+                std::env::var("ANGELBOT_MAA_PREFLIGHT_EXPECT_MISSED").as_deref() == Ok("1");
+            assert!(
+                !expect_missed || verify_update,
+                "missed probe requires a registered update"
+            );
+            if verify_update {
+                assert!(matches!(
+                    install.pending_update(&original),
+                    Some(PendingUpdate::Package)
+                ));
+            }
             let outcome = run(
                 &executable,
                 false,
                 &uuid::Uuid::new_v4().to_string(),
-                Duration::from_secs(40),
-                &|| false,
+                Duration::from_secs(if verify_update { 300 } else { 40 }),
+                verify_update.then_some(Duration::from_secs(if expect_missed { 5 } else { 300 })),
+                &|_| false,
                 true,
             );
             let restored = install.read_config().unwrap().1;
@@ -1476,17 +1711,42 @@ mod native {
                 !install.journal.exists(),
                 "temporary control fields must be restored"
             );
+            assert_eq!(
+                outcome.status,
+                if expect_missed { "missed" } else { "completed" },
+                "{}",
+                outcome.summary
+            );
+            if expect_missed {
+                assert!(outcome.exit_code.is_none() && outcome.tasks.is_none());
+            }
+            if verify_update {
+                assert!(outcome.output.contains("MAA 官方更新已完成"));
+                eprintln!("{} {}", outcome.output, outcome.summary);
+            }
             for key in ["Current", "Timers"] {
                 assert_eq!(original[key], restored[key]);
             }
             let profile = profile_name(&original).unwrap();
-            for key in ["TaskQueue", "Gui"] {
-                assert_eq!(
-                    original["Configurations"][profile][key],
-                    restored["Configurations"][profile][key]
-                );
+            let previous = &original["Configurations"][profile];
+            let current = &restored["Configurations"][profile];
+            assert!(
+                previous["TaskQueue"] == current["TaskQueue"],
+                "TaskQueue changed"
+            );
+            let mut expected_gui = previous["Gui"].clone();
+            // MAA v6.23.2 registers a new default connection type on first launch.
+            if verify_update
+                && expected_gui
+                    .pointer("/ConnectSettings/Extras/ModAVD")
+                    .is_none()
+                && current["Gui"]
+                    .pointer("/ConnectSettings/Extras/ModAVD")
+                    .is_some()
+            {
+                expected_gui["ConnectSettings"]["Extras"]["ModAVD"] = json!({"RootPath":""});
             }
-            assert_eq!(outcome.status, "completed", "{}", outcome.summary);
+            assert!(expected_gui == current["Gui"], "Gui settings changed");
             assert!(!outcome.summary.contains("队列已结束"));
         }
     }
@@ -1495,6 +1755,29 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dispatch_rechecks_enabled_tasks_but_ignores_unselected_tasks() {
+        let (_dir, _install, mut initial) = fixture();
+        initial["Configurations"]["daily"]["TaskQueue"] = json!([
+            {"IsEnable":true,"StagePlan":["TL-4"]},{"IsEnable":false,"StagePlan":["1-7"]}
+        ]);
+        let mut current = initial.clone();
+        let queue = &mut current["Configurations"]["daily"]["TaskQueue"];
+        queue[1]["StagePlan"] = json!(["0-1"]);
+        assert!(recheck_run_config(&initial, &current).is_ok());
+
+        current["Configurations"]["daily"]["TaskQueue"][0]["StagePlan"] = json!([""]);
+        assert!(recheck_run_config(&initial, &current).is_err());
+        let mut current = initial.clone();
+        current["Timers"]["List"][0]["IsEnabled"] = json!(true);
+        assert!(recheck_run_config(&initial, &current)
+            .unwrap_err()
+            .contains("原生定时"));
+        let mut current = initial.clone();
+        current["Configurations"]["daily"]["Gui"]["PostActions"] = json!("Shutdown");
+        assert!(recheck_run_config(&initial, &current).is_err());
+    }
 
     fn fixture() -> (tempfile::TempDir, Install, Value) {
         let dir = tempfile::tempdir().unwrap();
@@ -1508,6 +1791,118 @@ mod tests {
         .unwrap();
         let install = Install::open(dir.path().join("MAA.exe").to_str().unwrap()).unwrap();
         (dir, install, config)
+    }
+
+    #[test]
+    fn registered_package_defers_start_only_while_maa_would_apply_it() {
+        let (_dir, install, mut config) = fixture();
+        let name = "MAAComponent-OTA-from_to-win-x64.zip";
+        let package = install.root.join(name);
+        fs::write(&package, b"fixture").unwrap();
+        assert!(install.pending_update(&config).is_none());
+        config["Update"] = json!({"Name": "", "UpdatePackage": name});
+        assert!(install.pending_update(&config).is_none());
+        config["Update"]["Name"] = json!("vNext");
+        assert!(install.pending_update(&config).is_some());
+        config["Update"]["UpdatePackage"] = json!(package);
+        assert!(install.pending_update(&config).is_some());
+        fs::remove_file(&package).unwrap();
+        assert!(install.pending_update(&config).is_none());
+        fs::create_dir(&package).unwrap();
+        assert!(install.pending_update(&config).is_none());
+        config["Update"]["UpdatePackage"] = json!("");
+        assert!(install.pending_update(&config).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_once_leaves_registered_update_and_queue_untouched_before_any_launch() {
+        let (_dir, install, mut config) = fixture();
+        let name = "pending-update.zip";
+        // Empty ZIP, as written by an updater, and an intentionally unlaunchable fixture EXE.
+        let archive = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+        fs::write(install.root.join(name), archive).unwrap();
+        config["Update"] = json!({"Name":"vNext","UpdatePackage":name});
+        let original = serde_json::to_vec(&config).unwrap();
+        fs::write(&install.config, &original).unwrap();
+        let outcome = run_once(
+            install.exe.to_str().unwrap(),
+            true,
+            &uuid::Uuid::new_v4().to_string(),
+            Duration::from_secs(10),
+            &|| false,
+        );
+        assert_eq!(outcome.status, "update_pending", "{}", outcome.summary);
+        assert!(outcome.summary.contains("未派发队列"));
+        assert!(outcome.exit_code.is_none() && outcome.tasks.is_none());
+        let expired = run_once_with_update(
+            install.exe.to_str().unwrap(),
+            true,
+            &uuid::Uuid::new_v4().to_string(),
+            Duration::from_secs(10),
+            Some(Duration::ZERO),
+            &|_| false,
+        );
+        assert_eq!(expired.status, "missed", "{}", expired.summary);
+        assert!(expired.exit_code.is_none() && expired.tasks.is_none());
+        assert_eq!(fs::read(&install.config).unwrap(), original);
+        assert_eq!(fs::read(install.root.join(name)).unwrap(), archive);
+        assert!(!install.journal.exists());
+        assert!(!install.root.join("debug").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn existing_updater_is_scoped_to_its_install_and_preserves_pending_recovery() {
+        use crate::child_process_tree::ProcessTree;
+        use std::process::{Command, Stdio};
+
+        let (_dir, install, original) = fixture();
+        let (_other_dir, other, _) = fixture();
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let updater = install.root.join("MAA.Updater.exe");
+        fs::copy(system.join("System32/cmd.exe"), &updater).unwrap();
+        fs::copy(&updater, other.root.join("MAA.Updater.exe")).unwrap();
+        let mut process = ProcessTree::spawn(
+            Command::new(&updater)
+                .args(["/D", "/Q"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        )
+        .unwrap();
+        assert!(native::update_idle(&other.exe).is_ok());
+        fs::write(&install.journal, b"untouched").unwrap();
+        fs::remove_file(&install.exe).unwrap(); // the installer is between GUI versions
+        assert!(cleanup_install(install.exe.to_str().unwrap())
+            .unwrap_err()
+            .contains("更新程序"));
+        let outcome = run_once_with_update(
+            install.exe.to_str().unwrap(),
+            false,
+            "fixture",
+            Duration::from_secs(10),
+            Some(Duration::from_secs(10)),
+            &|_| false,
+        );
+        assert_eq!(outcome.status, "update_pending", "{}", outcome.summary);
+        assert!(outcome.tasks.is_none() && outcome.exit_code.is_none());
+        assert_eq!(install.read_config().unwrap().1, original);
+        assert_eq!(fs::read(&install.journal).unwrap(), b"untouched");
+        assert!(process.try_wait().unwrap().is_none());
+        process.terminate_and_wait().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn network_update_reference_does_not_require_a_network_probe() {
+        let (_dir, install, mut config) = fixture();
+        config["Update"] = json!({"Name":"vNext","UpdatePackage":r"\\server\share\package.zip"});
+        assert!(install
+            .pending_update(&config)
+            .unwrap()
+            .notice()
+            .contains("无法在本机核实路径"));
     }
 
     #[test]
@@ -1539,6 +1934,11 @@ mod tests {
             validate_post_actions(Some(&safe)).unwrap();
         }
         config["Timers"]["List"][0]["IsEnabled"] = json!(false);
+        for key in ["StartPcClient", "RestartPcClientWhenConnectFailed"] {
+            config["Configurations"]["daily"]["Gui"]["StartUpSettings"][key] = json!(true);
+            assert!(validate_config(&config).unwrap_err().contains("PC 客户端"));
+            config["Configurations"]["daily"]["Gui"]["StartUpSettings"][key] = json!(false);
+        }
         config["Configurations"]["daily"]["Gui"]["StartUpSettings"]["RunDirectly"] = json!(true);
         assert!(validate_config(&config).is_err());
     }
@@ -1862,7 +2262,7 @@ mod tests {
     fn failed_finished_ids_are_not_success_and_stop_or_missing_ids_are_unknown() {
         for (delivered, uncertain, observed, started, expected) in [
             (false, false, false, false, "failed"),
-            (false, false, false, true, "failed"),
+            (false, false, false, true, "attention_required"),
             (false, false, true, false, "cancelled"),
             (false, false, true, true, "attention_required"),
             (true, false, true, true, "attention_required"),

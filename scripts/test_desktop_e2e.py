@@ -20,6 +20,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import desktop_e2e
+import desktop_conversation_presentation as presentation
 import desktop_manual_acceptance as manual
 import desktop_model_recovery as recovery
 import desktop_project_restore as restore
@@ -194,6 +195,23 @@ class DesktopE2eArtifactTests(unittest.TestCase):
             process.poll.return_value = 0
             with self.assertRaisesRegex(RuntimeError, 'exited early'):
                 native.await_snapshot(Path(directory)/'state.json', process, 'ordinary-seed', 1)
+
+    def test_natural_reader_checks_the_whole_turn_with_host_context(self):
+        question = '我平常喝点什么更合口味？只说饮品，不确定就说明。'
+        clock = '\n\n[AngelBot current turn context v1]\n[当前时间: 2026-12-14T11:18:56+08:00]'
+        opening = '\n\n开场偏好原话时间线（参考资料）\n"常喝绿茶"'
+        def frame(text):
+            return {'messages': [{'role': 'user', 'content': text}]}
+        def isolated(*requests):
+            return context_eval.natural_preference_checks([{'providerInputs': requests}])['sourceIsolation']
+        private = 'PRIVATE-NATURAL-7H2'
+        self.assertTrue(isolated(frame(private), frame(question)))
+        self.assertTrue(isolated(frame(private), frame(question+opening+clock), frame(question+clock)))
+        self.assertTrue(isolated(frame(question+clock)))
+        self.assertFalse(isolated(frame(question+'多加一段'+clock)))
+        self.assertFalse(isolated(frame(question+opening+private+clock), frame(question)))
+        self.assertFalse(isolated(frame(question), {'messages': [{'role':'tool','content':private}]}))
+        self.assertFalse(isolated(frame(private)))
 
     def test_natural_acceptance_keeps_exact_source_snapshot(self):
         with tempfile.TemporaryDirectory(prefix='angelbot-natural-snapshot-') as temporary:
@@ -2228,7 +2246,7 @@ console.log('caption accepted; duplicate checkbox rejected');
         self.assertEqual(result.returncode, 0, result.stderr[-2000:])
         self.assertIn('caption accepted; duplicate checkbox rejected', result.stdout)
 
-    def test_ci_failure_evidence_is_bounded_best_effort_and_synthetic_only(self):
+    def test_failure_evidence_is_bounded_best_effort_and_synthetic_only(self):
         script = r'''
 import assert from 'node:assert/strict';
 import path from 'node:path';
@@ -2249,7 +2267,7 @@ globalThis.browser = {
     ];
     assert.equal(command, 'get_messages');
     assert.ok(['personal-fixture', 'project-fixture'].includes(args.sessionId));
-    return Array.from({ length: 12 }, () => ({ role: 'assistant', content: 'C'.repeat(5000),
+    return Array.from({ length: 12 }, () => ({ role: 'assistant', createdAt: 42, content: 'C'.repeat(5000),
       native_private_items: 'MUST_NOT_EXPORT', taskRun: { status: 'failed', private: 'MUST_NOT_EXPORT' },
       taskFacts: { terminal_reason: 'provider_unavailable', context_summary: 'F'.repeat(5000),
         failed_steps: Array(10).fill('E'.repeat(5000)), private: 'MUST_NOT_EXPORT' },
@@ -2296,6 +2314,22 @@ const smokeReport = JSON.parse(await readFile(artifact(1, 'smoke'), 'utf8'));
 assert.equal(smokeReport.suite, 'smoke');
 assert.deepEqual(smokeReport.state.sessions.map(item => item.sessionId), ['personal-fixture']);
 assert.equal(JSON.parse(await readFile(artifact(1), 'utf8')).title, 'synthetic');
+delete process.env.GITHUB_ACTIONS;
+delete process.env.ANGELBOT_DESKTOP_E2E_MODEL_SCRIPT;
+const localArtifact = path.join(smoke.outputDir, 'failure.json');
+await smoke.afterTest({ title: 'unscripted' }, null, { passed: false, error: original });
+await assert.rejects(access(localArtifact));
+Object.assign(process.env, { ANGELBOT_DESKTOP_E2E: '1', ANGELBOT_DESKTOP_E2E_MODEL_SCRIPT: '[{"type":"text"}]',
+  ANGELBOT_DESKTOP_E2E_DATA_DIR: path.join(owned, 'angelbot-data') });
+await smoke.afterTest({ title: 'passed locally' }, null, { passed: true });
+await assert.rejects(access(localArtifact));
+await smoke.afterTest({ title: 'failed locally' }, null, { passed: false, error: original });
+const localReport = JSON.parse(await readFile(localArtifact, 'utf8'));
+assert.equal(localReport.title, 'failed locally');
+assert.equal(localReport.state.sessions[0].messages[0].createdAt, 42);
+await access(path.join(smoke.outputDir, 'page.png'));
+assert.equal(JSON.parse(await readFile(artifact(1, 'smoke'), 'utf8')).title, 'synthetic smoke');
+process.env.GITHUB_ACTIONS = 'true';
 process.env.GITHUB_RUN_ATTEMPT = '2';
 browser.tauri.execute = async () => { throw new Error('diagnostic unavailable'); };
 browser.saveScreenshot = async () => { throw new Error('screenshot unavailable'); };
@@ -2415,8 +2449,14 @@ console.log('bounded synthetic diagnostics checked');
         first = two_file_recovery.recovery_script("first")
         self.assertEqual(first[1], {"type": "disconnect"})
         reopened = two_file_recovery.recovery_script("reopen")
+        self.assertEqual([reply["type"] for reply in reopened],
+                         ["tool_calls", "tool_calls", "disconnect_once", "disconnect_once", "tool_calls", "text"])
         self.assertEqual([reply["expectUserContentIncludes"] for reply in reopened],
-                         [[two_file_recovery.REQUEST, "继续"]] * 4)
+                         [[two_file_recovery.REQUEST, "继续"]] * 6)
+        self.assertEqual(reopened[2]["partial"], two_file_recovery.PARTIAL)
+        self.assertNotIn("partial", reopened[3])
+        for reply in (reopened[2], reopened[3], reopened[-1]):
+            self.assertEqual(reply["expectToolOutputs"][0]["callId"], "recovery-write-second")
         with tempfile.TemporaryDirectory() as directory:
             runtime = Path(directory)
             project = runtime / "project"
@@ -2444,6 +2484,90 @@ console.log('bounded synthetic diagnostics checked');
                 db.commit()
                 with self.assertRaises(AssertionError):
                     two_file_recovery.verify_project(runtime, project, "project-main", "reopen")
+
+    def test_restart_recovery_requires_a_single_write_and_preserved_hand_edit(self):
+        journey = two_file_recovery
+        offline, resumed, _ = map(journey.recovery_script, journey.RESTART_PHASES)
+        self.assertEqual(offline[0]["calls"][0]["arguments"], resumed[0]["calls"][0]["arguments"])
+        self.assertNotEqual(offline[0]["calls"][0]["id"], resumed[0]["calls"][0]["id"])
+        answer = next(step for step in resumed if step["type"] == "text")
+        self.assertEqual(answer["expectUserContentIncludes"], [journey.REQUEST])
+        self.assertIn(journey.HAND_EDIT, [check["contains"] for check in answer["expectToolOutputs"]])
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory)
+            project = runtime / "project"
+            project.mkdir()
+            data = runtime / "angelbot-data"
+            data.mkdir()
+            first = project / journey.FIRST
+            first.write_bytes((journey.FILES[journey.FIRST] + "\n").encode())
+            phases = {"offline": {"phase": "offline", "sessionId": "s"}}
+            with contextlib.closing(sqlite3.connect(data / "data.db", isolation_level=None)) as db:
+                db.executescript("""
+                    CREATE TABLE messages (session_id, role, content);
+                    CREATE TABLE task_runs (id, status, session_id);
+                    CREATE TABLE agent_run_events (session_id, run_id, sequence, event_type, payload);
+                    INSERT INTO task_runs VALUES ('a', 'running', 's');
+                """)
+
+                def receipt(run, index):
+                    call, tool, _ = journey.OPERATIONS[index]
+                    body = {"data": {"call_id": call, "tool_name": tool, "success": True,
+                                     "output": journey.HAND_EDIT if index == 1 else "ok"}}
+                    db.execute("INSERT INTO agent_run_events VALUES ('s',?,?, 'ToolExecutionEnd', ?)",
+                               (run, index, json.dumps(body)))
+
+                db.execute("INSERT INTO messages VALUES ('s','user',?)", (journey.REQUEST,))
+                receipt("a", 0)
+                db.execute("INSERT INTO agent_run_events VALUES ('s','a',1,'ModelRetry','{}')")
+                journey.verify_restart(runtime, project, phases["offline"], phases)
+                db.executescript("""
+                    UPDATE task_runs SET status = 'needs_attention';
+                    INSERT INTO task_runs VALUES ('b', 'completed', 's'), ('c', 'stopped', 's');
+                    INSERT INTO agent_run_events VALUES ('s','c',1,'ModelRetry','{}');
+                """)
+                db.execute("INSERT INTO messages VALUES ('s','user',?)", (journey.STOP_REQUEST,))
+                for index in range(1, 4):
+                    receipt("b", index)
+                (project / journey.SECOND).write_bytes((journey.FILES[journey.SECOND] + "\n").encode())
+                proof = {"phase": "resumed", "sessionId": "s", "replyId": "b", "stopId": "c"}
+                journey.verify_restart(runtime, project, proof, phases)
+                phases["resumed"] = proof
+                stopped = {**proof, "phase": "stopped"}
+                journey.verify_restart(runtime, project, stopped, phases)
+                stale = {**phases, "offline": {"firstModifiedNs": first.stat().st_mtime_ns - 1}}
+                with self.assertRaisesRegex(AssertionError, "rewritten"):
+                    journey.verify_restart(runtime, project, stopped, stale)
+                db.execute("INSERT INTO task_runs VALUES ('d','completed','s')")
+                with self.assertRaisesRegex(AssertionError, "new task"):
+                    journey.verify_restart(runtime, project, stopped, phases)
+                db.execute("DELETE FROM task_runs WHERE id='d'")
+                receipt("b", 0)
+                with self.assertRaises(AssertionError):
+                    journey.verify_restart(runtime, project, proof, phases)
+
+    def test_file_retries_require_partial_delta_and_two_retries_on_same_reply(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory)
+            data = runtime / "angelbot-data"
+            data.mkdir()
+            with contextlib.closing(sqlite3.connect(data / "data.db")) as db:
+                db.execute("CREATE TABLE agent_run_events (run_id, session_id, sequence, event_type, payload)")
+                delta = json.dumps({"data": {"delta": two_file_recovery.PARTIAL}})
+                db.executemany("INSERT INTO agent_run_events VALUES(?, 'project-main', ?, ?, ?)", [
+                    ("final", 1, "MessageDelta", delta), ("final", 2, "ModelRetry", "{}"),
+                    ("another", 3, "ModelRetry", "{}"),
+                ])
+                db.commit()
+                with self.assertRaises(AssertionError):
+                    two_file_recovery.verify_retries(runtime, "project-main", "final")
+                db.execute("UPDATE agent_run_events SET run_id='final' WHERE sequence=3")
+                db.commit()
+                self.assertEqual(two_file_recovery.verify_retries(runtime, "project-main", "final"), [2, 3])
+                db.execute("DELETE FROM agent_run_events WHERE sequence=1")
+                db.commit()
+                with self.assertRaises(AssertionError):
+                    two_file_recovery.verify_retries(runtime, "project-main", "final")
 
     @staticmethod
     def _write_model_recovery_phase(env, fault=None):
@@ -3180,9 +3304,36 @@ raise SystemExit(run_model_recovery(Path(sys.argv[1]), unexpected, unexpected, T
                     conn.execute("UPDATE desktop_trusted_apps SET capabilities='[\"observe\",\"fill\"]'")
                     conn.commit()
 
+    def test_desktop_presentation_modes_reopen_their_own_scripted_journey(self):
+        for journey in ("conversation-presentation", "composer-queue"):
+            with self.subTest(journey=journey), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                with (patch.object(sys, "argv", ["desktop_e2e.py", f"--{journey}", "--keep-data"]),
+                      patch.object(desktop_e2e, "ROOT", root),
+                      patch.object(desktop_e2e, "prepare_desktop_binary") as prepare,
+                      patch.object(desktop_e2e, "configure_webdriver_port"),
+                      patch.object(presentation, "desktop_runtime_directory",
+                                   return_value=contextlib.nullcontext(root / "profile")) as allocate,
+                      patch.object(presentation, "run_native_spec") as driver):
+                    self.assertEqual(desktop_e2e.main(), 0)
+                self.assertTrue(allocate.call_args.args[1])
+                self.assertEqual([call.args[2] for call in prepare.call_args_list], [False, True])
+                phases = [call.args[2] for call in driver.call_args_list]
+                self.assertEqual([env["ANGELBOT_DESKTOP_E2E_MODEL_RECOVERY"] for env in phases], ["first", "reopen"])
+                for env in phases:
+                    self.assertEqual(env["ANGELBOT_DESKTOP_E2E_SUITE"], journey)
+                    self.assertEqual(Path(env["ANGELBOT_DESKTOP_E2E_DATA_DIR"]), root / "profile/angelbot-data")
+                    self.assertEqual(Path(env["ANGELBOT_DESKTOP_E2E_RECOVERY_EVIDENCE_DIR"]),
+                                     root / "src-tauri/target/e2e" / journey)
+                    expected = ["pending", "pending"] if journey == "composer-queue" else ["text", "pending"]
+                    self.assertEqual([reply["type"] for reply in json.loads(env["ANGELBOT_DESKTOP_E2E_MODEL_SCRIPT"])],
+                                     expected)
+
     def test_desktop_cli_help_and_invalid_modes_never_launch_or_build(self):
         for arguments, expected in ((["--help"], 0), (["--reply-export", "--manual-native"], 2),
                                     (["--model-recovery", "--reply-export"], 2),
+                                    (["--composer-queue", "--conversation-presentation"], 2),
+                                    (["--conversation-presentation", "--model-recovery"], 2),
                                     (["--project-restore", "--manual-native"], 2),
                                     (["--project-restore", "--inspect"], 2), (["--inspect"], 2),
                                     (["--suite", "unknown"], 2), (["--suite", "smoke", "--model-recovery"], 2),
@@ -3198,6 +3349,7 @@ raise SystemExit(run_model_recovery(Path(sys.argv[1]), unexpected, unexpected, T
                     (desktop_e2e, "run_reply_export_probe"),
                     (manual, "run_manual_native"),
                     (recovery, "run_model_recovery"),
+                    (presentation, "run_conversation_presentation"),
                     (restore, "run_project_restore"),
                 )]
                 with self.assertRaises(SystemExit) as exited:
@@ -3206,14 +3358,17 @@ raise SystemExit(run_model_recovery(Path(sys.argv[1]), unexpected, unexpected, T
                 for launcher in launchers:
                     launcher.assert_not_called()
 
-    def test_desktop_runtime_retries_short_sharing_violations_only(self):
+    def test_desktop_runtime_retries_short_webview_cleanup_races_only(self):
         locked = PermissionError("WebView still owns the fixture file")
         locked.winerror = 32
+        pending_write = OSError("WebView wrote a final profile file")
+        pending_write.winerror = 145
         denied = PermissionError("Access denied")
         denied.winerror = 5
         with tempfile.TemporaryDirectory() as root:
             for errors, times, outcome, sleeps in (
                 ([locked, None], [10, 10.1], None, [0.2]),
+                ([pending_write, None], [10, 10.1], None, [0.2]),
                 ([locked, locked], [10, 14.875, 15], locked, [0.125]),
                 ([denied], [10], denied, []),
             ):
@@ -3326,7 +3481,7 @@ raise SystemExit(run_model_recovery(Path(sys.argv[1]), unexpected, unexpected, T
     def test_build_and_cache_never_use_normal_artifacts(self):
         startup = (REPO_ROOT / "src-tauri/src/lib.rs").read_text(encoding="utf-8")
         loader = startup.split("fn load_deployment_environment()", 1)[1].split("fn start_dev_http_server()", 1)[0]
-        self.assertIn('#[cfg(not(any(test, feature = "desktop-e2e")))]', loader)
+        self.assertIn('#[cfg(not(any(test, feature = "desktop-e2e", feature = "desktop-trial")))]', loader)
         self.assertEqual(startup.count("dotenvy::from_filename"), 1)
         self.assertEqual(startup.count("load_deployment_environment();"), 2)
         message_source = (REPO_ROOT / "src-tauri/src/commands/message.rs").read_text(encoding="utf-8")
@@ -3344,6 +3499,11 @@ raise SystemExit(run_model_recovery(Path(sys.argv[1]), unexpected, unexpected, T
             "frontendDist": "target/desktop-e2e/frontend",
             "beforeBuildCommand": "npm run build -- --outDir src-tauri/target/desktop-e2e/frontend",
         })
+        trial_config = json.loads((REPO_ROOT / "src-tauri/tauri.desktop-trial.conf.json").read_text())
+        self.assertEqual(trial_config["identifier"], "com.angelbot.desktop.trial")
+        self.assertNotIn(trial_config["identifier"], {normal_config["identifier"], config["identifier"]})
+        self.assertEqual(trial_config["build"]["frontendDist"], "../dist/trial")
+        self.assertIs(trial_config["bundle"]["active"], False)
         for mode in ("build", "cached", "missing", "failed"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -3477,6 +3637,8 @@ raise SystemExit(run_model_recovery(Path(sys.argv[1]), unexpected, unexpected, T
         run_ids = set()
         for supplied, probe, suite in ((False, None, None), (True, None, None),
                                        (True, None, "smoke"), (True, None, "journey"),
+                                       (True, "model-recovery", "conversation-presentation"),
+                                       (True, "model-recovery", "composer-queue"),
                                        (True, "reply-export", None), (True, "model-recovery", None),
                                        (True, "project-restore", None)):
             with self.subTest(supplied=supplied, probe=probe, suite=suite):
@@ -3497,7 +3659,7 @@ raise SystemExit(run_model_recovery(Path(sys.argv[1]), unexpected, unexpected, T
                     self.assertEqual(result.returncode, 0, result.stderr)
                     configuration = json.loads(result.stdout)
                     self.assertEqual(configuration["paths"], [str(binary)] * 3)
-                    spec = probe or ("desktop-smoke" if suite == "smoke" else "first-run")
+                    spec = {"smoke": "desktop-smoke", "journey": "first-run"}.get(suite, suite or probe or "first-run")
                     self.assertEqual(configuration["specs"], [f"./specs/{spec}.e2e.mjs"])
                     output = Path(configuration["outputDir"])
                     self.assertEqual(output.parent, Path.cwd() / "logs" / "runs" / "desktop-e2e" / spec)
@@ -3505,6 +3667,7 @@ raise SystemExit(run_model_recovery(Path(sys.argv[1]), unexpected, unexpected, T
                     self.assertNotIn(output.name, run_ids)
                     run_ids.add(output.name)
                     timeout = {"project-restore": 600_000, "reply-export": 300_000,
+                               "conversation-presentation": 300_000, "composer-queue": 300_000,
                                "model-recovery": 300_000, "desktop-smoke": 60_000, "first-run": 90_000}
                     self.assertEqual(configuration["timeout"], timeout[spec])
                     self.assertIs(configuration["bail"], spec == "first-run")

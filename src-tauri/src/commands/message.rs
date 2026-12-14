@@ -13,7 +13,7 @@ use crate::agent::compaction::{
     CheckpointPolicy,
 };
 use crate::agent::config::{
-    AgentConfig, MemoryContext, PersonalityTraits, UserPreferences, UserProfile,
+    AgentConfig, CoreMemoryBlock, MemoryContext, PersonalityTraits, UserPreferences,
 };
 use crate::agent::event::{
     AgentEvent, AgentEventEmitter, AgentRunJournal, DurableEventEmitter, TauriEventEmitter,
@@ -42,7 +42,7 @@ pub use crate::commands::foreground_message_contracts::{
     ToolCallInfo, ToolResultInfo, TraitsPayload, WebSearchSetupPayload,
 };
 use crate::commands::foreground_model_factory::{
-    bind_model_identity_in_conn, ForegroundModelFactory, ForegroundModelRequest,
+    bind_model_identity_in_tx, ForegroundModelFactory, ForegroundModelRequest,
 };
 use crate::commands::foreground_run_store::{
     terminalize_pending_confirmation_in_tx, BeginForegroundTurn, ForegroundRunAdmission,
@@ -54,6 +54,7 @@ pub(crate) use crate::commands::foreground_tool_surface::{
     agent_execution_permission, agent_execution_permission_from_conn,
     AGENT_EXECUTION_PERMISSION_KEY, ESTIMATED_TOOL_COUNT,
 };
+use crate::commands::foreground_turn_coordinator::{ConfirmedToolOutput, ForegroundTurnToolMode};
 use crate::llm::{Message as LlmMessage, ToolCall as LlmToolCall, DEEPSEEK_DEFAULT_MODEL};
 use crate::AppState;
 use chrono::Utc;
@@ -84,35 +85,35 @@ fn estimate_tokens(text: &str) -> usize {
 
 /// Estimate the token count of the system prompt (built from AgentConfig + tools).
 /// Used to deduct from the context window budget.
-fn estimate_system_prompt_tokens(config: &crate::agent::AgentConfig, tool_count: usize) -> usize {
-    use crate::agent::prompt::{IdentityLayer, PersonaSupplementLayer, PromptLayer};
+fn estimate_system_prompt_tokens(
+    config: &crate::agent::AgentConfig,
+    tool_count: usize,
+    summary: Option<&str>,
+) -> usize {
+    use crate::agent::prompt::{
+        IdentityLayer, KnowledgeGraphLayer, MemoryLayer, PersonaSupplementLayer, PreferencesLayer,
+        PromptLayer, RelevantMemoryLayer, SavedConstraintsLayer, UserPrefsLayer,
+    };
 
     // Base sections always present
     let mut total = 150; // work_dir + common identity and safety text
     total += 200; // personality traits (verbose Chinese guidelines)
     total += estimate_tokens(&IdentityLayer(config).render());
     total += estimate_tokens(&PersonaSupplementLayer(config).render());
-    if config.profile.is_some() {
-        total += 150;
-    }
-    if !config.core_memories.is_empty() {
-        total += config.core_memories.len() * 60;
-    }
-    if config.knowledge_graph_context.is_some() {
-        total += 100;
-    }
-    if !config.preferences.interests.is_empty() || !config.preferences.avoid_topics.is_empty() {
-        total += 100;
-    }
-    if !config.relevant_memories.is_empty() {
-        total += config.relevant_memories.len() * 40;
-    }
+    // A single long file-backed note can outweigh many short facts. Count
+    // only what the prompt actually renders, including saved constraints.
+    total += estimate_tokens(&UserPrefsLayer(config).render());
+    total += estimate_tokens(&MemoryLayer(config).render());
+    total += estimate_tokens(&KnowledgeGraphLayer(config).render());
+    total += estimate_tokens(&PreferencesLayer(config).render());
+    total += estimate_tokens(&RelevantMemoryLayer(config).render());
+    total += estimate_tokens(&SavedConstraintsLayer(config).render());
     // Tool section: ~30 tokens per tool
     total += tool_count * 30;
     // Plan-Execute-Reflect section
     total += 300;
-    if config.context_summary.is_some() {
-        total += 200;
+    if let Some(summary) = summary {
+        total += estimate_tokens(summary);
     }
     total
 }
@@ -187,6 +188,8 @@ pub struct ContinueAgentTaskInput {
     pub continuation: InteractiveContinuation<ContinueAgentTaskRequest>,
     #[serde(default)]
     pub results_only: bool,
+    #[serde(default)]
+    pub automatic: bool,
 }
 
 /// Explicitly dismiss a resumable slice. This only changes durable task state;
@@ -1046,11 +1049,10 @@ fn prepare_task_continuation(
     Ok(TaskContinuation { goal, content })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum TaskContinuationKind {
     Explicit,
-    Confirmed,
-    Image,
+    Confirmed(ToolCancellation),
+    Image(ToolCancellation),
 }
 
 // Validate the source and move any automation receipt at the same seam that
@@ -1061,7 +1063,6 @@ fn task_continuation_admission(
     source_id: &str,
     reply_id: &str,
     kind: TaskContinuationKind,
-    cancellation: Option<ToolCancellation>,
 ) -> Result<ForegroundRunAdmissionGuard, String> {
     let session_id = session_id.to_string();
     let source_id = source_id.to_string();
@@ -1080,17 +1081,17 @@ fn task_continuation_admission(
         .flatten();
     Ok(Box::new(move |tx| {
         let refuse = || {
-            if kind == TaskContinuationKind::Confirmed {
+            if matches!(kind, TaskContinuationKind::Confirmed(_)) {
                 Ok(ForegroundRunAdmission::Skip)
             } else {
                 Err("任务状态已改变或不在当前分支，请重新检查后继续。".to_string())
             }
         };
-        if cancellation
-            .as_ref()
-            .is_some_and(ToolCancellation::is_cancelled)
+        if let TaskContinuationKind::Confirmed(signal) | TaskContinuationKind::Image(signal) = &kind
         {
-            return refuse();
+            if signal.is_cancelled() {
+                return refuse();
+            }
         }
         let leaf: Option<String> = tx
             .query_row(
@@ -1104,7 +1105,7 @@ fn task_continuation_admission(
         if leaf.is_none() || leaf != expected_leaf {
             return refuse();
         }
-        if kind == TaskContinuationKind::Explicit {
+        if matches!(kind, TaskContinuationKind::Explicit) {
             if leaf.as_deref() != Some(source_id.as_str()) {
                 return refuse();
             }
@@ -1126,7 +1127,7 @@ fn task_continuation_admission(
                    AND ?4=0 AND (s.tool_output GLOB 'Confirmation required*'
                                   OR s.tool_output GLOB 'Error: Confirmation required*'))
              )",
-            params![session_id, source_id, kind == TaskContinuationKind::Confirmed, kind == TaskContinuationKind::Image],
+            params![session_id, source_id, matches!(kind, TaskContinuationKind::Confirmed(_)), matches!(kind, TaskContinuationKind::Image(_))],
             |row| row.get(0),
         ).map_err(|error| error.to_string())?;
         if !eligible || task_has_unknown_result(tx, &session_id, &source_id)? {
@@ -1309,41 +1310,19 @@ async fn complete_confirmation_execution(
             {
                 return Err("运行已取消或已超过截止时间；图像未发送。".to_string());
             }
-            let continuation = prepare_task_continuation(state, &req.session_id, &req.message_id)?;
-            let reply_id = Uuid::new_v4().to_string();
-            let admission = task_continuation_admission(
+            let (request, source) = prepare_task_turn(
                 state,
-                &req.session_id,
+                req.session_id.clone(),
                 &req.message_id,
-                &reply_id,
-                if image_handoff {
-                    TaskContinuationKind::Image
-                } else {
-                    TaskContinuationKind::Confirmed
+                interaction,
+                TaskContinuationTrigger::AfterApproval {
+                    output: output.map(Box::new),
+                    cancellation: cancellation.clone(),
                 },
-                Some(cancellation.clone()),
             )?;
-            send_message_after_run_admission(
-                state,
-                app,
-                task_continuation_request(
-                    req.session_id.clone(),
-                    continuation.content,
-                    interaction,
-                ),
-                Some(continuation.goal),
-                ForegroundUserTurn::Preserve,
-                None, // Use the run store's logical cutoff, which may be ahead of wall time.
-                None,
-                Some(reply_id),
-                Some(admission),
-                crate::commands::foreground_turn_coordinator::ForegroundTurnToolMode::Standard,
-                false, // The approved tool already ran; preserve normal finalization.
-                output,
-                cancellation.clone(),
-            )
-            .await
-            .map(|_| ())
+            run_foreground_turn_in_slot(state, app, request, source, cancellation.clone())
+                .await
+                .map(|_| ())
         }
         .await;
         if continued.is_err() && image_handoff {
@@ -1614,7 +1593,8 @@ fn resolve_confirmation_execution_with_app(
                         return Err("Confirmation stopped before executing the operation".to_string());
                     }
                     let execution_permission = if desktop_scope.is_some() || tool_name.starts_with("mcp_") {
-                        agent_execution_permission(state)?
+                        let conn = state.db.lock().map_err(|error| error.to_string())?;
+                        super::session_permission::effective(&conn, &req.session_id)?
                     } else { String::new() };
                     // A confirmed operation can change project files, local
                     // records, or an external target before its receipt is
@@ -1979,23 +1959,6 @@ fn task_facts_compression_context_from_connection(
     }).to_string()))
 }
 
-fn persisted_checkpoint_prompt(
-    policy: CheckpointPolicy,
-    agent_config: &crate::agent::AgentConfig,
-    conversation: &str,
-    task_facts: Option<&str>,
-) -> String {
-    foreground_checkpoint_prompt(
-        policy,
-        agent_config
-            .context_summary
-            .as_deref()
-            .filter(|summary| !summary.trim().is_empty()),
-        conversation,
-        task_facts,
-    )
-}
-
 fn foreground_checkpoint_scope(
     conn: &Connection,
     session_id: &str,
@@ -2069,15 +2032,12 @@ pub(crate) async fn auto_compress_if_needed(
     let messages = snapshot.messages;
     // Limits and provider belong to the same resolved turn. Settings may change
     // concurrently, but must not switch a summary's model or context budget.
-    let mut checkpoint_config = agent_config.clone();
-    checkpoint_config.context_summary = window.summary.clone();
-    let system_tokens =
-        estimate_system_prompt_tokens(&checkpoint_config, budget.estimated_tool_count);
-    let usable_context = usable_context_tokens(agent_config, budget)?;
-    // Reserve headroom for a tool-result turn and the final answer. Waiting
-    // until the provider's hard context limit is reached makes recovery depend
-    // on a failed request; compact while the foreground loop can still proceed.
-    let threshold = (usable_context.saturating_mul(70) / 100).max(1);
+    let system_tokens = estimate_system_prompt_tokens(
+        agent_config,
+        budget.estimated_tool_count,
+        window.summary.as_deref(),
+    );
+    let threshold = compaction_threshold(system_tokens, budget)?;
 
     let msg_tokens: usize = messages
         .iter()
@@ -2126,9 +2086,10 @@ pub(crate) async fn auto_compress_if_needed(
     let includes_task_facts = facts_context.is_some();
     // Keep the same structured contract while emphasizing what this verified
     // workspace will need when the user resumes.
-    let compression_prompt = persisted_checkpoint_prompt(
+    let previous = window.summary.as_deref().filter(|s| !s.trim().is_empty());
+    let compression_prompt = foreground_checkpoint_prompt(
         policy,
-        &checkpoint_config,
+        previous,
         &conversation_text,
         facts_context.as_deref(),
     );
@@ -2154,12 +2115,7 @@ pub(crate) async fn auto_compress_if_needed(
         }
     };
 
-    if window
-        .summary
-        .as_deref()
-        .is_some_and(|old| !old.trim().is_empty())
-        && !has_rolling_checkpoint_commitments(&summary)
-    {
+    if previous.is_some() && !has_rolling_checkpoint_commitments(&summary) {
         return Err("Rolling checkpoint omitted the continuing commitments section; original history retained".into());
     }
 
@@ -2245,20 +2201,25 @@ pub(crate) fn live_context_compaction_budget(
     agent_config: &crate::agent::AgentConfig,
     budget: ForegroundContextBudget,
 ) -> Result<(usize, usize), String> {
-    let threshold = (usable_context_tokens(agent_config, budget)?.saturating_mul(70) / 100).max(1);
+    let system = estimate_system_prompt_tokens(
+        agent_config,
+        budget.estimated_tool_count,
+        agent_config.context_summary.as_deref(),
+    );
+    let threshold = compaction_threshold(system, budget)?;
     // A fixed 2048-token floor can exceed a small model's entire available
     // window. Keep the recent-turn allowance proportional to this binding.
     Ok((threshold, (threshold / 2).max(1)))
 }
 
-fn usable_context_tokens(
-    agent_config: &crate::agent::AgentConfig,
+fn compaction_threshold(
+    system_tokens: usize,
     budget: ForegroundContextBudget,
 ) -> Result<usize, String> {
-    let system_tokens = estimate_system_prompt_tokens(agent_config, budget.estimated_tool_count);
     let reserved_tokens = system_tokens.saturating_add(budget.max_output_tokens);
     budget.context_window_tokens.checked_sub(reserved_tokens)
         .filter(|available| *available > 0)
+        .map(|available| (available.saturating_mul(70) / 100).max(1))
         .ok_or_else(|| format!(
             "Configured output budget ({}) and system prompt leave no room in the {} token context window",
             budget.max_output_tokens, budget.context_window_tokens
@@ -2271,21 +2232,7 @@ pub async fn send_message(
     app: AppHandle,
     req: SendMessageRequest,
 ) -> Result<Message, String> {
-    let id = req
-        .client_message_id
-        .clone()
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
-    send_message_impl(
-        &state,
-        Some(&app),
-        req,
-        None,
-        ForegroundUserTurn::Append,
-        None,
-        Some(id.clone()),
-        None,
-    )
-    .await
+    send_message_impl(&state, Some(&app), req).await
 }
 
 /// Dev HTTP is an adapter, not a second agent runtime.  It deliberately uses
@@ -2295,21 +2242,17 @@ pub(crate) async fn send_message_from_dev_http(
     state: &AppState,
     req: SendMessageRequest,
 ) -> Result<Message, String> {
-    let id = req
-        .client_message_id
-        .clone()
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
-    send_message_impl(
-        state,
-        None,
-        req,
-        None,
-        ForegroundUserTurn::Append,
-        None,
-        Some(id),
-        None,
-    )
-    .await
+    send_message_impl(state, None, req).await
+}
+
+async fn send_message_impl(
+    state: &AppState,
+    app: Option<&AppHandle>,
+    req: SendMessageRequest,
+) -> Result<Message, String> {
+    dispatch_foreground_turn(state, app, req, ForegroundTurnSource::Message)
+        .await?
+        .require_message()
 }
 
 /// Deliver one durable automation follow-up through the same Main-Agent turn
@@ -2324,38 +2267,37 @@ pub(crate) async fn run_supervised_follow_up(
     content: String,
     reply_id: String,
 ) -> Result<Message, String> {
-    send_message_impl(
+    run_supervised_follow_up_with_tool_mode(
         state,
-        Some(app),
-        SendMessageRequest {
-            session_id,
-            role: "user".to_string(),
-            content,
-            text_attachments: Vec::new(),
-            personality: None,
-            preferences: Some(supervised_follow_up_memory_defaults()),
-            thinking_effort: None,
-            model_override: None,
-            fast_mode: None,
-            client_message_id: None,
-            web_search_setup: None,
-        },
-        None,
-        ForegroundUserTurn::Preserve,
-        None,
-        None,
-        Some(reply_id),
+        app,
+        session_id,
+        content,
+        reply_id,
+        Box::new(always_admit_foreground_run),
+        ForegroundTurnToolMode::Standard,
     )
-    .await
+    .await?
+    .require_message()
 }
 
 /// Result of an internal follow-up whose caller supplied an atomic admission
 /// guard. `Skipped` is a normal policy outcome: no provisional reply, task run,
 /// or model invocation was created.
 #[derive(Debug)]
-pub(crate) enum SupervisedFollowUpOutcome {
+pub(crate) enum ForegroundMessageDispatch {
     Completed(Message),
     Skipped,
+}
+
+impl ForegroundMessageDispatch {
+    fn require_message(self) -> Result<Message, String> {
+        match self {
+            Self::Completed(message) => Ok(message),
+            Self::Skipped => {
+                Err("unconditional foreground message was unexpectedly skipped".into())
+            }
+        }
+    }
 }
 
 /// Execute a supervised follow-up only if its caller-owned admission guard
@@ -2369,7 +2311,7 @@ pub(crate) async fn run_supervised_follow_up_with_admission(
     content: String,
     reply_id: String,
     admission: ForegroundRunAdmissionGuard,
-) -> Result<SupervisedFollowUpOutcome, String> {
+) -> Result<ForegroundMessageDispatch, String> {
     run_supervised_follow_up_with_tool_mode(
         state,
         app,
@@ -2377,7 +2319,7 @@ pub(crate) async fn run_supervised_follow_up_with_admission(
         content,
         reply_id,
         admission,
-        crate::commands::foreground_turn_coordinator::ForegroundTurnToolMode::Standard,
+        ForegroundTurnToolMode::Standard,
     )
     .await
 }
@@ -2395,7 +2337,7 @@ pub(crate) async fn run_reviewed_delivery_follow_up_with_admission(
     reply_id: String,
     delivery_id: String,
     admission: ForegroundRunAdmissionGuard,
-) -> Result<SupervisedFollowUpOutcome, String> {
+) -> Result<ForegroundMessageDispatch, String> {
     run_supervised_follow_up_with_tool_mode(
         state,
         app,
@@ -2403,9 +2345,7 @@ pub(crate) async fn run_reviewed_delivery_follow_up_with_admission(
         content,
         reply_id,
         admission,
-        crate::commands::foreground_turn_coordinator::ForegroundTurnToolMode::ReviewedDeliverySummary {
-            delivery_id,
-        },
+        ForegroundTurnToolMode::ReviewedDeliverySummary { delivery_id },
     )
     .await
 }
@@ -2427,9 +2367,9 @@ async fn run_supervised_follow_up_with_tool_mode(
     content: String,
     reply_id: String,
     admission: ForegroundRunAdmissionGuard,
-    tool_mode: crate::commands::foreground_turn_coordinator::ForegroundTurnToolMode,
-) -> Result<SupervisedFollowUpOutcome, String> {
-    match send_message_impl_with_admission(
+    tool_mode: ForegroundTurnToolMode,
+) -> Result<ForegroundMessageDispatch, String> {
+    dispatch_foreground_turn(
         state,
         Some(app),
         SendMessageRequest {
@@ -2445,27 +2385,40 @@ async fn run_supervised_follow_up_with_tool_mode(
             client_message_id: None,
             web_search_setup: None,
         },
-        None,
-        ForegroundUserTurn::Preserve,
-        None,
-        None,
-        Some(reply_id),
-        Some(admission),
-        tool_mode,
-        false,
+        ForegroundTurnSource::Supervised {
+            reply_id,
+            admission,
+            tool_mode,
+        },
     )
-    .await?
-    {
-        ForegroundMessageDispatch::Completed(message) => {
-            Ok(SupervisedFollowUpOutcome::Completed(message))
-        }
-        ForegroundMessageDispatch::Skipped => Ok(SupervisedFollowUpOutcome::Skipped),
-    }
+    .await
 }
 
-enum ForegroundMessageDispatch {
-    Completed(Message),
-    Skipped,
+enum TaskContinuationTrigger {
+    Explicit,
+    Restart(String),
+    AfterApproval {
+        output: Option<Box<ConfirmedToolOutput>>,
+        cancellation: ToolCancellation,
+    },
+}
+
+enum ForegroundTurnSource {
+    Message,
+    Edit {
+        message_id: String,
+    },
+    Continue {
+        goal: String,
+        reply_id: String,
+        admission: ForegroundRunAdmissionGuard,
+        trigger: TaskContinuationTrigger,
+    },
+    Supervised {
+        reply_id: String,
+        admission: ForegroundRunAdmissionGuard,
+        tool_mode: ForegroundTurnToolMode,
+    },
 }
 
 fn always_admit_foreground_run(
@@ -2474,95 +2427,23 @@ fn always_admit_foreground_run(
     Ok(ForegroundRunAdmission::Start)
 }
 
-/// Bind a session to the first explicitly resolved provider/model. A later
-/// mismatch is a user-visible session boundary, never an implicit failover.
-fn bind_session_provider(
-    state: &AppState,
-    session_id: &str,
-    provider: &str,
-    model: &str,
-    now: i64,
-) -> Result<(), String> {
-    let conn = state.db.lock().map_err(|error| error.to_string())?;
-    bind_session_provider_in_conn(&conn, session_id, provider, model, now)
-}
-
-fn bind_session_provider_in_conn(
-    conn: &rusqlite::Connection,
-    session_id: &str,
-    provider: &str,
-    model: &str,
-    now: i64,
-) -> Result<(), String> {
-    if provider.trim().is_empty() || model.trim().is_empty() {
-        return Err(
-            "Provider and model must be configured before starting an agent session".to_string(),
-        );
-    }
-
-    // Always overwrite the binding so that model changes in Settings take effect
-    // for the current session without requiring a restart.
-    conn.execute(
-        "UPDATE sessions SET agent_provider = ?1, agent_model = ?2, updated_at = ?3 WHERE id = ?4",
-        params![provider, model, now, session_id],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-/// Execute one bounded agent slice.  Public entry points decide how a slice is
-/// initiated; the runner itself never becomes a background task scheduler.
-async fn send_message_impl(
-    state: &AppState,
-    app: Option<&AppHandle>,
-    req: SendMessageRequest,
-    continuation_goal: Option<String>,
-    user_turn: ForegroundUserTurn,
-    history_before_created_at: Option<i64>,
-    // `user_message_id`: the ID of the user message being replied to.
-    // Normal send: the auto-inserted user message's ID (`id` above).
-    // Edit-and-resend: the existing user message ID (passed from caller).
-    user_message_id: Option<String>,
-    // Internal supervised follow-ups reserve this before dispatch so a crash
-    // can be reconciled without replaying a potentially side-effecting turn.
-    reply_id: Option<String>,
-) -> Result<Message, String> {
-    match send_message_impl_with_admission(
-        state,
-        app,
-        req,
-        continuation_goal,
-        user_turn,
-        history_before_created_at,
-        user_message_id,
-        reply_id,
-        None,
-        crate::commands::foreground_turn_coordinator::ForegroundTurnToolMode::Standard,
-        false,
-    )
-    .await?
-    {
-        ForegroundMessageDispatch::Completed(message) => Ok(message),
-        ForegroundMessageDispatch::Skipped => {
-            Err("unconditional foreground message was unexpectedly skipped".to_string())
-        }
+fn foreground_model_request(req: &SendMessageRequest, now: i64) -> ForegroundModelRequest<'_> {
+    ForegroundModelRequest {
+        session_id: &req.session_id,
+        requested_thinking_effort: req.thinking_effort.as_deref(),
+        model_override: req.model_override.as_deref(),
+        fast_mode: req.fast_mode,
+        now,
     }
 }
 
-async fn send_message_impl_with_admission(
+async fn dispatch_foreground_turn(
     state: &AppState,
     app: Option<&AppHandle>,
     req: SendMessageRequest,
-    continuation_goal: Option<String>,
-    user_turn: ForegroundUserTurn,
-    history_before_created_at: Option<i64>,
-    user_message_id: Option<String>,
-    reply_id: Option<String>,
-    admission: Option<ForegroundRunAdmissionGuard>,
-    tool_mode: crate::commands::foreground_turn_coordinator::ForegroundTurnToolMode,
-    explicit_continuation: bool,
+    source: ForegroundTurnSource,
 ) -> Result<ForegroundMessageDispatch, String> {
-    if user_turn != ForegroundUserTurn::Replace {
+    if !matches!(source, ForegroundTurnSource::Edit { .. }) {
         foreground_text_attachments::validate_turn(&req.role, &req.content, &req.text_attachments)?;
     }
     // The chat parser can carry a short-lived Web Search setup envelope so a
@@ -2584,22 +2465,7 @@ async fn send_message_impl_with_admission(
 
     let (run_permit, cancellation) = state.steering.try_start_running_run(&req.session_id)?;
     let session_id = req.session_id.clone();
-    let dispatch = send_message_after_run_admission(
-        state,
-        app,
-        req,
-        continuation_goal,
-        user_turn,
-        history_before_created_at,
-        user_message_id,
-        reply_id,
-        admission,
-        tool_mode,
-        explicit_continuation,
-        None,
-        cancellation,
-    )
-    .await;
+    let dispatch = run_foreground_turn_in_slot(state, app, req, source, cancellation).await;
     // The foreground permit is the session's mutual-exclusion boundary. Drop
     // it before waking a deferred follow-up so that retry cannot immediately
     // observe the same session as busy again.
@@ -2631,36 +2497,33 @@ fn complete_unavailable_foreground_reply(
 /// Execute the durable foreground slice after its session execution slot has
 /// been acquired. The outer seam owns the permit lifetime so every success,
 /// skip, and error path releases it before considering a deferred follow-up.
-async fn send_message_after_run_admission(
+async fn run_foreground_turn_in_slot(
     state: &AppState,
     app: Option<&AppHandle>,
     mut req: SendMessageRequest,
-    continuation_goal: Option<String>,
-    user_turn: ForegroundUserTurn,
-    history_before_created_at: Option<i64>,
-    user_message_id: Option<String>,
-    reply_id: Option<String>,
-    admission: Option<ForegroundRunAdmissionGuard>,
-    tool_mode: crate::commands::foreground_turn_coordinator::ForegroundTurnToolMode,
-    explicit_continuation: bool,
-    confirmed_output: Option<crate::commands::foreground_turn_coordinator::ConfirmedToolOutput>,
+    source: ForegroundTurnSource,
     cancellation: ToolCancellation,
 ) -> Result<ForegroundMessageDispatch, String> {
     let now = Utc::now().timestamp();
-    let is_task_continuation = continuation_goal.is_some();
+    let is_task_continuation = matches!(source, ForegroundTurnSource::Continue { .. });
     let notify_chat_reply =
-        req.role == "user" && (user_turn != ForegroundUserTurn::Preserve || is_task_continuation);
-    // Normal send: caller (send_message) supplies `user_message_id`, which becomes
-    // both the persisted user message id and the assistant reply's parent_id.
-    // Continuations / edit-and-resend also supply it from outside. If absent
-    // (rare — e.g. internal continuation flows), generate a fresh id so the
-    // assistant reply still points at the freshly inserted user message.
-    let id = user_message_id
-        .clone()
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
-    // Allocate the assistant message ID before the loop so its durable event
-    // journal and eventual task_run share one stable run identifier.
-    let reply_id = reply_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        req.role == "user" && !matches!(source, ForegroundTurnSource::Supervised { .. });
+    let new_id = || Uuid::new_v4().to_string();
+    let (user_turn, id) = match &source {
+        ForegroundTurnSource::Message => (
+            ForegroundUserTurn::Append,
+            req.client_message_id.clone().unwrap_or_else(new_id),
+        ),
+        ForegroundTurnSource::Edit { message_id } => {
+            (ForegroundUserTurn::Replace, message_id.clone())
+        }
+        _ => (ForegroundUserTurn::Preserve, new_id()),
+    };
+    let reply_id = match &source {
+        ForegroundTurnSource::Continue { reply_id, .. }
+        | ForegroundTurnSource::Supervised { reply_id, .. } => reply_id.clone(),
+        _ => new_id(),
+    };
     let session_id = req.session_id.clone();
     // Create Tauri event emitter for real-time frontend updates
     let transport_emitter: Arc<dyn AgentEventEmitter> = match app {
@@ -2685,36 +2548,64 @@ async fn send_message_after_run_admission(
     } else {
         run_store
     };
-    let admission = admission
-        .unwrap_or_else(|| Box::new(always_admit_foreground_run) as ForegroundRunAdmissionGuard);
     let model_factory = ForegroundModelFactory::new(app, state);
-    let (prepared_continuation_model, admission) = if explicit_continuation {
-        // Preparation does not bind the session or dispatch inference. Keep
-        // the last resumable leaf available if configuration is still down.
-        let model = model_factory
-            .prepare_explicit_continuation(ForegroundModelRequest {
-                session_id: &session_id,
-                requested_thinking_effort: req.thinking_effort.as_deref(),
-                model_override: req.model_override.as_deref(),
-                fast_mode: req.fast_mode,
-                now,
-            })
-            .map_err(|_| "模型暂时不可用。请检查模型设置，恢复连接后返回此任务继续。".to_owned())?;
-        let identity = model.identity.clone();
-        let binding_session = session_id.clone();
-        let admission: ForegroundRunAdmissionGuard = Box::new(move |tx| {
-            let decision = admission(tx)?;
-            if decision == ForegroundRunAdmission::Continue {
-                bind_model_identity_in_conn(tx, &binding_session, &identity, now)
-                    .map_err(|error| error.to_string())?;
+    let mut prepared_continuation_model = None;
+    let mut confirmed_output = None;
+    let mut tool_mode = ForegroundTurnToolMode::Standard;
+    let (goal, admission): (_, ForegroundRunAdmissionGuard) = match source {
+        ForegroundTurnSource::Message | ForegroundTurnSource::Edit { .. } => {
+            (req.content.clone(), Box::new(always_admit_foreground_run))
+        }
+        ForegroundTurnSource::Supervised {
+            admission,
+            tool_mode: mode,
+            ..
+        } => {
+            tool_mode = mode;
+            (req.content.clone(), admission)
+        }
+        ForegroundTurnSource::Continue {
+            goal,
+            admission,
+            trigger,
+            ..
+        } => match trigger {
+            mode @ (TaskContinuationTrigger::Explicit | TaskContinuationTrigger::Restart(_)) => {
+                // Keep the resumable leaf available until its model is ready.
+                let model = model_factory
+                    .prepare_explicit_continuation(foreground_model_request(&req, now))
+                    .map_err(|_| {
+                        "模型暂时不可用。请检查模型设置，恢复连接后返回此任务继续。".to_owned()
+                    })?;
+                let identity = model.identity.clone();
+                let binding_session = session_id.clone();
+                prepared_continuation_model = Some(model);
+                (
+                    goal,
+                    Box::new(move |tx| {
+                        let decision = admission(tx)?;
+                        if decision == ForegroundRunAdmission::Continue {
+                            if let TaskContinuationTrigger::Restart(source) = mode {
+                                super::foreground_run_store::restart::claim(
+                                    tx,
+                                    &binding_session,
+                                    &source,
+                                    &identity,
+                                )?;
+                            }
+                            bind_model_identity_in_tx(tx, &binding_session, &identity, now)
+                                .map_err(|error| error.to_string())?;
+                        }
+                        Ok(decision)
+                    }),
+                )
             }
-            Ok(decision)
-        });
-        (Some(model), admission)
-    } else {
-        (None, admission)
+            TaskContinuationTrigger::AfterApproval { output, .. } => {
+                confirmed_output = output.map(|output| *output);
+                (goal, admission)
+            }
+        },
     };
-    let goal = continuation_goal.unwrap_or_else(|| req.content.clone());
     let foreground_run = match run_store.begin_with_admission(
         BeginForegroundTurn {
             session_id: session_id.clone(),
@@ -2753,16 +2644,9 @@ async fn send_message_after_run_admission(
         crate::commands::foreground_context_assembler::ForegroundContextAssembler::load_config(state, &req, &goal)?;
     // Bind once before preparation: summary inference, budget and execution
     // must use the same model even if settings change during this turn.
-    let model_request = ForegroundModelRequest {
-        session_id: &session_id,
-        requested_thinking_effort: req.thinking_effort.as_deref(),
-                model_override: req.model_override.as_deref(),
-                fast_mode: req.fast_mode,
-        now,
-    };
+    let model_request = foreground_model_request(&req, now);
     let append = user_turn == ForegroundUserTurn::Append
-        && req.role == "user"
-        && matches!(&tool_mode, crate::commands::foreground_turn_coordinator::ForegroundTurnToolMode::Standard);
+        && req.role == "user";
     let (resolved_model, plan_append) = match if let Some(model) = prepared_continuation_model {
         Ok((model, false))
     } else if append {
@@ -2795,7 +2679,7 @@ async fn send_message_after_run_admission(
                     crate::commands::foreground_turn_coordinator::ForegroundTurnToolMode::Standard => None,
                     crate::commands::foreground_turn_coordinator::ForegroundTurnToolMode::ReviewedDeliverySummary {delivery_id} => Some(delivery_id.as_str()),
                 },
-                history_before_created_at: history_before_created_at.unwrap_or(foreground_run.history_before_created_at),
+                history_before_created_at: foreground_run.history_before_created_at,
                 budget: crate::commands::foreground_context_assembler::ForegroundContextBudget {
                     context_window_tokens: resolved_model.context_window_tokens,
                     max_output_tokens: resolved_model.max_output_tokens,
@@ -2922,6 +2806,10 @@ async fn send_message_after_run_admission(
                     )
                 {
                     eprintln!("[ForegroundTurn] {notification_error}");
+                }
+                // This turn may have superseded an older pending approval.
+                if let Some(app) = app.filter(|_| notify_chat_reply) {
+                    super::chat_reply_notification::announce_chat_replies_update(app);
                 }
             }
             Err(error)
@@ -3106,6 +2994,9 @@ pub async fn resolve_agent_confirmation(
     .map_err(|_| {
         "Confirmation task was interrupted; inspect the target before continuing".to_string()
     })??;
+    // The decision has settled. Refresh the in-app marker now, even if
+    // the follow-up model request takes time, or rejection ends the turn.
+    super::chat_reply_notification::announce_chat_replies_update(&app);
     let state = app.state::<AppState>();
     complete_confirmation_execution(&state, Some(&app), req.request, execution, req.interaction)
         .await
@@ -3154,6 +3045,12 @@ pub(crate) async fn continue_agent_task_from_input(
     app: Option<&AppHandle>,
     input: ContinueAgentTaskInput,
 ) -> Result<Message, String> {
+    if input.automatic {
+        if input.results_only {
+            return Err("无法自动接续已完成的任务。".into());
+        }
+        return continue_task(state, app, input.continuation, true).await;
+    }
     if input.results_only {
         results_reply::answer(state, app, input.continuation).await
     } else {
@@ -3186,38 +3083,67 @@ pub(crate) async fn continue_agent_task_impl(
     app: Option<&AppHandle>,
     req: impl Into<InteractiveContinuation<ContinueAgentTaskRequest>>,
 ) -> Result<Message, String> {
+    continue_task(state, app, req.into(), false).await
+}
+
+async fn continue_task(
+    state: &AppState,
+    app: Option<&AppHandle>,
+    input: InteractiveContinuation<ContinueAgentTaskRequest>,
+    automatic: bool,
+) -> Result<Message, String> {
     let InteractiveContinuation {
         request: req,
         interaction,
-    } = req.into();
-    let continuation = prepare_task_continuation(state, &req.session_id, &req.message_id)?;
-    let reply_id = Uuid::new_v4().to_string();
-    let admission = task_continuation_admission(
-        state,
-        &req.session_id,
-        &req.message_id,
-        &reply_id,
-        TaskContinuationKind::Explicit,
-        None,
-    )?;
-    match send_message_impl_with_admission(
-        state,
-        app,
-        task_continuation_request(req.session_id, continuation.content, interaction),
-        Some(continuation.goal),
-        ForegroundUserTurn::Preserve,
-        None,
-        None,
-        Some(reply_id),
-        Some(admission),
-        crate::commands::foreground_turn_coordinator::ForegroundTurnToolMode::Standard,
-        true,
-    )
-    .await?
-    {
+    } = input;
+    let trigger = if automatic {
+        TaskContinuationTrigger::Restart(req.message_id.clone())
+    } else {
+        TaskContinuationTrigger::Explicit
+    };
+    let (request, source) =
+        prepare_task_turn(state, req.session_id, &req.message_id, interaction, trigger)?;
+    match dispatch_foreground_turn(state, app, request, source).await? {
         ForegroundMessageDispatch::Completed(message) => Ok(message),
         ForegroundMessageDispatch::Skipped => Err("任务未继续，请重新检查当前状态。".into()),
     }
+}
+
+fn prepare_task_turn(
+    state: &AppState,
+    session_id: String,
+    source_id: &str,
+    interaction: ForegroundInteractionPayload,
+    trigger: TaskContinuationTrigger,
+) -> Result<(SendMessageRequest, ForegroundTurnSource), String> {
+    let mut continuation = prepare_task_continuation(state, &session_id, source_id)?;
+    if matches!(trigger, TaskContinuationTrigger::Restart(_)) {
+        continuation.content.push_str("\n上次等待模型时应用退出。接着未完成的部分做，先读回涉及的文件，以当前文件为准，保留离线期间的手改。不要重新执行已完成的操作。");
+    }
+    let reply_id = Uuid::new_v4().to_string();
+    let kind = match &trigger {
+        TaskContinuationTrigger::Explicit | TaskContinuationTrigger::Restart(_) => {
+            TaskContinuationKind::Explicit
+        }
+        TaskContinuationTrigger::AfterApproval {
+            output: Some(_),
+            cancellation,
+        } => TaskContinuationKind::Image(cancellation.clone()),
+        TaskContinuationTrigger::AfterApproval {
+            output: None,
+            cancellation,
+        } => TaskContinuationKind::Confirmed(cancellation.clone()),
+    };
+    let admission = task_continuation_admission(state, &session_id, source_id, &reply_id, kind)?;
+    Ok((
+        task_continuation_request(session_id, continuation.content, interaction),
+        ForegroundTurnSource::Continue {
+            goal: continuation.goal,
+            reply_id,
+            admission,
+            trigger,
+        },
+    ))
 }
 
 #[tauri::command]
@@ -3227,6 +3153,9 @@ pub async fn cancel_agent_task(
     req: CancelAgentTaskRequest,
 ) -> Result<(), String> {
     let result = cancel_agent_task_impl(&state, &req.session_id, &req.message_id);
+    if result.is_ok() {
+        super::chat_reply_notification::announce_chat_replies_update(&app);
+    }
     if !state.steering.has_active_run(&req.session_id)? {
         state
             .foreground_automation_pump
@@ -3360,7 +3289,7 @@ pub(crate) async fn edit_and_resend_message_impl(
     let content = req.content.trim().to_string();
     // Session admission precedes all mutations. The run store replaces the
     // original branch and reserves its reply in one SQLite transaction.
-    send_message_impl(
+    dispatch_foreground_turn(
         state,
         app,
         SendMessageRequest {
@@ -3376,18 +3305,12 @@ pub(crate) async fn edit_and_resend_message_impl(
             client_message_id: None,
             web_search_setup: None,
         },
-        None,
-        ForegroundUserTurn::Replace,
-        None,
-        // The frontend has already rendered this user turn optimistically.
-        // Reinsert it under the same durable ID after pruning its old branch;
-        // otherwise a refresh replaces the visible row with a different ID and
-        // can briefly (or permanently after an overlapping reload) drop the
-        // edited turn from the active transcript.
-        Some(req.message_id),
-        None,
+        ForegroundTurnSource::Edit {
+            message_id: req.message_id,
+        },
     )
-    .await
+    .await?
+    .require_message()
 }
 
 // ─── AgentConfig builder ──────────────────────────────────────────────────────
@@ -3469,6 +3392,14 @@ pub(crate) fn foreground_interaction_style(
     })
 }
 
+/// Only for optional context. Controls, workspace and saved rules must still load.
+fn optional_memory<T: Default, E>(incomplete: &mut bool, result: Result<T, E>) -> T {
+    result.unwrap_or_else(|_| {
+        *incomplete = true;
+        T::default()
+    })
+}
+
 /// Build an AgentConfig from the incoming request and database state.
 /// Merges frontend personality/preferences with DB profile and relevant memories.
 pub(crate) fn build_agent_config(
@@ -3478,7 +3409,6 @@ pub(crate) fn build_agent_config(
     // Resolve the work directory before holding the DB guard; it uses the same mutex.
     let work_dir = crate::commands::file::resolve_work_dir(state, Some(&req.session_id)).ok();
     let conn = state.db.lock().map_err(|e| e.to_string())?;
-    let profile = fetch_profile(&conn);
     let mut config =
         foreground_interaction_style(req.personality.as_ref(), req.preferences.as_ref())?;
     let preferences = &mut config.preferences;
@@ -3494,63 +3424,40 @@ pub(crate) fn build_agent_config(
         req.preferences.as_ref().and_then(|p| p.evolution_enabled),
     )?;
 
-    // ── Fetch relevant memories (Phase 5: Memory Recall) ─────────────────────
-    let memory_enabled = preferences.use_long_term_memory;
-    let saved_constraint_context = if memory_enabled {
-        crate::agent::extensions::constraint::saved_constraint_context(&conn)?
-    } else {
-        None
-    };
-    let relevant_memories = if memory_enabled {
-        fetch_relevant_memories(&conn, &req.content)?
-    } else {
-        Vec::new()
-    };
-
-    // ── Fetch core memory blocks (Issue #25) ───────────────────────────────
-    let core_memories = if memory_enabled {
-        fetch_core_memories(&*conn)
-    } else {
-        Vec::new()
-    };
-
-    // ── Fetch latest context summary for this session (Issue #35) ─────────
-    let context_summary = fetch_latest_summary(&conn, &req.session_id)?;
-    let workspace_context = workspace_context_for_session(&conn, &req.session_id)?;
-
-    // ── Fetch knowledge graph context (Issue #37 Phase 4) ──────────────────
-    let graph_ctx = if memory_enabled {
-        crate::knowledge_graph::get_graph_context(&conn, &req.content, 2)
-    } else {
-        String::new()
-    };
-    let knowledge_graph_context = if graph_ctx.is_empty() {
-        None
-    } else {
-        Some(graph_ctx)
-    };
-
-    let adaptive_projection = if memory_enabled && preferences.evolution_enabled {
-        crate::agent::adaptive_constraints::project_for_task(&conn, &req.session_id, &req.content)?
-    } else {
-        Default::default()
-    };
-
-    Ok(AgentConfig {
-        profile,
-        relevant_memories,
-        saved_constraint_context,
-        adaptive_constraints: adaptive_projection.records,
-        adaptive_constraints_omitted: adaptive_projection.omitted,
-        adaptive_constraints_task_matches: adaptive_projection.task_matches,
-        skill_instructions: Vec::new(),
-        core_memories,
-        knowledge_graph_context,
-        context_summary,
-        workspace_context,
-        work_dir,
-        ..config
-    })
+    // The active history window supplies the summary, with the same branch and
+    // cutoff as the messages. No history scan is needed to configure a turn.
+    config.workspace_context = workspace_context_for_session(&conn, &req.session_id)?;
+    config.work_dir = work_dir;
+    if preferences.use_long_term_memory {
+        config.saved_constraint_context =
+            crate::agent::extensions::constraint::saved_constraint_context(&conn)?;
+        let incomplete = &mut config.memory_context_incomplete;
+        config.profile = optional_memory(
+            incomplete,
+            crate::commands::memory::read_user_profile(&conn),
+        );
+        config.relevant_memories =
+            optional_memory(incomplete, fetch_relevant_memories(&conn, &req.content));
+        config.core_memories = optional_memory(incomplete, fetch_core_memories(&conn));
+        config.knowledge_graph_context = optional_memory(
+            incomplete,
+            crate::knowledge_graph::get_graph_context(&conn, &req.content),
+        );
+        if preferences.evolution_enabled {
+            let projection = optional_memory(
+                incomplete,
+                crate::agent::adaptive_constraints::project_for_task(
+                    &conn,
+                    &req.session_id,
+                    &req.content,
+                ),
+            );
+            config.adaptive_constraints = projection.records;
+            config.adaptive_constraints_omitted = projection.omitted;
+            config.adaptive_constraints_task_matches = projection.task_matches;
+        }
+    }
+    Ok(config)
 }
 
 fn workspace_context_for_session(
@@ -3575,61 +3482,20 @@ fn workspace_context_for_session(
     }))
 }
 
-/// Fetch user profile from the database
-fn fetch_profile(conn: &std::sync::MutexGuard<rusqlite::Connection>) -> Option<UserProfile> {
-    let result = conn.query_row(
-        "SELECT name, preferences, habits, background FROM profile WHERE id = 1",
-        [],
-        |r| {
-            Ok(UserProfile {
-                name: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                preferences: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                habits: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                background: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-            })
-        },
-    );
-
-    match result {
-        Ok(profile) => {
-            if profile.name.is_empty() && profile.background.is_empty() {
-                None
-            } else {
-                Some(profile)
-            }
-        }
-        Err(_) => None,
-    }
-}
-
-/// Fetch the latest context summary for a session (Issue #35).
-fn fetch_latest_summary(
-    conn: &rusqlite::Connection,
-    session_id: &str,
-) -> Result<Option<String>, String> {
-    crate::commands::foreground_history::ConversationWindow::load(conn, session_id, i64::MAX)
-        .map(|window| window.summary)
-}
-
 /// Fetch core memory blocks for persistent identity/context.
-fn fetch_core_memories(conn: &rusqlite::Connection) -> Vec<crate::agent::config::CoreMemoryBlock> {
-    let mut stmt = match conn.prepare(
+fn fetch_core_memories(conn: &Connection) -> rusqlite::Result<Vec<CoreMemoryBlock>> {
+    let mut stmt = conn.prepare(
         "SELECT block_type, label, content, importance FROM core_memory_blocks ORDER BY importance DESC",
-    ) {
-        Ok(s) => s,
-        Err(_) => return Vec::new(),
-    };
-    stmt.query_map([], |r| {
-        Ok(crate::agent::config::CoreMemoryBlock {
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(CoreMemoryBlock {
             block_type: r.get(0)?,
             label: r.get(1)?,
             content: r.get(2)?,
             importance: r.get::<_, Option<i32>>(3)?.unwrap_or(5),
         })
-    })
-    .unwrap()
-    .filter_map(|r| r.ok())
-    .collect()
+    })?;
+    rows.collect()
 }
 
 /// Main and explicit recall use the same bounded, source-filtered retrieval.
@@ -3642,6 +3508,7 @@ fn fetch_relevant_memories(
             records
                 .into_iter()
                 .map(|memory| MemoryContext {
+                    knowledge_id: (memory.category == "knowledge").then_some(memory.id),
                     category: memory.category,
                     content: memory.content,
                     importance: memory.importance,
@@ -3652,6 +3519,12 @@ fn fetch_relevant_memories(
 
 #[cfg(test)]
 mod tests {
+    mod checkpoints;
+    #[cfg(not(feature = "desktop-e2e"))]
+    mod memory_journey;
+
+    use crate::commands::foreground_history::private_protocol_edit_fixture;
+
     #[test]
     fn structured_unknown_receipts_are_not_classified_as_legacy_confirmations() {
         for stdout in [
@@ -3672,13 +3545,67 @@ mod tests {
     use super::*;
     use crate::db::migrate;
 
+    #[tokio::test]
+    async fn unreadable_saved_constraint_keeps_the_reserved_reply_visible_and_resumable() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("memory-failure.sqlite3");
+        let conn = crate::db::init(&path).unwrap();
+        migrate(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO sessions(id,title,created_at,updated_at) VALUES('s','test',1,1);
+             INSERT INTO memories(id,scope,category,content,importance,forget_stage,created_at,updated_at)
+               VALUES('invalid','global','constraint',x'01',5,'active',1,1);
+             CREATE TRIGGER unexpected_model BEFORE UPDATE OF agent_provider ON sessions
+               BEGIN SELECT RAISE(ABORT,'unexpected model binding'); END;",
+        ).unwrap();
+        let state = app_state_from_connection(conn);
+        let request = serde_json::from_value(serde_json::json!({
+            "sessionId": "s", "clientMessageId": "user-1", "role": "user",
+            "content": "hello", "preferences": { "useLongTermMemory": true }
+        }))
+        .unwrap();
+        let error = send_message_from_dev_http(&state, request)
+            .await
+            .unwrap_err();
+        assert!(error.contains("约束读取失败"), "{error}");
+        drop(state);
+
+        let reopened = app_state_from_connection(crate::db::init(&path).unwrap());
+        let messages = ForegroundRunStore::new(reopened.db.clone())
+            .project_session("s")
+            .unwrap();
+        let [user, reply] = messages.as_slice() else {
+            panic!("expected one visible turn")
+        };
+        assert_eq!(user.id, "user-1");
+        assert_eq!(reply.parent_id.as_deref(), Some("user-1"));
+        assert_eq!(reply.role, "assistant");
+        assert!(reply.content.contains("可以继续"));
+        let task = reply.task_run.as_ref().unwrap();
+        assert_eq!(
+            (&task.id, task.status.as_str()),
+            (&reply.id, "needs_attention")
+        );
+        assert!(task.resumable);
+        let conn = reopened.db.lock().unwrap();
+        let counts: (usize, usize, usize, usize) = conn.query_row(
+            "SELECT (SELECT count(*) FROM task_runs WHERE session_id='s'),
+                    (SELECT count(*) FROM messages WHERE session_id='s' AND is_provisional!=0),
+                    (SELECT count(*) FROM agent_steps WHERE session_id='s'),
+                    (SELECT count(*) FROM agent_run_events WHERE session_id='s'
+                     AND event_type IN ('AgentStart','ToolExecutionStart','ExternalToolDispatchReserved'))",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ).unwrap();
+        assert_eq!(counts, (1, 0, 0, 0));
+    }
+
     #[cfg(not(feature = "desktop-e2e"))]
     #[tokio::test]
-    async fn daily_model_failure_reopens_and_only_resends_on_a_new_user_turn() {
+    async fn daily_recovery_retries_only_interrupted_inference_and_rejects_duplicate_user_turns() {
         use serde_json::json;
         use std::time::Duration;
 
-        const TEST: &str = "commands::message::tests::daily_model_failure_reopens_and_only_resends_on_a_new_user_turn";
+        const TEST: &str = "commands::message::tests::daily_recovery_retries_only_interrupted_inference_and_rejects_duplicate_user_turns";
         const PROBE: &str = "ANGELBOT_PRIVATE_MAIN_RECOVERY_PROBE";
         const ROOT: &str = "ANGELBOT_PRIVATE_VERIFY_CONFIG_DIR";
         if std::env::var_os(PROBE).is_none() {
@@ -3741,6 +3668,15 @@ mod tests {
         )
         .unwrap();
         let mock = std::thread::spawn(move || {
+            // Exhaust both reconnects on the second turn. The fourth
+            // recovers in place, without accepting a duplicate user turn.
+            let second = (
+                200,
+                "text/event-stream",
+                interrupted.clone(),
+                "第二个请求：请只回复文字。",
+            );
+            let mut previous_request = None;
             for (status, mime, response, user_content) in [
                 (
                     429,
@@ -3749,17 +3685,20 @@ mod tests {
                         .to_string(),
                     "第一个请求：请只回复文字。",
                 ),
-                (
-                    200,
-                    "text/event-stream",
-                    interrupted,
-                    "第二个请求：请只回复文字。",
-                ),
+                second.clone(),
+                second.clone(),
+                second,
                 (
                     200,
                     "text/event-stream",
                     malformed,
                     "第三个请求：请只回复文字。",
+                ),
+                (
+                    200,
+                    "text/event-stream",
+                    interrupted,
+                    "第四个请求：请只回复文字。",
                 ),
                 (
                     200,
@@ -3780,6 +3719,16 @@ mod tests {
                     "wrong or repeated inference for {user_content}"
                 );
                 assert!(!body.contains(partial) && !body.contains(diagnostic));
+                let input =
+                    serde_json::from_str::<serde_json::Value>(&body).unwrap()["input"].take();
+                assert!(input.is_array());
+                if let Some((previous, original)) =
+                    previous_request.replace((user_content, input.clone()))
+                {
+                    if previous == user_content {
+                        assert_eq!(input, original, "retry changed message history");
+                    }
+                }
                 request
                     .respond(
                         tiny_http::Response::from_string(response)
@@ -3852,7 +3801,21 @@ mod tests {
             .unwrap();
         assert_eq!(messages.len(), 8);
         assert_eq!(messages.last().unwrap().id, recovered.id);
+        assert_eq!(
+            messages.last().unwrap().parent_id.as_deref(),
+            Some("recovered")
+        );
+        assert_eq!(messages.last().unwrap().content, reply);
         let conn = reopened.db.lock().unwrap();
+        assert_eq!(
+            conn.query_row::<usize, _, _>(
+                "SELECT COUNT(*) FROM task_runs WHERE session_id = 'personal-main'",
+                [],
+                |row| row.get(0)
+            )
+            .unwrap(),
+            4
+        );
         for table in ["agent_steps", "automations"] {
             assert_eq!(
                 conn.query_row::<usize, _, _>(
@@ -4190,8 +4153,7 @@ data: [DONE]
         assert!(!rows[0].content.contains(&original));
     }
 
-    #[tokio::test]
-    async fn interactive_continuations_keep_persona_and_memory_choices_in_inference() {
+    async fn run_and_capture_system_prompt(config: AgentConfig, content: &str) -> String {
         struct Capture(Arc<Mutex<Vec<String>>>);
         #[async_trait::async_trait]
         impl crate::llm::LlmProvider for Capture {
@@ -4218,6 +4180,19 @@ data: [DONE]
                 })
             }
         }
+        let capture = Arc::new(Mutex::new(Vec::new()));
+        let runner = AgentRunner::new(Box::new(Capture(capture.clone())), config);
+        assert!(matches!(
+            runner.run(content, &[]).await,
+            crate::agent::AgentResponse::Text(reply) if reply == "Done"
+        ));
+        let mut prompts = capture.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        prompts.pop().unwrap()
+    }
+
+    #[tokio::test]
+    async fn interactive_continuations_keep_persona_and_memory_choices_in_inference() {
         let state = app_state_from_connection(private_protocol_edit_fixture());
         let interaction = serde_json::json!({
             "personality": {"name":"Mira", "supplement":"SELECTED_CONTINUATION_NOTES"},
@@ -4254,7 +4229,6 @@ data: [DONE]
         assert!(
             legacy.interaction.model_override.is_none() && legacy.interaction.fast_mode.is_none()
         );
-        let capture = Arc::new(Mutex::new(Vec::new()));
         for request in [
             original,
             task_continuation_request(
@@ -4276,18 +4250,10 @@ data: [DONE]
             let config = crate::commands::foreground_context_assembler::ForegroundContextAssembler::load_config(&state, &request, &request.content).unwrap();
             assert!(!config.preferences.use_long_term_memory);
             assert!(!config.preferences.evolution_enabled);
-            let runner = AgentRunner::new(Box::new(Capture(capture.clone())), config);
-            assert!(matches!(
-                runner.run(&request.content, &[]).await,
-                crate::agent::AgentResponse::Text(_)
-            ));
+            let prompt = run_and_capture_system_prompt(config, &request.content).await;
+            assert!(prompt.contains("SELECTED_CONTINUATION_NOTES"));
+            assert!(prompt.contains("Default to English"));
         }
-        let prompts = capture.lock().unwrap();
-        assert_eq!(prompts.len(), 3);
-        assert!(prompts
-            .iter()
-            .all(|prompt| prompt.contains("SELECTED_CONTINUATION_NOTES")
-                && prompt.contains("Default to English")));
     }
 
     #[test]
@@ -4343,57 +4309,173 @@ data: [DONE]
         assert_eq!(row, (1, "Existing user fact".into()));
     }
 
-    #[test]
-    fn checkpoint_facts_only_belong_to_the_summarized_message_prefix() {
-        let conn = private_protocol_edit_fixture();
-        for (run, message, updated) in [("old", "a1", 10), ("future", "a2", 20)] {
-            conn.execute("INSERT INTO task_runs(id,session_id,message_id,goal,status,plan,created_at,updated_at) VALUES(?1,'s',?2,'owned','completed','[]',1,?3)",params![run,message,updated]).unwrap();
-            let facts = if run == "old" {
-                serde_json::to_string(&TaskFacts::new("covered task")).unwrap()
-            } else {
-                "malformed future task facts".into()
-            };
-            conn.execute("INSERT INTO task_run_facts(task_run_id,session_id,message_id,facts_json,created_at,updated_at) VALUES(?1,'s',?2,?3,1,?4)",params![run,message,facts,updated]).unwrap();
-        }
-        let state = app_state_from_connection(conn);
-        let context = task_facts_compression_context(&state, "s", &["u1".into(), "a1".into()])
+    #[tokio::test]
+    async fn unreadable_core_memory_allows_main_reply_and_recovers_on_next_turn() {
+        use crate::commands::foreground_context_assembler::ForegroundContextAssembler;
+
+        let state = app_state_from_connection(private_protocol_edit_fixture());
+        let mut request: SendMessageRequest = serde_json::from_value(serde_json::json!({
+            "sessionId": "s", "role": "user", "content": "hello",
+            "preferences": {"useLongTermMemory": true}
+        }))
+        .unwrap();
+        let empty = build_agent_config(&state, &request).unwrap();
+        assert!(empty.core_memories.is_empty() && !empty.memory_context_incomplete);
+        state.db.lock().unwrap().execute_batch(
+            "UPDATE profile SET preferences='Healthy profile' WHERE id=1;
+             INSERT INTO core_memory_blocks(id,block_type,label,content,importance,created_at,updated_at)
+             VALUES ('high','rules','Block A','Fixture A',8,1,1),
+                    ('legacy','context','Block B','Fixture B',NULL,1,1);",
+        ).unwrap();
+        let blocks = build_agent_config(&state, &request).unwrap().core_memories;
+        assert_eq!(
+            blocks
+                .iter()
+                .map(|b| (b.label.as_str(), b.importance))
+                .collect::<Vec<_>>(),
+            [("Block A", 8), ("Block B", 5)]
+        );
+        state
+            .db
+            .lock()
             .unwrap()
+            .execute(
+                "UPDATE core_memory_blocks SET content=x'01' WHERE id='legacy'",
+                [],
+            )
             .unwrap();
-        let facts: serde_json::Value = serde_json::from_str(&context).unwrap();
-        assert_eq!(facts["scope"], "one_covered_task_run_only");
-        assert_eq!(facts["task_run_id"], "old");
-        assert_eq!(facts["message_id"], "a1");
-        assert_eq!(facts["goal"], "covered task");
-        assert_eq!(facts["verification_evidence"], serde_json::json!([]));
-        assert!(facts["pending_confirmation_tool"].is_null());
-        assert!(task_facts_compression_context(&state, "s", &["u1".into()])
+        let load = |request: &SendMessageRequest| {
+            ForegroundContextAssembler::load_config(&state, request, &request.content).unwrap()
+        };
+        let degraded = load(&request);
+        assert!(degraded.memory_context_incomplete && degraded.preferences.use_long_term_memory);
+        let prompt = run_and_capture_system_prompt(degraded, &request.content).await;
+        assert!(prompt.contains("Healthy profile"));
+        assert!(prompt.contains("部分长期记忆读取失败"));
+        assert!(!prompt.contains("Invalid column type"));
+
+        state
+            .db
+            .lock()
             .unwrap()
+            .execute(
+                "UPDATE core_memory_blocks SET content='Restored block' WHERE id='legacy'",
+                [],
+            )
+            .unwrap();
+        request.content = "你还记得哪些事？".into();
+        let recovered = load(&request);
+        assert!(!recovered.memory_context_incomplete);
+        let prompt = run_and_capture_system_prompt(recovered, &request.content).await;
+        assert!(prompt.contains("Restored block"));
+        assert!(!prompt.contains("部分长期记忆读取失败"));
+
+        state
+            .db
+            .lock()
+            .unwrap()
+            .execute("DROP TABLE core_memory_blocks", [])
+            .unwrap();
+        assert!(load(&request).memory_context_incomplete);
+        request.preferences.as_mut().unwrap().use_long_term_memory = Some(false);
+        let disabled = load(&request);
+        assert!(disabled.core_memories.is_empty() && !disabled.memory_context_incomplete);
+    }
+
+    #[test]
+    fn main_memory_context_reads_partial_profiles_and_respects_the_memory_switch() {
+        let state = app_state_from_connection(private_protocol_edit_fixture());
+        let mut request: SendMessageRequest = serde_json::from_value(serde_json::json!({
+            "sessionId": "s", "role": "user", "content": "hello",
+            "preferences": {"useLongTermMemory": true}
+        }))
+        .unwrap();
+        assert!(build_agent_config(&state, &request)
+            .unwrap()
+            .profile
             .is_none());
-        assert!(task_facts_compression_context(&state, "s", &["a2".into()]).is_err());
+        state
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE profile SET preferences='Fixture preference' WHERE id=1",
+                [],
+            )
+            .unwrap();
+        let config = build_agent_config(&state, &request).unwrap();
+        assert!(
+            crate::agent::prompt::build_agent_system_prompt(&config, &[], &[])
+                .contains("Fixture preference")
+        );
+        state
+            .db
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM profile WHERE id=1", [])
+            .unwrap();
+        assert!(build_agent_config(&state, &request)
+            .unwrap()
+            .profile
+            .is_none());
+        state
+            .db
+            .lock()
+            .unwrap()
+            .execute("DROP TABLE profile", [])
+            .unwrap();
+        let degraded = build_agent_config(&state, &request).unwrap();
+        assert!(degraded.profile.is_none() && degraded.memory_context_incomplete);
+        request.preferences.as_mut().unwrap().use_long_term_memory = Some(false);
+        let disabled = build_agent_config(&state, &request).unwrap();
+        assert!(disabled.profile.is_none() && !disabled.memory_context_incomplete);
     }
 
-    struct CheckpointProvider {
-        text: String,
-        stop_reason: crate::llm::StopReason,
-        calls: std::sync::atomic::AtomicUsize,
-    }
+    #[test]
+    fn main_memory_context_isolates_optional_sources_and_keeps_saved_rules() {
+        for table in ["memories_fts", "knowledge_nodes", "adaptive_constraints"] {
+            let conn = private_protocol_edit_fixture();
+            conn.execute_batch(
+                "INSERT INTO memories(id,scope,category,content,importance,forget_stage,created_at,updated_at)
+                 VALUES ('fact','global','knowledge','Orchid reference',5,'active',1,1),
+                        ('rule','global','constraint','Keep originals',9,'active',1,1);",
+            ).unwrap();
+            crate::knowledge_graph::upsert_node(&conn, "plant", "topic", "Orchid", None).unwrap();
+            conn.execute(&format!("DROP TABLE {table}"), []).unwrap();
+            let state = app_state_from_connection(conn);
+            let mut request: SendMessageRequest = serde_json::from_value(serde_json::json!({
+                "sessionId":"s", "role":"user", "content":"Orchid",
+                "preferences":{"useLongTermMemory":true,"evolutionEnabled":true}
+            }))
+            .unwrap();
+            let config = build_agent_config(&state, &request).unwrap();
+            assert!(config.memory_context_incomplete, "{table}");
+            assert_eq!(config.relevant_memories.is_empty(), table == "memories_fts");
+            assert_eq!(
+                config.knowledge_graph_context.is_none(),
+                table == "knowledge_nodes"
+            );
+            assert_eq!(agent_execution_permission(&state).unwrap(), "ask");
+            if table == "adaptive_constraints" {
+                request.preferences.as_mut().unwrap().evolution_enabled = Some(false);
+                assert!(
+                    !build_agent_config(&state, &request)
+                        .unwrap()
+                        .memory_context_incomplete
+                );
+            }
 
-    #[async_trait::async_trait]
-    impl crate::llm::LlmProvider for CheckpointProvider {
-        fn name(&self) -> &str {
-            "owned-checkpoint"
-        }
-        async fn chat(
-            &self,
-            _: &[LlmMessage],
-            _: Option<&[crate::llm::ToolSchema]>,
-            _: Option<&crate::llm::ThinkingSettings>,
-        ) -> Result<crate::llm::LlmResponse, String> {
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(crate::llm::LlmResponse::Text {
-                text: self.text.clone(),
-                stop_reason: self.stop_reason.clone(),
-            })
+            state
+                .db
+                .lock()
+                .unwrap()
+                .execute("DROP TABLE profile", [])
+                .unwrap();
+            let config = build_agent_config(&state, &request).unwrap();
+            let prompt = crate::agent::prompt::build_agent_system_prompt(&config, &[], &[]);
+            assert!(prompt.contains("Keep originals"));
+            assert_eq!(prompt.matches("部分长期记忆读取失败").count(), 1);
+            assert!(!prompt.contains("no such table"));
         }
     }
 
@@ -4425,6 +4507,19 @@ data: [DONE]
         let configured = build_agent_config(&state, &request).unwrap();
         assert!(configured.preferences.use_long_term_memory);
         assert!(!configured.preferences.evolution_enabled);
+
+        state
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE settings SET value='malformed' WHERE key=?1",
+                [crate::commands::memory::MEMORY_CONTROLS_SETTING],
+            )
+            .unwrap();
+        assert!(build_agent_config(&state, &request)
+            .unwrap_err()
+            .contains("记忆开关格式无效"));
     }
 
     #[test]
@@ -4482,6 +4577,85 @@ data: [DONE]
                 );
             }
         }
+    }
+
+    #[test]
+    fn quiet_memory_selects_before_the_cutoff_and_keeps_explicit_inspection() {
+        use crate::agent::adaptive_constraints::{
+            record_explicit_preference, render_opening_preference_timeline,
+        };
+        use crate::fts::{recall_active_memories, MemoryRecallMode};
+        let conn = private_protocol_edit_fixture();
+        let weekly = "以后给新人写周报时，开头先交代一句项目背景。";
+        for (index, quote) in [
+            weekly,
+            "以后冲咖啡时少放糖。",
+            "以后给猫取名时用两个字。",
+            "以后周末露营用橘色便签。",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("quiet-{index}");
+            conn.execute("INSERT INTO messages(id,session_id,role,content,created_at) VALUES(?1,'s','user',?2,?3)",params![id,quote,index+10]).unwrap();
+            assert!(record_explicit_preference(&conn, "s", &id, quote, quote).unwrap());
+        }
+        let jazz = "午后听点爵士乐怎么样？";
+        conn.execute(
+            "INSERT INTO memories (id,scope,category,content,importance,source,forget_stage,created_at,updated_at)
+             VALUES ('music','global','fact','咖啡乐谱放在前台，周四下午去取。',5,'manual','active',1,1)", [],
+        ).unwrap();
+        let explicit = recall_active_memories(&conn, jazz, 5, MemoryRecallMode::Explicit).unwrap();
+        assert!(explicit.iter().any(|r| r.content.contains("乐谱")));
+        let state = app_state_from_connection(conn);
+        let view = |query: &str| {
+            let request = serde_json::from_value(serde_json::json!({
+                "sessionId":"s","role":"user","content":query,
+                "preferences":{"useLongTermMemory":true,"evolutionEnabled":true}
+            }))
+            .unwrap();
+            let config = build_agent_config(&state, &request).unwrap();
+            let opening = render_opening_preference_timeline(&config.adaptive_constraints, query);
+            (config, opening)
+        };
+        let (_, open) = view("帮我给新人写份周报。进度是登录页面已完成。");
+        assert!(open.contains(weekly));
+        assert_eq!(open.lines().count(), 1);
+        let (idle, open) = view(jazz);
+        assert!(open.is_empty());
+        assert!(idle.relevant_memories.is_empty());
+        assert!(view("乐谱在哪里")
+            .0
+            .relevant_memories
+            .iter()
+            .any(|m| m.content.contains("乐谱")));
+        assert!(view("周末露营").1.contains("橘色便签"));
+
+        // A topic change must not silence a rule that explicitly applies
+        // to every reply, even without a retrieval cue.
+        let global = "每条回复都用简体中文。";
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute("INSERT INTO messages(id,session_id,role,content,created_at) VALUES('lang','s','user',?1,20)",[global]).unwrap();
+            assert!(record_explicit_preference(&conn, "s", "lang", global, global).unwrap());
+        }
+        let (_, greeting) = view("你好");
+        assert!(greeting.contains(global));
+        assert_eq!(greeting.lines().count(), 1);
+    }
+
+    #[test]
+    fn quiet_memory_budgets_the_rendered_rules_and_summary() {
+        let mut config = crate::agent::AgentConfig::default();
+        let plain = estimate_system_prompt_tokens(&config, 0, None);
+        let text = "保留原稿".repeat(256);
+        config.saved_constraint_context = Some(text.clone());
+        let rules = estimate_system_prompt_tokens(&config, 0, None);
+        assert!(rules >= plain + estimate_tokens(&text));
+        assert_eq!(
+            estimate_system_prompt_tokens(&config, 0, Some(&text)),
+            rules + estimate_tokens(&text)
+        );
     }
 
     #[test]
@@ -4548,12 +4722,14 @@ data: [DONE]
             assert!(!prompt.contains("以后回复先给结论，再列下一步"));
             let opening = crate::agent::adaptive_constraints::render_opening_preference_timeline(
                 &config.adaptive_constraints,
+                &request.content,
             );
             assert_eq!(
                 opening.contains("以后回复先给结论，再列下一步"),
                 memory && evolution,
                 "explicit preferences must survive unrelated queries in the opening timeline"
             );
+            assert!(!opening.contains("先总结，再解释"));
             if !memory {
                 assert!(config.relevant_memories.is_empty());
                 assert!(config.core_memories.is_empty());
@@ -4594,7 +4770,8 @@ data: [DONE]
             assert!(!continued_prompt.contains("以后回复先给结论，再列下一步"));
             assert_eq!(
                 crate::agent::adaptive_constraints::render_opening_preference_timeline(
-                    &continued.adaptive_constraints
+                    &continued.adaptive_constraints,
+                    &continuation.content,
                 )
                 .contains("以后回复先给结论，再列下一步"),
                 memory && evolution
@@ -4614,45 +4791,6 @@ data: [DONE]
         assert!(build_agent_config(&state, &request)
             .unwrap_err()
             .contains("约束读取失败"));
-    }
-
-    fn private_protocol_edit_fixture() -> Connection {
-        let conn = Connection::open_in_memory().unwrap();
-        migrate(&conn).unwrap();
-        conn.execute_batch(
-            "PRAGMA foreign_keys=ON;
-            INSERT INTO sessions(id,title,created_at,updated_at) VALUES('s','fixture',1,1);
-            INSERT INTO messages(id,session_id,role,content,parent_id,created_at) VALUES
-                ('u1','s','user','first',NULL,10), ('a1','s','assistant','first answer','u1',11),
-                ('u2','s','user','second','a1',30), ('a2','s','assistant','second answer','u2',31);
-            UPDATE sessions SET leaf_message_id='a2' WHERE id='s';",
-        )
-        .unwrap();
-        for (id, marker) in [("a1", "retained-marker"), ("a2", "pruned-marker")] {
-            let metadata =
-                crate::commands::foreground_history::private_transcript_metadata(&[LlmMessage {
-                    role: "assistant".into(),
-                    content: "answer".into(),
-                    tool_calls: None,
-                    tool_call_id: None,
-                    tool_images: Vec::new(),
-                    protocol_state: Some(crate::llm::ProtocolContinuation {
-                        protocol: crate::llm::ModelProtocol::OpenaiResponses,
-                        model: "fixture".into(),
-                        credential_ref: "fixture-profile".into(),
-                        output_items: vec![
-                            serde_json::json!({"type":"reasoning","encrypted_content":marker}),
-                        ],
-                    }),
-                }])
-                .unwrap();
-            conn.execute(
-                "UPDATE messages SET metadata=?1 WHERE id=?2",
-                params![metadata, id],
-            )
-            .unwrap();
-        }
-        conn
     }
 
     fn private_protocol_confirmation_fixture(work_dir: &std::path::Path) -> AppState {
@@ -4711,175 +4849,6 @@ data: [DONE]
         .unwrap();
         drop(conn);
         state
-    }
-
-    #[test]
-    fn private_protocol_history_never_truncates_a_native_turn_by_ui_row_limit() {
-        let conn = private_protocol_edit_fixture();
-        for index in 0..120 {
-            conn.execute(
-                "INSERT INTO messages(id,session_id,role,content,created_at,tool_call_id)
-                 VALUES(?1,'s','tool','ui aggregate',11,?1)",
-                [format!("z-ui-tool-{index:03}")],
-            )
-            .unwrap();
-        }
-        let history = hydrate_llm_history(&conn, "s", i64::MAX).unwrap();
-        assert_eq!(history.len(), 4);
-        assert_eq!(
-            history[1].protocol_state.as_ref().unwrap().output_items[0]["encrypted_content"],
-            "retained-marker"
-        );
-    }
-
-    #[test]
-    fn main_history_restores_only_selected_ancestry_before_decoding_private_ledgers() {
-        let conn = private_protocol_edit_fixture();
-        conn.execute_batch(
-            "INSERT INTO messages(id,session_id,role,content,parent_id,created_at) VALUES
-          ('discarded-user','s','user','ABANDONED instructions','a1',20),
-          ('discarded-answer','s','assistant','ABANDONED answer','discarded-user',21);",
-        )
-        .unwrap();
-        let history = hydrate_llm_history(&conn, "s", i64::MAX).unwrap();
-        assert!(
-            !serde_json::to_string(&history)
-                .unwrap()
-                .contains("ABANDONED"),
-            "Main preparation must obey the same selected branch as source recall"
-        );
-        conn.execute(
-            "UPDATE messages SET metadata='not json' WHERE id='discarded-answer'",
-            [],
-        )
-        .unwrap();
-        assert!(
-            hydrate_llm_history(&conn, "s", i64::MAX).is_ok(),
-            "do not decode private data from a discarded branch and only filter it afterward"
-        );
-        conn.execute(
-            "UPDATE sessions SET leaf_message_id='discarded-user' WHERE id='s'",
-            [],
-        )
-        .unwrap();
-        let switched = hydrate_llm_history(&conn, "s", i64::MAX).unwrap();
-        let body = serde_json::to_string(&switched).unwrap();
-        assert!(body.contains("ABANDONED instructions"));
-        assert!(!body.contains("pruned-marker"));
-        assert!(body.contains("retained-marker"));
-    }
-
-    #[test]
-    fn working_checkpoint_keeps_its_branch_cutoff_and_legacy_originals() {
-        use crate::commands::foreground_history::ConversationWindow;
-        let conn = private_protocol_edit_fixture();
-        conn.execute_batch("INSERT INTO context_summaries(id,session_id,summary,compressed_at,message_count_before,message_count_after,trigger)
-          VALUES('legacy','s','UNSCOPED assumption',100,2,2,'auto_token_threshold');
-          UPDATE messages SET metadata='{\"compressed\":true}' WHERE id='u1';").unwrap();
-        assert!(ConversationWindow::load(&conn, "s", i64::MAX)
-            .unwrap()
-            .summary
-            .is_none());
-        assert_eq!(
-            hydrate_llm_history(&conn, "s", i64::MAX).unwrap()[0].content,
-            "first",
-            "unusable legacy summaries must not hide their original input"
-        );
-        conn.execute_batch("INSERT INTO context_summaries(id,session_id,summary,compressed_at,message_count_before,message_count_after,trigger,anchor_message_id)
-          VALUES('owned','s','User prefers short replies; task pending',1,1,3,'auto_token_threshold','u1');
-          INSERT INTO messages(id,session_id,role,content,parent_id,created_at) VALUES('side','s','user','Side branch','u1',20);").unwrap();
-        assert_eq!(
-            ConversationWindow::load(&conn, "s", 10).unwrap().summary,
-            None,
-            "a history cutoff must not import a later checkpoint"
-        );
-        conn.execute_batch("UPDATE sessions SET leaf_message_id='side' WHERE id='s';
-          INSERT INTO context_summaries(id,session_id,summary,compressed_at,message_count_before,message_count_after,trigger,anchor_message_id)
-          VALUES('discarded','s','WRONG future complete',200,4,0,'auto_token_threshold','a2');").unwrap();
-        let window = ConversationWindow::load(&conn, "s", i64::MAX).unwrap();
-        assert_eq!(
-            window.summary.as_deref(),
-            Some("User prefers short replies; task pending")
-        );
-        assert_eq!(window.ids, vec!["side"]);
-        assert_eq!(
-            hydrate_llm_history(&conn, "s", i64::MAX).unwrap()[0].content,
-            "Side branch"
-        );
-        conn.execute_batch("INSERT INTO sessions(id,title,created_at,updated_at) VALUES('other','Other',1,1);
-          INSERT INTO messages(id,session_id,role,content,created_at) VALUES('foreign','other','user','Private',1);").unwrap();
-        assert!(conn
-            .execute(
-                "UPDATE context_summaries SET anchor_message_id='foreign' WHERE id='owned'",
-                []
-            )
-            .is_err());
-        conn.execute("DELETE FROM migration_log WHERE version=83", [])
-            .unwrap();
-        conn.execute(
-            "UPDATE settings SET value='82' WHERE key='schema_version'",
-            [],
-        )
-        .unwrap();
-        migrate(&conn).unwrap();
-        assert_eq!(
-            ConversationWindow::load(&conn, "s", i64::MAX)
-                .unwrap()
-                .summary,
-            window.summary,
-            "journal repair must preserve anchored and legacy rows"
-        );
-        // A forced rollback of a modern database into v35 is not a supported
-        // upgrade. Keep the counterexample: never disable FKs to force that
-        // destructive historical table swap through a surviving live graph.
-        conn.execute("DELETE FROM migration_log WHERE version>=36", [])
-            .unwrap();
-        conn.execute(
-            "UPDATE settings SET value='35' WHERE key='schema_version'",
-            [],
-        )
-        .unwrap();
-        let error = migrate(&conn).unwrap_err();
-        assert!(
-            error.contains("v36") && error.contains("FOREIGN KEY"),
-            "{error}"
-        );
-        assert!(conn.is_autocommit());
-        assert!(conn
-            .query_row("PRAGMA foreign_keys", [], |r| r.get::<_, bool>(0))
-            .unwrap());
-        assert_eq!(
-            ConversationWindow::load(&conn, "s", i64::MAX)
-                .unwrap()
-                .summary,
-            window.summary,
-            "a failed historical swap must roll back checkpoint data and guards"
-        );
-        conn.execute(
-            "UPDATE messages SET content='User corrected the original instruction' WHERE id='u1'",
-            [],
-        )
-        .unwrap();
-        assert!(
-            ConversationWindow::load(&conn, "s", i64::MAX)
-                .unwrap()
-                .summary
-                .is_none(),
-            "a retained anchor ID cannot preserve a summary of edited input"
-        );
-        assert_eq!(
-            hydrate_llm_history(&conn, "s", i64::MAX).unwrap()[0].content,
-            "User corrected the original instruction"
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT COUNT(*) FROM context_summaries WHERE id='legacy'",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
-            1
-        );
     }
 
     #[test]
@@ -5009,473 +4978,6 @@ data: [DONE]
             .unwrap(),
             0
         );
-    }
-
-    #[test]
-    fn persisted_checkpoint_keeps_previous_summary_inside_untrusted_transcript() {
-        let conn = private_protocol_edit_fixture();
-        conn.execute(
-            "INSERT INTO context_summaries(id,session_id,summary,compressed_at,message_count_before,message_count_after,trigger,anchor_message_id) VALUES('previous','s',?1,1,12,2,'auto_token_threshold','a1')",
-            ["earlier-checkpoint: user requires drafts only; report still pending"],
-        ).unwrap();
-        let config = AgentConfig {
-            context_summary: fetch_latest_summary(&conn, "s").unwrap(),
-            ..AgentConfig::default()
-        };
-        let transcript = "user: report has now been verified; next check is read-only";
-        let facts = Some("completed_steps: report readback");
-        let prompt =
-            persisted_checkpoint_prompt(CheckpointPolicy::Generic, &config, transcript, facts);
-        let conversation = prompt.split_once("<conversation>\n").unwrap().1;
-        assert!(
-            conversation.contains(config.context_summary.as_deref().unwrap()),
-            "a second checkpoint must carry the persisted earlier context"
-        );
-        assert!(conversation.contains(transcript));
-        assert!(!conversation.contains("<verified-task-facts>"));
-        assert!(prompt.contains("<verified-task-facts>\ncompleted_steps: report readback"));
-        assert_eq!(
-            persisted_checkpoint_prompt(
-                CheckpointPolicy::Generic,
-                &AgentConfig::default(),
-                transcript,
-                facts
-            ),
-            crate::agent::compaction::checkpoint_prompt(transcript, facts),
-            "the first checkpoint keeps the existing prompt contract"
-        );
-    }
-
-    #[test]
-    fn foreground_checkpoint_policy_requires_active_workspace_ownership() {
-        let legacy = Connection::open_in_memory().unwrap();
-        legacy
-            .execute_batch("CREATE TABLE sessions(id TEXT PRIMARY KEY)")
-            .unwrap();
-        assert_eq!(
-            foreground_checkpoint_policy(&legacy, "personal-main").unwrap(),
-            CheckpointPolicy::Generic
-        );
-
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE sessions(id TEXT PRIMARY KEY, project_id TEXT);
-             CREATE TABLE projects(id TEXT PRIMARY KEY, kind TEXT NOT NULL, active_session_id TEXT);
-             INSERT INTO sessions VALUES
-                ('personal-main', 'personal'), ('old-daily', 'personal'),
-                ('project-main', 'owned-project'), ('not-owner', 'missing-owner'),
-                ('unknown-kind', 'other'), ('unverified-daily', 'not-personal'),
-                ('not-canonical', 'claimed-project');
-             INSERT INTO projects VALUES
-                ('personal','personal','personal-main'),
-                ('owned-project','project','project-main'),
-                ('other','unrecognized','unknown-kind'),
-                ('not-personal','personal','unverified-daily'),
-                ('wrong-owner','project','not-owner'),
-                ('claimed-project','project','different-session');",
-        )
-        .unwrap();
-        for (session, expected) in [
-            ("personal-main", CheckpointPolicy::Daily),
-            ("project-main", CheckpointPolicy::Project),
-            ("old-daily", CheckpointPolicy::Generic),
-            ("not-owner", CheckpointPolicy::Generic),
-            ("unknown-kind", CheckpointPolicy::Generic),
-            ("unverified-daily", CheckpointPolicy::Generic),
-            ("not-canonical", CheckpointPolicy::Generic),
-        ] {
-            assert_eq!(
-                foreground_checkpoint_policy(&conn, session).unwrap(),
-                expected,
-                "{session}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn rolling_checkpoint_without_commitments_keeps_previous_anchor_and_history() {
-        let conn = private_protocol_edit_fixture();
-        conn.execute_batch(
-            "UPDATE messages SET metadata=NULL;
-             INSERT INTO context_summaries(id,session_id,summary,compressed_at,message_count_before,message_count_after,trigger,anchor_message_id)
-             VALUES('prior','s','Pending user confirmation; do not send.',1,2,0,'auto_token_threshold','a1');",
-        ).unwrap();
-        conn.execute(
-            "UPDATE messages SET content=?1 WHERE id='u2'",
-            ["new task ".repeat(3000)],
-        )
-        .unwrap();
-        let state = app_state_from_connection(conn);
-        let budget = ForegroundContextBudget {
-            estimated_tool_count: 0,
-            context_window_tokens: 4096,
-            max_output_tokens: 1024,
-        };
-        let summarize = |text: &str| CheckpointProvider {
-            text: text.into(),
-            stop_reason: crate::llm::StopReason::EndTurn,
-            calls: Default::default(),
-        };
-        let rejected = auto_compress_if_needed(
-            &state,
-            None,
-            "s",
-            i64::MAX,
-            &AgentConfig::default(),
-            budget,
-            &summarize("## Goal\nLatest task only"),
-            false,
-        )
-        .await;
-        assert!(rejected.unwrap_err().contains("continuing commitments"));
-        {
-            let conn = state.db.lock().unwrap();
-            assert_eq!(
-                fetch_latest_summary(&conn, "s").unwrap().as_deref(),
-                Some("Pending user confirmation; do not send.")
-            );
-            assert_eq!(hydrate_llm_history(&conn, "s", i64::MAX).unwrap().len(), 2);
-        }
-        let accepted = auto_compress_if_needed(&state, None, "s", i64::MAX, &AgentConfig::default(), budget,
-            &summarize("## Continuing Commitments\n- Pending user confirmation; do not send.\n\n## Goal\nLatest task only"), false).await.unwrap();
-        assert!(accepted.is_some());
-        assert_eq!(
-            fetch_latest_summary(&state.db.lock().unwrap(), "s").unwrap(),
-            accepted
-        );
-    }
-
-    #[tokio::test]
-    async fn private_protocol_auto_compression_keeps_opaque_ledger_without_summary_merge() {
-        let conn = private_protocol_edit_fixture();
-        let before: String = conn
-            .query_row("SELECT metadata FROM messages WHERE id='a1'", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        let state = app_state_from_connection(conn);
-        let provider = CheckpointProvider {
-            text: "must not be used".into(),
-            stop_reason: crate::llm::StopReason::EndTurn,
-            calls: Default::default(),
-        };
-        assert!(auto_compress_if_needed(
-            &state,
-            None,
-            "s",
-            i64::MAX,
-            &AgentConfig::default(),
-            ForegroundContextBudget {
-                estimated_tool_count: 0,
-                context_window_tokens: 8192,
-                max_output_tokens: 1024
-            },
-            &provider,
-            false,
-        )
-        .await
-        .unwrap()
-        .is_none());
-        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-        let conn = state.db.lock().unwrap();
-        let after: String = conn
-            .query_row("SELECT metadata FROM messages WHERE id='a1'", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(before, after);
-        assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM context_summaries", [], |row| row
-                .get::<_, i64>(0))
-                .unwrap(),
-            0,
-            "protocol-aware compaction is deferred; a text summary must not replace opaque state"
-        );
-    }
-
-    #[tokio::test]
-    async fn completed_working_checkpoint_survives_reopen_without_rewriting_native_archive() {
-        struct ViewProvider;
-        #[async_trait::async_trait]
-        impl crate::llm::LlmProvider for ViewProvider {
-            fn name(&self) -> &str {
-                "working-checkpoint-fixture"
-            }
-            async fn chat(
-                &self,
-                messages: &[LlmMessage],
-                tools: Option<&[crate::llm::ToolSchema]>,
-                _: Option<&crate::llm::ThinkingSettings>,
-            ) -> Result<crate::llm::LlmResponse, String> {
-                assert!(tools.is_none());
-                assert!(messages[0].content.contains("以中文回答"));
-                assert!(!messages[0].content.contains("retained-marker"));
-                assert!(!messages[0].content.contains("pruned-marker"));
-                let text = if messages[0].content.contains("<previous-checkpoint>") {
-                    "## Continuing Commitments\n- 以中文回答；周末计划仍待用户确认，尚未执行。\n\n## Goal\n继续对话。"
-                } else {
-                    "以中文回答；周末计划仍待用户确认，尚未执行。"
-                };
-                Ok(crate::llm::LlmResponse::Text {
-                    text: text.into(),
-                    stop_reason: crate::llm::StopReason::EndTurn,
-                })
-            }
-        }
-        let conn = private_protocol_edit_fixture();
-        conn.execute_batch("INSERT INTO task_runs(id,session_id,message_id,goal,status,plan,created_at,updated_at) VALUES
-            ('a1','s','a1','chat','completed','[]',11,11),('a2','s','a2','chat','completed','[]',31,31);").unwrap();
-        conn.execute(
-            "UPDATE messages SET content=?1 WHERE id='u1'",
-            [format!(
-                "以中文回答，周末计划先暂定。{}",
-                "background ".repeat(3000)
-            )],
-        )
-        .unwrap();
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("working.db");
-        conn.execute("VACUUM INTO ?1", [path.to_string_lossy().as_ref()])
-            .unwrap();
-        drop(conn);
-        let state = app_state_from_connection(Connection::open(&path).unwrap());
-        let original: Vec<(String, String, Option<String>)> = {
-            let conn = state.db.lock().unwrap();
-            let mut stmt = conn
-                .prepare("SELECT id,content,metadata FROM messages ORDER BY rowid")
-                .unwrap();
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .unwrap()
-                .collect::<Result<_, _>>()
-                .unwrap()
-        };
-        let mut config = AgentConfig::default();
-        config.preferences.use_long_term_memory = true;
-        let summary = auto_compress_if_needed(
-            &state,
-            None,
-            "s",
-            i64::MAX,
-            &config,
-            ForegroundContextBudget {
-                estimated_tool_count: 0,
-                context_window_tokens: 8192,
-                max_output_tokens: 1024,
-            },
-            &ViewProvider,
-            false,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        drop(state);
-        let conn = Connection::open(&path).unwrap();
-        let window =
-            crate::commands::foreground_history::ConversationWindow::load(&conn, "s", i64::MAX)
-                .unwrap();
-        assert_eq!(window.summary.as_deref(), Some(summary.as_str()));
-        assert_eq!(window.ids, vec!["u2", "a2"]);
-        let mut stmt = conn
-            .prepare("SELECT id,content,metadata FROM messages ORDER BY rowid")
-            .unwrap();
-        let after: Vec<(String, String, Option<String>)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert_eq!(
-            original, after,
-            "checkpoint must not replace originals or opaque archive"
-        );
-        assert!(hydrate_llm_history(&conn, "s", i64::MAX)
-            .unwrap()
-            .iter()
-            .any(|m| m.protocol_state.is_some()));
-        drop(stmt);
-        drop(conn);
-        // Deterministic growth mechanics, not a model-quality or multi-day
-        // score: many closed native turns must leave a smaller working window
-        // while an archived attachment remains independently readable.
-        let state = app_state_from_connection(Connection::open(&path).unwrap());
-        let mut old_reference = serde_json::Value::Null;
-        for i in 0..24 {
-            {
-                let conn = state.db.lock().unwrap();
-                let parent: String = conn
-                    .query_row(
-                        "SELECT leaf_message_id FROM sessions WHERE id='s'",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .unwrap();
-                let user = format!("grow-{i}-u");
-                let reply = format!("grow-{i}-a");
-                let metadata = crate::commands::foreground_text_attachments::metadata(&[
-                    crate::commands::foreground_text_attachments::TextAttachment {
-                        name: format!("note-{i}.txt"),
-                        text: format!("DOC-{i}-ORIGINAL {}", "background ".repeat(400)),
-                        reference_only: false,
-                    },
-                ]);
-                conn.execute("INSERT INTO messages(id,session_id,role,content,metadata,parent_id,created_at) VALUES(?1,'s','user','聊聊这个话题',?2,?3,?4)",params![user,metadata,parent,100+i*2]).unwrap();
-                conn.execute("INSERT INTO messages(id,session_id,role,content,metadata,parent_id,created_at) SELECT ?1,'s','assistant','好的，先聊当前话题。',metadata,?2,?3 FROM messages WHERE id='a2'",params![reply,user,101+i*2]).unwrap();
-                conn.execute("INSERT INTO task_runs(id,session_id,message_id,goal,status,plan,created_at,updated_at) VALUES(?1,'s',?1,'chat','completed','[]',?2,?2)",params![reply,101+i*2]).unwrap();
-                if i == 1 {
-                    conn.execute(
-                        "UPDATE task_runs SET status='needs_attention' WHERE id=?1",
-                        [&reply],
-                    )
-                    .unwrap();
-                    conn.execute("INSERT INTO agent_run_events(id,run_id,session_id,sequence,event_type,payload,created_at) VALUES('growth-provider-failure',?1,'s',1,'Error',?2,?3)",params![reply,serde_json::json!({"type":"Error","data":{"code":"LlmError","message":"request ended before dispatch","recoverable":true,"turn_id":null}}).to_string(),101+i*2]).unwrap();
-                }
-                conn.execute(
-                    "UPDATE sessions SET leaf_message_id=?1 WHERE id='s'",
-                    [reply],
-                )
-                .unwrap();
-                if i == 0 {
-                    old_reference =
-                        crate::commands::foreground_context_recall::checkpoint_reference(
-                            &conn, "s", &user,
-                        )
-                        .unwrap()
-                        .unwrap();
-                }
-            }
-            auto_compress_if_needed(
-                &state,
-                None,
-                "s",
-                i64::MAX,
-                &config,
-                ForegroundContextBudget {
-                    estimated_tool_count: 0,
-                    context_window_tokens: 8192,
-                    max_output_tokens: 1024,
-                },
-                &ViewProvider,
-                false,
-            )
-            .await
-            .unwrap();
-        }
-        {
-            let conn = state.db.lock().unwrap();
-            let history = crate::commands::foreground_history::CheckpointHistory::load(
-                &conn,
-                "s",
-                i64::MAX,
-                true,
-            )
-            .unwrap()
-            .unwrap();
-            let active: usize = history.messages.iter().map(|m| m.2.len()).sum();
-            let archived:i64=conn.query_row("SELECT sum(length(CAST(content AS BLOB))+length(CAST(COALESCE(metadata,'') AS BLOB))) FROM messages WHERE session_id='s'",[],|r|r.get(0)).unwrap();
-            assert!(
-                active * 2 < archived as usize,
-                "active={active}, archive={archived}"
-            );
-            assert!(
-                conn.query_row::<i64, _, _>("SELECT count(*) FROM context_summaries", [], |r| r
-                    .get(0))
-                    .unwrap()
-                    >= 3
-            );
-            assert_eq!(
-                conn.query_row::<i64, _, _>("SELECT count(*) FROM messages", [], |r| r.get(0))
-                    .unwrap(),
-                52
-            );
-        }
-        let mut registry = crate::agent::ToolRegistry::empty();
-        crate::commands::foreground_context_recall::register(
-            &mut registry,
-            state.db.clone(),
-            "s".into(),
-        );
-        let restored=registry.execute(&crate::agent::ToolCall::new("read_conversation".into(),serde_json::json!({"message_id":old_reference["message_id"],"revision":old_reference["revision"],"attachment_index":0})),"growth-read",std::path::Path::new(".")).result;
-        assert!(
-            restored.success && restored.content.contains("DOC-0-ORIGINAL"),
-            "{}",
-            restored.content
-        );
-    }
-
-    #[tokio::test]
-    async fn checkpoint_rejects_source_mutations_during_summary_inference() {
-        struct EditingProvider(Arc<Mutex<rusqlite::Connection>>, &'static str);
-        #[async_trait::async_trait]
-        impl crate::llm::LlmProvider for EditingProvider {
-            fn name(&self) -> &str {
-                "editing-checkpoint-fixture"
-            }
-            async fn chat(
-                &self,
-                _: &[crate::llm::Message],
-                _: Option<&[crate::llm::ToolSchema]>,
-                _: Option<&crate::llm::ThinkingSettings>,
-            ) -> Result<crate::llm::LlmResponse, String> {
-                self.0.lock().unwrap().execute(self.1, []).unwrap();
-                Ok(crate::llm::LlmResponse::Text {
-                    text: "A stale but concise checkpoint".into(),
-                    stop_reason: crate::llm::StopReason::EndTurn,
-                })
-            }
-        }
-        for mutation in [
-            "UPDATE messages SET content='A newer user correction' WHERE id='u1'",
-            "UPDATE task_run_facts SET facts_json=json_set(facts_json,'$.goal','A newer fact') WHERE task_run_id='a1'",
-            "UPDATE task_runs SET status='awaiting_confirmation' WHERE id='a1'",
-            "INSERT INTO agent_run_events(id,run_id,session_id,sequence,event_type,payload,created_at) VALUES('late','a1','s',1,'ToolExecutionEnd','{}',11)",
-        ] {
-        let conn = private_protocol_edit_fixture();
-        conn.execute(
-            "UPDATE messages SET metadata=NULL,content=?1",
-            ["source ".repeat(1000)],
-        )
-        .unwrap();
-        conn.execute_batch("INSERT INTO task_runs(id,session_id,message_id,goal,status,plan,created_at,updated_at) VALUES
-            ('a1','s','a1','chat','completed','[]',11,11),('a2','s','a2','chat','completed','[]',31,31);").unwrap();
-        persist_task_facts(&conn,"a1","s","a1",&TaskFacts::new("original fact"),11).unwrap();
-        let state = app_state_from_connection(conn);
-        let provider = EditingProvider(state.db.clone(),mutation);
-        let error = auto_compress_if_needed(
-            &state,
-            None,
-            "s",
-            i64::MAX,
-            &AgentConfig::default(),
-            ForegroundContextBudget {
-                estimated_tool_count: 0,
-                context_window_tokens: 4096,
-                max_output_tokens: 1024,
-            },
-            &provider,
-            false,
-        )
-        .await
-        .unwrap_err();
-        assert!(error.contains("source changed"), "{error}");
-        let conn = state.db.lock().unwrap();
-        assert_eq!(
-            conn.query_row("SELECT count(*) FROM context_summaries", [], |r| r
-                .get::<_, i64>(0))
-                .unwrap(),
-            0
-        );
-        if mutation.starts_with("UPDATE messages") { assert_eq!(
-            hydrate_llm_history(&conn, "s", i64::MAX).unwrap()[0].content,
-            "A newer user correction"
-        ); }
-        }
-    }
-
-    #[test]
-    fn private_protocol_unknown_metadata_version_fails_closed_without_secret_errors() {
-        let conn = private_protocol_edit_fixture();
-        conn.execute("UPDATE messages SET metadata=?1 WHERE id='a1'", [r#"{"privateProtocolTranscript":{"version":2,"messages":[],"secret":"opaque-marker"}}"#]).unwrap();
-        let error = hydrate_llm_history(&conn, "s", 30).unwrap_err();
-        assert!(!error.contains("opaque-marker"));
     }
 
     #[test]
@@ -5845,177 +5347,6 @@ data: [DONE]
     }
 
     #[test]
-    fn usable_context_uses_the_selected_model_window() {
-        let agent_config = crate::agent::AgentConfig::default();
-        let deepseek = crate::llm::ProviderConfig {
-            provider: "deepseek".to_string(),
-            model: "deepseek-chat".to_string(),
-            ..Default::default()
-        };
-        let custom = crate::llm::ProviderConfig {
-            provider: "custom".to_string(),
-            model: "internal-model".to_string(),
-            ..Default::default()
-        };
-
-        let budget = |config: &crate::llm::ProviderConfig| ForegroundContextBudget {
-            estimated_tool_count: 15,
-            context_window_tokens: crate::llm::context_window_tokens(config),
-            max_output_tokens: config.max_tokens as usize,
-        };
-        let deepseek_budget = usable_context_tokens(&agent_config, budget(&deepseek)).unwrap();
-        let custom_budget = usable_context_tokens(&agent_config, budget(&custom)).unwrap();
-
-        assert!(deepseek_budget > custom_budget);
-        assert_eq!(deepseek_budget - custom_budget, 1_000_000 - 8_192);
-    }
-
-    #[test]
-    fn live_compaction_uses_bound_limits_without_small_window_floor_or_fallback() {
-        let config = AgentConfig::default();
-        let system = estimate_system_prompt_tokens(&config, 15);
-        for window in [system + 1025, 8192, 1_000_000] {
-            let budget = ForegroundContextBudget {
-                estimated_tool_count: 15,
-                context_window_tokens: window,
-                max_output_tokens: 1024,
-            };
-            let (threshold, tail) = live_context_compaction_budget(&config, budget).unwrap();
-            assert!(0 < tail && tail <= threshold);
-            assert!(threshold <= window - system - 1024);
-        }
-        for output in [8192 - system, 8192] {
-            assert!(
-                live_context_compaction_budget(
-                    &config,
-                    ForegroundContextBudget {
-                        estimated_tool_count: 15,
-                        context_window_tokens: 8192,
-                        max_output_tokens: output,
-                    }
-                )
-                .is_err(),
-                "invalid limits must not become a default 8192-token budget"
-            );
-        }
-    }
-
-    #[test]
-    fn small_context_reserves_rendered_persona_text_before_history() {
-        let mut config = AgentConfig::default();
-        let base = estimate_system_prompt_tokens(&config, 0);
-        let budget = ForegroundContextBudget {
-            estimated_tool_count: 0,
-            context_window_tokens: base + 1024 + 512,
-            max_output_tokens: 1024,
-        };
-        assert_eq!(usable_context_tokens(&config, budget).unwrap(), 512);
-        config.persona_description = "设".repeat(4096);
-        assert!(usable_context_tokens(&config, budget).is_err());
-        config.persona_description.clear();
-        config.persona_name = "长".repeat(100);
-        config.persona_supplement = "{{char}}".repeat(64);
-        assert!(estimate_tokens(&config.persona_supplement) < 512);
-        assert!(
-            usable_context_tokens(&config, budget).is_err(),
-            "reserve for expanded labels, not their short source text"
-        );
-    }
-
-    #[tokio::test]
-    async fn persisted_checkpoint_uses_bound_provider_and_retains_history_on_invalid_output() {
-        use crate::llm::StopReason;
-        for (text, stop_reason, accepted) in [
-            ("partial".into(), StopReason::MaxTokens, false),
-            (" ".into(), StopReason::EndTurn, false),
-            ("x".repeat(30_000), StopReason::EndTurn, false),
-            (
-                "Concise supported checkpoint".into(),
-                StopReason::EndTurn,
-                true,
-            ),
-        ] {
-            for transparent_ledger in [false, true] {
-                let conn = private_protocol_edit_fixture();
-                conn.execute(
-                    "UPDATE messages SET metadata=NULL, content=?1",
-                    ["source ".repeat(1000)],
-                )
-                .unwrap();
-                if transparent_ledger {
-                    let metadata =
-                        crate::commands::foreground_history::private_transcript_metadata(&[
-                            crate::llm::Message {
-                                role: "assistant".into(),
-                                content: "source ".repeat(1000),
-                                tool_calls: None,
-                                tool_call_id: None,
-                                tool_images: vec![],
-                                protocol_state: None,
-                            },
-                        ])
-                        .unwrap()
-                        .unwrap();
-                    conn.execute(
-                        "UPDATE messages SET metadata=?1 WHERE role='assistant'",
-                        [metadata],
-                    )
-                    .unwrap();
-                }
-                let state = app_state_from_connection(conn);
-                let provider = CheckpointProvider {
-                    text: text.clone(),
-                    stop_reason: stop_reason.clone(),
-                    calls: Default::default(),
-                };
-                let result = auto_compress_if_needed(
-                    &state,
-                    None,
-                    "s",
-                    i64::MAX,
-                    &AgentConfig::default(),
-                    ForegroundContextBudget {
-                        estimated_tool_count: 0,
-                        context_window_tokens: 4096,
-                        max_output_tokens: 1024,
-                    },
-                    &provider,
-                    false,
-                )
-                .await;
-                assert_eq!(result.ok().flatten().is_some(), accepted);
-                assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-                let conn = state.db.lock().unwrap();
-                let summaries: i64 = conn
-                    .query_row("SELECT count(*) FROM context_summaries", [], |row| {
-                        row.get(0)
-                    })
-                    .unwrap();
-                let marked: i64 = conn
-                .query_row(
-                    "SELECT count(*) FROM messages WHERE metadata LIKE '%\"compressed\": true%'",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
-                assert_eq!(summaries, i64::from(accepted));
-                assert_eq!(
-                    marked, 0,
-                    "the checkpoint does not mutate its original sources"
-                );
-                if accepted {
-                    assert!(fetch_latest_summary(&conn, "s").unwrap().is_some());
-                    assert_eq!(
-                        hydrate_llm_history(&conn, "s", i64::MAX).unwrap().len(),
-                        2,
-                        "completed turns before the anchor stay archived, not replayed"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
     fn execution_permission_validation_fails_closed() {
         assert_eq!(normalize_agent_execution_permission("ask").unwrap(), "ask");
         assert_eq!(
@@ -6071,35 +5402,6 @@ data: [DONE]
         assert_eq!(agent_execution_permission_from_conn(&conn).unwrap(), "ask");
     }
 
-    #[test]
-    fn bind_session_provider_always_overwrites() {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        migrate(&conn).unwrap();
-        conn.execute(
-            "INSERT INTO sessions (id, title, created_at, updated_at) VALUES ('s1', 'test', 1, 1)",
-            [],
-        )
-        .unwrap();
-
-        bind_session_provider_in_conn(&conn, "s1", "anthropic", "claude-test", 2).unwrap();
-        bind_session_provider_in_conn(&conn, "s1", "openai", "gpt-test", 3).unwrap();
-        bind_session_provider_in_conn(&conn, "s1", "deepseek", "v3", 4).unwrap();
-
-        let binding: (Option<String>, Option<String>, i64) = conn
-            .query_row(
-                "SELECT agent_provider, agent_model, updated_at FROM sessions WHERE id = 's1'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!(binding.0.as_deref(), Some("deepseek"));
-        assert_eq!(binding.1.as_deref(), Some("v3"));
-        assert_eq!(binding.2, 4, "the last binding overwrites the previous one");
-
-        let empty_error = bind_session_provider_in_conn(&conn, "s1", "", "", 5)
-            .expect_err("empty provider identity must fail closed");
-        assert!(empty_error.contains("must be configured"));
-    }
     use std::fs;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
@@ -6141,6 +5443,7 @@ data: [DONE]
             content: "Done".to_string(),
             created_at: 42,
             parent_id: None,
+            cited_knowledge_ids: vec![],
             is_deleted: None,
             tool_calls: None,
             tool_results: None,
@@ -6191,6 +5494,7 @@ data: [DONE]
             content: "Automation created".to_string(),
             created_at: 42,
             parent_id: None,
+            cited_knowledge_ids: vec![],
             is_deleted: None,
             tool_calls: Some(inline_calls.clone()),
             tool_results: None,
@@ -6588,6 +5892,7 @@ data: [DONE]
                 content: "Update my notes".to_string(),
                 created_at: 100,
                 parent_id: None,
+                cited_knowledge_ids: vec![],
                 is_deleted: None,
                 tool_calls: None,
                 tool_results: None,
@@ -6602,6 +5907,7 @@ data: [DONE]
                 content: "I need approval before writing.".to_string(),
                 created_at: 101,
                 parent_id: None,
+                cited_knowledge_ids: vec![],
                 is_deleted: None,
                 tool_calls: None,
                 tool_results: None,
@@ -6632,6 +5938,7 @@ data: [DONE]
             content: "已暂停，等待用户介入（side effect limit reached (10); user confirmation needed before more）。".to_string(),
             created_at: 101,
             parent_id: None,
+            cited_knowledge_ids: vec![],
             is_deleted: None,
             tool_calls: Some(vec![ToolCallInfo {
                 id: "call-1".to_string(),
@@ -6694,6 +6001,7 @@ data: [DONE]
             content: "I need approval.".to_string(),
             created_at: 101,
             parent_id: None,
+            cited_knowledge_ids: vec![],
             is_deleted: None,
             tool_calls: None,
             tool_results: None,
@@ -6777,6 +6085,7 @@ data: [DONE]
             content: "Stored task".to_string(),
             created_at: 101,
             parent_id: None,
+            cited_knowledge_ids: vec![],
             is_deleted: None,
             tool_calls: None,
             tool_results: None,
@@ -6840,6 +6149,7 @@ data: [DONE]
             content: "Done".to_string(),
             created_at: 101,
             parent_id: None,
+            cited_knowledge_ids: vec![],
             is_deleted: None,
             tool_calls: None,
             tool_results: None,
@@ -6886,6 +6196,7 @@ data: [DONE]
             content: "hi".to_string(),
             created_at: 100,
             parent_id: None,
+            cited_knowledge_ids: vec![],
             is_deleted: None,
             tool_calls: None,
             tool_results: None,
@@ -6930,6 +6241,7 @@ data: [DONE]
             content: "x".to_string(),
             created_at: 1,
             parent_id: None,
+            cited_knowledge_ids: vec![],
             is_deleted: None,
             tool_calls: None,
             tool_results: None,
@@ -7060,27 +6372,17 @@ data: [DONE]
         )
         .unwrap();
 
+        conn.execute_batch(include_str!(
+            "../migrations/096_session_execution_permissions.sql"
+        ))
+        .unwrap();
         app_state_from_connection(conn)
     }
 
     fn app_state_from_connection(conn: rusqlite::Connection) -> AppState {
         AppState {
-            db: Arc::new(Mutex::new(conn)),
-            runtime_health: crate::runtime_health::RuntimeHealthState::default(),
-            delegation_pump: None,
-            delegation_available: false,
-            delegated_model_factory:
-                crate::agent::delegated_model_host::DeferredKeychainDelegatedModelHostFactory::new(),
-            foreground_automation_pump: Default::default(),
-            mcp_manager: Arc::new(crate::mcp_client::McpProcessManager::new()),
-            file_watcher: crate::file_watcher::FileWatcherManager::new(),
-            cached_settings: crate::settings_cache::new_cache(),
-            steering: crate::commands::steering::SteeringState::new(),
-            skills: crate::commands::skill::SkillState::new(),
-            event_emitter: None,
             dev_event_store: None,
-            desktop_adapter: crate::desktop_control::create_mock_adapter(),
-            desktop_action_previews: Default::default(),
+            ..crate::tests::test_app_state_with_connection(conn)
         }
     }
 
@@ -10780,8 +10082,7 @@ Path('late.txt').touch()
                     "s1",
                     "msg-1",
                     "cancelled-reply",
-                    TaskContinuationKind::Confirmed,
-                    Some(cancellation.clone()),
+                    TaskContinuationKind::Confirmed(cancellation.clone()),
                 )
                 .unwrap();
                 cancellation.cancel();
@@ -10833,7 +10134,6 @@ Path('late.txt').touch()
                     &source,
                     "late-reply",
                     TaskContinuationKind::Explicit,
-                    None,
                 )
                 .unwrap();
                 case_state
@@ -10896,18 +10196,20 @@ Path('late.txt').touch()
         // A batch's original pending calls may outlive an image continuation.
         // Only persisted continuation edges, not arbitrary assistant ancestry
         // or a matching goal, authorize their next slice.
+        let confirmed = || TaskContinuationKind::Confirmed(ToolCancellation::new());
+        let image = || TaskContinuationKind::Image(ToolCancellation::new());
         for (case, kind, allowed) in [
-            ("same", TaskContinuationKind::Confirmed, true),
-            ("linked", TaskContinuationKind::Confirmed, true),
-            ("linked", TaskContinuationKind::Image, true),
+            ("same", confirmed(), true),
+            ("linked", confirmed(), true),
+            ("linked", image(), true),
             ("linked", TaskContinuationKind::Explicit, false),
-            ("unmarked", TaskContinuationKind::Confirmed, false),
-            ("unmarked", TaskContinuationKind::Image, false),
-            ("mismatch", TaskContinuationKind::Confirmed, false),
-            ("user", TaskContinuationKind::Confirmed, false),
-            ("cycle", TaskContinuationKind::Confirmed, false),
-            ("foreign", TaskContinuationKind::Confirmed, false),
-            ("broken-middle", TaskContinuationKind::Confirmed, false),
+            ("unmarked", confirmed(), false),
+            ("unmarked", image(), false),
+            ("mismatch", confirmed(), false),
+            ("user", confirmed(), false),
+            ("cycle", confirmed(), false),
+            ("foreign", confirmed(), false),
+            ("broken-middle", confirmed(), false),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let state = setup_confirmation_state(dir.path());
@@ -10965,7 +10267,7 @@ Path('late.txt').touch()
                 }
             }
             let admission =
-                task_continuation_admission(&state, "s1", "msg-1", "next", kind, None).unwrap();
+                task_continuation_admission(&state, "s1", "msg-1", "next", kind).unwrap();
             let result = ForegroundRunStore::new(state.db.clone()).begin_with_admission(
                 BeginForegroundTurn {
                     session_id: "s1".into(),
@@ -11229,6 +10531,20 @@ Path('late.txt').touch()
             .unwrap()
             .execute("DELETE FROM agent_permission_grants", [])
             .unwrap();
+        crate::commands::session_permission::set_from_payload(
+            &image_state,
+            &serde_json::json!({"sessionId":"s1", "permission":"workspace_auto"}),
+        )
+        .unwrap();
+        assert!(output
+            .attach_to_history(&image_state, "s1", true, &revisions, &mut history.clone())
+            .unwrap_err()
+            .contains("权限已改变"));
+        crate::commands::session_permission::set_from_payload(
+            &image_state,
+            &serde_json::json!({"sessionId":"s1", "permission":null}),
+        )
+        .unwrap();
         assert!(output
             .attach_to_history(&image_state, "s1", false, &revisions, &mut history.clone())
             .unwrap_err()

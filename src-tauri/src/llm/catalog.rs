@@ -90,7 +90,8 @@ impl ProviderConfig {
     }
 }
 
-pub fn create_provider_with_credentials(
+#[cfg(test)]
+pub(super) fn create_provider_with_credentials(
     config: &ProviderConfig,
     source: Option<Arc<dyn ModelCredentialSource>>,
 ) -> Result<Box<dyn LlmProvider>, String> {

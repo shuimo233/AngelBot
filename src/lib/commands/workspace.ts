@@ -12,6 +12,8 @@ export interface Workspace {
   createdAt: number;
   updatedAt: number;
   activeSessionId: string;
+  /** Startup navigation hint only. The active conversation is checked separately. */
+  autoContinueMessageId?: string;
   directoryConfirmed?: boolean;
 }
 

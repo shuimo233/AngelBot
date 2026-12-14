@@ -1,6 +1,6 @@
+import { useState } from 'react';
 import { SettingsRow, SettingsSection } from '../components/SettingsSection';
 import { InlineNotice, RadioChoices } from '../../../ui';
-import { ToggleField } from '../components/ToggleField';
 import { usePreferencesStore } from '$stores/preferences';
 
 const responseLengthOptions = [
@@ -15,13 +15,18 @@ const responseLanguageOptions = [
   { value: 'en-US', label: 'English' },
 ] as const;
 
+const runningEnterOptions = [
+  { value: 'queue', label: '排队' },
+  { value: 'steer', label: '引导' },
+] as const;
+
 export function DefaultWorkModeSettings() {
   const preferences = usePreferencesStore((state) => state.preferences);
   const updatePreferences = usePreferencesStore((state) => state.updatePreferences);
   const persistPreferences = usePreferencesStore((state) => state.persistPreferences);
-  const setMemoryControls = usePreferencesStore((state) => state.setMemoryControls);
-  const memoryControlsBusy = usePreferencesStore((state) => state.memoryControlsBusy);
-  const memoryControlsError = usePreferencesStore((state) => state.memoryControlsError);
+  const runningEnterAction = usePreferencesStore((state) => state.runningEnterAction);
+  const setRunningEnterAction = usePreferencesStore((state) => state.setRunningEnterAction);
+  const [enterSaveFailed, setEnterSaveFailed] = useState(false);
   const updateHabits = (partial: Partial<typeof preferences.habits>) => {
     updatePreferences({ habits: { ...preferences.habits, ...partial } });
     persistPreferences();
@@ -39,17 +44,13 @@ export function DefaultWorkModeSettings() {
             <RadioChoices label="默认回复语言" value={preferences.habits.responseLanguage} options={responseLanguageOptions}
               onChange={responseLanguage => updateHabits({ responseLanguage })} />
           </SettingsRow>
-          <ToggleField
-            label="使用长期记忆"
-            description="关闭后，新回合、续接和定时任务停用记忆。已有记忆保留。"
-            checked={preferences.habits.useLongTermMemory ?? true}
-            disabled={memoryControlsBusy}
-            onChange={(useLongTermMemory) => void setMemoryControls({ useLongTermMemory })}
-          />
+          <SettingsRow title="运行中按 Enter">
+            <RadioChoices label="运行中按 Enter" value={runningEnterAction} options={runningEnterOptions}
+              onChange={action => setEnterSaveFailed(!setRunningEnterAction(action))} />
+            {enterSaveFailed && <InlineNotice tone="danger">未能保存按键设置，请重试。</InlineNotice>}
+          </SettingsRow>
         </div>
-        {memoryControlsError && <InlineNotice tone="danger">记忆开关未能同步。{memoryControlsError}</InlineNotice>}
       </SettingsSection>
-
     </div>
   );
 }

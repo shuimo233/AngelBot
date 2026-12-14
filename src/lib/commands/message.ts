@@ -229,6 +229,8 @@ export interface MessagePage {
   messages: Message[];
   hasOlder: boolean;
   hasNewer: boolean;
+  /** Only a fresh tail projection may nominate an interrupted foreground reply. */
+  autoContinueMessageId?: string;
   reset?: boolean;
 }
 
@@ -332,6 +334,8 @@ export async function continueAgentTask(args: {
   sessionId: string;
   messageId: string;
   interaction?: ForegroundInteractionPayload;
+  /** Require the host to consume the startup marker in the admission transaction. */
+  automatic?: true;
   /** Ask for a fresh reply from saved receipts, without running tools again. */
   resultsOnly?: boolean;
 }): Promise<Message> {
@@ -342,7 +346,7 @@ export async function cancelAgentTask(args: {
   sessionId: string;
   messageId: string;
 }): Promise<void> {
-  return invoke<void>('cancel_agent_task', { req: args });
+  return invoke<void>('cancel_agent_task', { req: args }).finally(announceDevChatRepliesUpdate);
 }
 
 export async function deleteMessage(messageId: string): Promise<void> {

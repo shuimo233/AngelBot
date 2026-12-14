@@ -1,14 +1,22 @@
 import { invoke, isTauriRuntime } from '$lib/invoke';
 import { AUTOMATIONS_UPDATED_EVENT } from '$lib/automation-events';
 
-export interface Automation { id:string; title:string; prompt:string; triggerKind:string; triggerValue:string; enabled:boolean; permissionSummary:string; executorKind:string; workspaceId?:string; scriptPath?:string; scriptArgs:string[]; workingDir?:string; timeoutSeconds:number; nextRunAt?:number; lastRunAt?:number; }
+export interface AutomationScriptStep {
+  scriptPath: string;
+  scriptArgs?: string[];
+  workingDir?: string;
+}
+export interface Automation {
+  scriptSteps?: AutomationScriptStep[];
+  modelInstruction?: string;
+  id:string; title:string; prompt:string; triggerKind:string; triggerValue:string; enabled:boolean; permissionSummary:string; executorKind:string; workspaceId?:string; scriptPath?:string; scriptArgs:string[]; workingDir?:string; timeoutSeconds:number; nextRunAt?:number; lastRunAt?:number; }
 export type AutomationNotificationStatus = 'unconfirmed' | 'requested' | 'muted' | 'unavailable';
 export type MaaTaskStatus = 'completed' | 'failed' | 'unconfirmed';
 export interface MaaTaskReceipt { taskId: number; chain: string | null; status: MaaTaskStatus; }
 export interface MaaTaskResults { items: MaaTaskReceipt[]; omitted: number; }
 export interface AutomationRunSummary { id:string; status:string; summary:string; exitCode?:number|null; startedAt:number; scheduledAt?:number; stopControl?:'available'|'requested'; notificationStatus?: AutomationNotificationStatus; ownerReviewedAt?:number; maaTasks?: MaaTaskResults; }
 export interface AutomationRun extends AutomationRunSummary { output:string; }
-export interface AutomationDashboardItem extends Automation { latestRun:AutomationRunSummary|null; lastSkippedAt:number|null; lastMissedAt?:number|null; scheduleRecoveryRunId?:string; }
+export interface AutomationDashboardItem extends Automation { latestRun:AutomationRunSummary|null; lastSkippedAt:number|null; lastMissedAt?:number|null; scheduleRecoveryRunId?:string; maaAutoUpdate?:boolean; }
 export interface AutomationRunRequest { automationId: string; runId: string; }
 export interface AutomationDashboard { items: AutomationDashboardItem[]; acceptedRequests: AutomationRunRequest[]; }
 export const getAutomationDashboard = (pendingRequests: AutomationRunRequest[] = []) =>
@@ -33,14 +41,15 @@ export interface WorkspaceAutomationStatus {
     appId: string;
     appDisplayName: string | null;
     launchEmulator: boolean;
+    allowAutoUpdate: boolean;
     timeoutSeconds: number;
   } | null;
 }
 export interface WorkspaceAutomationOverview { items: WorkspaceAutomationStatus[]; truncated: boolean; }
 export const getWorkspaceAutomationOverview = (workspaceId: string) =>
   invoke<WorkspaceAutomationOverview>('get_workspace_automation_overview', { workspaceId });
-export type CreateAutomationInput = Pick<Automation,'title'|'prompt'|'triggerKind'|'triggerValue'|'permissionSummary'|'executorKind'|'workspaceId'|'scriptPath'|'scriptArgs'|'workingDir'|'timeoutSeconds'>;
-/** For script tasks scriptPath is the source; the saved result points to its managed copy. */
+export type CreateAutomationInput = { enabled?: boolean } & Pick<Automation,'scriptSteps'|'modelInstruction'|'title'|'prompt'|'triggerKind'|'triggerValue'|'permissionSummary'|'executorKind'|'workspaceId'|'scriptPath'|'scriptArgs'|'workingDir'|'timeoutSeconds'>;
+/** Script paths refer to source files on create, and to authorized managed copies on read. */
 export const createAutomation = (input: CreateAutomationInput) => invoke<Automation>('create_automation', input);
 export interface CreateMaaAutomationInput {
   title: string;
@@ -48,10 +57,12 @@ export interface CreateMaaAutomationInput {
   workspaceId: string;
   appId: string;
   launchEmulator: boolean;
+  allowAutoUpdate?: boolean;
   timeoutSeconds?: number;
   expectedApp: { executablePath: string; revision: number };
 }
 export const createMaaAutomation = (input: CreateMaaAutomationInput) => invoke<Automation>('create_maa_automation', { ...input });
+export const setMaaAutoUpdate = (id: string, enabled: boolean) => invoke<void>('set_maa_auto_update', { id, enabled });
 export const setAutomationEnabled = (id:string, enabled:boolean) => invoke<void>('set_automation_enabled',{id,enabled});
 export async function updateAutomationDailyTime(id: string, expectedTriggerValue: string, time: string): Promise<void> {
   await invoke<void>('update_automation_daily_time', { id, expectedTriggerValue, time });
@@ -67,5 +78,7 @@ export const restoreAutomationSchedule = (id: string, runId: string) =>
 /** Explicit scan command; periodic scans are owned by the desktop host. */
 export const runDueAutomations = () => invoke<number>('run_due_automations');
 export const getAutomationRuns = (automationId:string) => invoke<AutomationRun[]>('get_automation_runs',{automationId});
-export const getAutomationRun = (workspaceId: string, automationId: string, runId: string) =>
-  invoke<AutomationRun | null>('get_automation_run', { workspaceId, automationId, runId });
+export const getAutomationRunSummaries = (automationId: string) =>
+  invoke<AutomationRunSummary[]>('get_automation_runs', { automationId, includeOutput: false });
+export const getAutomationRun = (workspaceId: string | undefined, automationId: string, runId: string) =>
+  invoke<AutomationRun | null>('get_automation_run', { workspaceId: workspaceId ?? null, automationId, runId });

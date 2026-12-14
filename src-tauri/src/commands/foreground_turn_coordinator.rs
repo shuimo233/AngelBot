@@ -24,10 +24,8 @@ use crate::commands::foreground_response_projector::{
     project_private_slice_outcome, PersistedTurnOutcome,
 };
 use crate::commands::foreground_run_store::{ForegroundRun, ForegroundRunStore};
-use crate::commands::foreground_tool_surface::{
-    agent_execution_permission, agent_execution_permission_from_conn, ForegroundToolSurface,
-    ESTIMATED_TOOL_COUNT,
-};
+use crate::commands::foreground_tool_surface::{ForegroundToolSurface, ESTIMATED_TOOL_COUNT};
+use crate::commands::session_permission;
 use crate::AppState;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -87,11 +85,11 @@ impl ConfirmedToolOutput {
         if !supports_tool_images {
             return Err("当前模型接口未接入工具图像输入；未发送图像，请勿声称已经查看。".into());
         }
-        if agent_execution_permission(state)? != self.execution_permission {
-            return Err("操作权限已改变；图像未发送。".into());
-        }
         let stored: (String, String, Option<String>) = {
             let conn = state.db.lock().map_err(|error| error.to_string())?;
+            if session_permission::effective(&conn, session_id)? != self.execution_permission {
+                return Err("操作权限已改变；图像未发送。".into());
+            }
             conn.query_row(
                 "SELECT steps.tool_name,steps.tool_input,steps.mcp_schema_version
                  FROM messages JOIN agent_steps AS steps
@@ -261,6 +259,7 @@ impl<'a> ForegroundTurnCoordinator<'a> {
         let crate::commands::foreground_model_factory::ResolvedForegroundModel {
             provider,
             thinking_settings,
+            identity,
             ..
         } = resolved_model;
         let emitter = self.lifecycle_control.clone();
@@ -275,6 +274,7 @@ impl<'a> ForegroundTurnCoordinator<'a> {
             }
         };
         let mcp_tool_revisions = tool_surface.mcp_tool_revisions;
+        let checkpoint_root = tool_surface.file_root.clone();
         if let Some(root) = tool_surface.file_root {
             agent_config.work_dir = Some(root);
         }
@@ -287,6 +287,13 @@ impl<'a> ForegroundTurnCoordinator<'a> {
         let supports_tool_images = provider.supports_tool_images();
         let context_projector = tool_surface.context_projector;
         let permission_db = self.state.db.clone();
+        let permission_session = session_id.clone();
+        let knowledge_ids: Vec<String> = agent_config
+            .relevant_memories
+            .iter()
+            .filter(|_| agent_config.preferences.use_long_term_memory)
+            .filter_map(|memory| memory.knowledge_id.clone())
+            .collect();
         let mut agent = AgentRunner::with_registry(provider, agent_config, tool_surface.registry)
             .with_emitter(emitter.clone())
             .with_tool_lifecycle_hook(emitter)
@@ -296,9 +303,21 @@ impl<'a> ForegroundTurnCoordinator<'a> {
             .with_thinking_settings(thinking_settings)
             .with_execution_permission_reader(move || {
                 let conn = permission_db.lock().map_err(|error| error.to_string())?;
-                agent_execution_permission_from_conn(&conn)
+                session_permission::effective(&conn, &permission_session)
             })
             .with_context_compaction_budget(live_compaction_threshold, live_keep_recent_tokens);
+        if let Some(effects) = self.run_store.chat_recovery_effects(&foreground_run)? {
+            agent = agent.with_connection_recovery(effects);
+            if let Some(root) = checkpoint_root.filter(|_| confirmed_output.is_none()) {
+                let store = self.run_store.clone();
+                let run = foreground_run.clone();
+                agent = agent.with_inference_checkpoint(Box::new(move |steps| {
+                    if let Err(error) = store.checkpoint_inference(&run, &identity, &root, steps) {
+                        eprintln!("[Chat] cannot checkpoint inference: {error}");
+                    }
+                }));
+            }
+        }
         if let Some(projector) = context_projector {
             agent = agent.with_tool_context_projector(projector);
         }
@@ -400,6 +419,7 @@ impl<'a> ForegroundTurnCoordinator<'a> {
             &foreground_run,
             outcome,
             &mcp_tool_revisions,
+            &knowledge_ids,
         )?;
         commit_foreground_reply_events(
             &self.lifecycle_control,
@@ -597,8 +617,19 @@ test('report agrees with input', () => {
                 [],
             ).unwrap();
             state.db = Arc::new(Mutex::new(conn));
-            // Exercise the normal unattended execution path in the isolated project.
-            crate::commands::message::set_agent_execution_permission_impl(&state, "full_access").unwrap();
+            // The successful run must use its own grant while daily still asks.
+            // Keep the remaining receipts on the inherited global path.
+            if report_verified {
+                crate::commands::message::set_agent_execution_permission_impl(&state, "ask").unwrap();
+                crate::commands::session_permission::set_from_payload(
+                    &state,
+                    &json!({"sessionId":"fixture-session", "permission":"full_access"}),
+                ).unwrap();
+                let conn = state.db.lock().unwrap();
+                assert_eq!(crate::commands::session_permission::effective(&conn, "personal-main").unwrap(), "ask");
+            } else {
+                crate::commands::message::set_agent_execution_permission_impl(&state, "full_access").unwrap();
+            }
             let goal = "Read input.json, write and run Python code, then read and verify report.json.";
             let request: SendMessageRequest = serde_json::from_value(json!({
                 "sessionId":"fixture-session", "role":"user", "content":goal

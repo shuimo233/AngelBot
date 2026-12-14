@@ -61,7 +61,7 @@ impl MemoryQuery {
     }
 
     /// Low-resolution evidence for opt-in inspection fallback only. Automatic
-    /// context recall keeps the stricter score() threshold below.
+    /// context recall requires direct evidence.
     pub(crate) fn shared_characters<'a>(
         &'a self,
         content: &'a str,
@@ -83,8 +83,8 @@ impl MemoryQuery {
         Some(strong * 2 + singles)
     }
 
-    /// Explicit inspection distinguishes word/phrase matches from scattered
-    /// characters, while score() preserves automatic recall's existing rule.
+    /// Require a word or phrase rather than two scattered characters. Keep
+    /// single-character queries searchable.
     pub(crate) fn direct_score(&self, content: &str) -> Option<usize> {
         let (strong, singles) = self.match_counts(content);
         (strong > 0 || self.singles == 1 && singles == 1).then_some(strong * 2 + singles)
@@ -150,7 +150,7 @@ pub(crate) fn recall_active_memories(
     let eligible = format!(
         "m.scope='global' AND m.forget_stage='active' AND m.superseded_by IS NULL
         AND (?1=0 OR m.category!='constraint')
-        AND (length(CAST(m.content AS BLOB))<=8192 OR lower(m.category)='knowledge'){category}"
+        AND (length(CAST(m.content AS BLOB))<=8192 OR lower(m.category)='knowledge' OR m.source='knowledge'){category}"
     );
     let latin = terms
         .iter()
@@ -284,7 +284,7 @@ pub(crate) fn recall_active_memories(
              m.updated_at DESC,m.importance DESC,m.id LIMIT 256),
          windows AS (
              SELECT *,CASE WHEN is_excerpt THEN max(1,anchor-128) ELSE 1 END AS fragment_start FROM candidates)
-         SELECT w.id,w.category,
+         SELECT w.id,CASE WHEN m.source='knowledge' THEN 'knowledge' ELSE w.category END,
              CASE WHEN w.is_excerpt THEN substr(m.content,w.fragment_start,1536) ELSE m.content END,
              COALESCE(w.importance,0),w.frequency,w.last_mentioned,w.updated_at,
              w.is_excerpt,w.fragment_start,w.total_chars
@@ -330,6 +330,8 @@ pub(crate) fn recall_active_memories(
         .filter_map(|(memory, frequency, last_mentioned, updated, excerpt)| {
             let lexical = if list {
                 0
+            } else if context {
+                matcher.direct_score(&memory.content)?
             } else {
                 matcher.score(&memory.content)?
             };
@@ -599,85 +601,7 @@ pub(crate) fn search_message_ids(
         return Ok(result);
     }
     if requires_literal_message_scan(query) {
-        let ids = serde_json::to_string(allowed_ids).map_err(|e| e.to_string())?;
-        // BLOB length reads the stored byte count, not all message bodies into
-        // Rust. Scope/visibility are supplied by the caller's read snapshot.
-        let mut statement = conn
-            .prepare(
-                "SELECT m.id,length(CAST(m.content AS BLOB)) FROM json_each(?1) a
-             JOIN messages m ON m.id=a.value ORDER BY CAST(a.key AS INTEGER) DESC",
-            )
-            .map_err(|e| e.to_string())?;
-        let rows = statement
-            .query_map([ids], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, usize>(1)?))
-            })
-            .map_err(|e| e.to_string())?;
-        let mut eligible = Vec::new();
-        let mut bytes = 0;
-        for row in rows {
-            let (id, size) = row.map_err(|e| e.to_string())?;
-            if size > MAX_RECALL_SOURCE_BYTES {
-                result.scan_incomplete = true;
-                continue;
-            }
-            if bytes + size > MAX_LITERAL_SCAN_BYTES {
-                result.scan_incomplete = true;
-                break;
-            }
-            bytes += size;
-            eligible.push(id);
-        }
-        let ids = serde_json::to_string(&eligible).map_err(|e| e.to_string())?;
-        let mut statement = conn
-            .prepare(
-                "SELECT m.id FROM json_each(?2) a JOIN messages m ON m.id=a.value
-             WHERE instr(lower(m.content),lower(?1))>0
-             ORDER BY CAST(a.key AS INTEGER) LIMIT ?3",
-            )
-            .map_err(|e| e.to_string())?;
-        result.ids = statement
-            .query_map(params![query.trim(), &ids, limit.clamp(1, 2) as i64], |r| {
-                r.get(0)
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        // Models often supply several short keywords. Keep literal phrases
-        // first; a miss can use the same bounded candidate set, not a new
-        // index or inferred synonyms. The caller labels these as candidates.
-        let mut terms: Vec<String> = query
-            .split_whitespace()
-            .map(str::to_ascii_lowercase)
-            .collect();
-        terms.sort();
-        terms.dedup();
-        if result.ids.is_empty()
-            && (2..=8).contains(&terms.len())
-            && terms.iter().all(|term| term.chars().count() >= 2)
-        {
-            let mut statement = conn
-                .prepare(
-                    "SELECT m.id FROM json_each(?1) a JOIN messages m ON m.id=a.value
-                 JOIN json_each(?2) term ON instr(lower(m.content),term.value)>0
-                 GROUP BY m.id,a.key ORDER BY count(*) DESC,CAST(a.key AS INTEGER) LIMIT ?3",
-                )
-                .map_err(|e| e.to_string())?;
-            result.ids = statement
-                .query_map(
-                    params![
-                        &ids,
-                        serde_json::to_string(&terms).map_err(|e| e.to_string())?,
-                        limit.clamp(1, 2) as i64
-                    ],
-                    |r| r.get(0),
-                )
-                .map_err(|e| e.to_string())?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?;
-            result.fallback_terms = terms;
-        }
-        return Ok(result);
+        return scan_visible_message_literals(conn, query, allowed_ids, limit);
     }
     let literal = message_phrase(query);
     let ids = serde_json::to_string(allowed_ids).map_err(|e| e.to_string())?;
@@ -696,6 +620,102 @@ pub(crate) fn search_message_ids(
     result.ids = rows
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
+    Ok(result)
+}
+
+/// Read-only fallthrough over the same anchored IDs and byte budget as Han search.
+pub(crate) fn scan_visible_message_literals(
+    conn: &Connection,
+    query: &str,
+    allowed_ids: &[String],
+    limit: usize,
+) -> Result<MessageRecallMatches, String> {
+    if query.trim().is_empty() || query.len() > 256 || allowed_ids.len() > 4096 {
+        return Err("Invalid bounded conversation query".into());
+    }
+    let mut result = MessageRecallMatches {
+        ids: Vec::new(),
+        scan_incomplete: false,
+        fallback_terms: Vec::new(),
+    };
+    let ids = serde_json::to_string(allowed_ids).map_err(|e| e.to_string())?;
+    // BLOB length reads the stored byte count, not all message bodies into
+    // Rust. Scope/visibility are supplied by the caller's read snapshot.
+    let mut statement = conn
+        .prepare(
+            "SELECT m.id,length(CAST(m.content AS BLOB)) FROM json_each(?1) a
+         JOIN messages m ON m.id=a.value ORDER BY CAST(a.key AS INTEGER) DESC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = statement
+        .query_map([ids], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, usize>(1)?))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut eligible = Vec::new();
+    let mut bytes = 0;
+    for row in rows {
+        let (id, size) = row.map_err(|e| e.to_string())?;
+        if size > MAX_RECALL_SOURCE_BYTES {
+            result.scan_incomplete = true;
+            continue;
+        }
+        if bytes + size > MAX_LITERAL_SCAN_BYTES {
+            result.scan_incomplete = true;
+            break;
+        }
+        bytes += size;
+        eligible.push(id);
+    }
+    let ids = serde_json::to_string(&eligible).map_err(|e| e.to_string())?;
+    let mut statement = conn
+        .prepare(
+            "SELECT m.id FROM json_each(?2) a JOIN messages m ON m.id=a.value
+         WHERE instr(lower(m.content),lower(?1))>0
+         ORDER BY CAST(a.key AS INTEGER) LIMIT ?3",
+        )
+        .map_err(|e| e.to_string())?;
+    result.ids = statement
+        .query_map(params![query.trim(), &ids, limit.clamp(1, 2) as i64], |r| {
+            r.get(0)
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    // Models often supply several short keywords. Keep literal phrases
+    // first; a miss can use the same bounded candidate set, not a new
+    // index or inferred synonyms. The caller labels these as candidates.
+    let mut terms: Vec<String> = query
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect();
+    terms.sort();
+    terms.dedup();
+    if result.ids.is_empty()
+        && (2..=8).contains(&terms.len())
+        && terms.iter().all(|term| term.chars().count() >= 2)
+    {
+        let mut statement = conn
+            .prepare(
+                "SELECT m.id FROM json_each(?1) a JOIN messages m ON m.id=a.value
+             JOIN json_each(?2) term ON instr(lower(m.content),term.value)>0
+             GROUP BY m.id,a.key ORDER BY count(*) DESC,CAST(a.key AS INTEGER) LIMIT ?3",
+            )
+            .map_err(|e| e.to_string())?;
+        result.ids = statement
+            .query_map(
+                params![
+                    &ids,
+                    serde_json::to_string(&terms).map_err(|e| e.to_string())?,
+                    limit.clamp(1, 2) as i64
+                ],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        result.fallback_terms = terms;
+    }
     Ok(result)
 }
 
@@ -1045,7 +1065,7 @@ mod tests {
         ] {
             conn.execute("INSERT INTO memories(id,scope,category,content,importance,forget_stage,superseded_by,created_at,updated_at) VALUES(?1,?2,?3,?4,5,?5,?6,1,1)",params![id,scope,category,&english,stage,superseded]).unwrap();
         }
-        conn.execute("INSERT INTO memories(id,scope,category,content,importance,forget_stage,created_at,updated_at) VALUES('short','global','knowledge','shortcanary20261104 stays complete.',5,'active',1,1)",[]).unwrap();
+        conn.execute("INSERT INTO memories(id,scope,category,source,content,importance,forget_stage,created_at,updated_at) VALUES('short','global','fact','knowledge','shortcanary20261104 stays complete.',5,'active',1,1)",[]).unwrap();
         for mode in [
             MemoryRecallMode::Context,
             MemoryRecallMode::Explicit,
@@ -1070,6 +1090,7 @@ mod tests {
                 assert!(rows[0].content.len() <= 8192);
             }
             let short = recall_active_memories(&conn, "shortcanary20261104", 5, mode).unwrap();
+            assert_eq!(short[0].category, "knowledge");
             assert_eq!(short[0].content, "shortcanary20261104 stays complete.");
         }
         let listed =

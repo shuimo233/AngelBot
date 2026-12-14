@@ -1,33 +1,16 @@
-/**
- * ComposerInput — Three-section input bar inspired by pi-web ChatInput.
- *
- * Layout:
- *   [attachment]  |  [textarea]  |  [Send]
- *   [对话选项 ▾] [Sound]
- *
- * 运行环境弹层内包含模型、思考强度和权限确认方式。
- *
- * Streaming state:
- *   [status]                       [Pause] [Stop]
- *   [attachment]                  [排队 / 引导] [Send]
- */
 "use client";
 
 import { useRef, useState, useCallback, useEffect, useId, forwardRef, useImperativeHandle, type ReactNode } from 'react';
-import { useThinkingEffortStore, type ThinkingEffort } from '$stores/thinkingEffort';
-import { resolveConversationModelOptions, useConversationModelOptionsStore, type ConversationModelChoice } from '$stores/conversationModelOptions';
 import { useSettingsStore } from '$stores/settings';
 import { useAppearanceStore } from '$stores/appearance';
-import { usePreferencesStore } from '$stores/preferences';
-import { getModelConfigReadiness, openModelSettings } from '$lib/model-config';
-import { getThinkingChoices, modelConnectionIdentity, modelSpeedChoice, MODEL_SPEED_CHOICES, THINKING_LABELS } from '$lib/modelCapabilities';
-import { chatgptPlanModels, type AgentExecutionPermission } from '$lib/commands/settings';
-import { EXECUTION_PERMISSION_OPTIONS } from '$lib/execution-permission-copy';
-import { useExecutionPermissionStore } from '$stores/executionPermission';
+import { usePreferencesStore, type RunningEnterAction } from '$stores/preferences';
+import { getModelConfigReadiness, openModelSettings, type ModelConfigReadiness } from '$lib/model-config';
 import type { TextAttachment } from '$types';
 import { loadTextAttachments, TEXT_ATTACHMENT_ACCEPT, validateTextAttachments } from '$lib/text-attachments';
 import { TextAttachmentDetails } from '../TextAttachmentDetails';
-import { Select } from '../../ui';
+import { IconButton } from '../../ui';
+import { useExecutionPermissionStore } from '$stores/executionPermission';
+import { ConversationOptions } from './ConversationOptions';
 import './ComposerInput.css';
 
 // ── Icons ───────────────────────────────────────────────────────────────────────
@@ -65,7 +48,7 @@ const SoundOffIcon = () => (
 
 
 export interface ComposerInputHandle {
-  focus: () => void;
+  focus: (position?: 'end') => void;
   insertText: (text: string) => void;
   insertIfEmpty: (text: string) => void;
   prependText: (text: string) => void;
@@ -102,8 +85,11 @@ export interface ComposerInputProps {
   onSend: (message: string, files?: TextAttachment[], project?: ComposerRouteProject | null) =>
     ComposerSendResult | ComposerRouteDecision | Promise<ComposerSendResult | ComposerRouteDecision>;
   runControls?: ReactNode;
+  runAction?: ReactNode;
+  queueContent?: ReactNode;
   idleContent?: ReactNode;
   onCancelRouting?: () => void;
+  onStop?: () => void;
   stopPending?: boolean;
   onSteer?: (message: string) => void | Promise<void>;
   onFollowUp?: (message: string) => void | Promise<void>;
@@ -119,59 +105,6 @@ export interface ComposerInputProps {
   sendDisabled?: boolean;
 }
 
-// ── Sub-components ──────────────────────────────────────────────────────────────
-
-/** 运行环境弹层里的选项分组：标题 + 单选选项列表 */
-
-
-interface EnvDropdownOption<T extends string> {
-  value: T;
-  label: string;
-  desc?: string;
-}
-
-function EnvironmentChoiceGroup<T extends string>({
-  label,
-  value,
-  options,
-  onSelect,
-  disabled,
-  describeOptions = false,
-  scope,
-}: {
-  label: string;
-  value: T | null;
-  options: readonly EnvDropdownOption<T>[];
-  onSelect: (value: T) => void;
-  disabled?: boolean;
-  describeOptions?: boolean;
-  scope?: string;
-}) {
-  return (
-    <div className="environment-panel-group" role="group" aria-label={label}>
-      <div className="environment-panel-label">{scope ? `${label} · ${scope}` : label}</div>
-      <div className={`environment-panel-choices${describeOptions ? ' environment-panel-choices--described' : ''}`}>
-        {options.map((option) => (
-          <button
-            key={option.value}
-            type="button"
-            className="environment-panel-choice"
-            aria-pressed={option.value === value}
-            aria-label={describeOptions ? option.label : undefined}
-            aria-description={describeOptions ? option.desc : undefined}
-            disabled={disabled}
-            onClick={() => onSelect(option.value)}
-          >
-            <span>{option.label}</span>
-            {describeOptions && option.desc && <small>{option.desc}</small>}
-          </button>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-
 // ── Main Component ─────────────────────────────────────────────────────────────
 
 export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>(
@@ -180,8 +113,11 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
     onChange,
     onSend,
     runControls,
+    runAction,
+    queueContent,
     idleContent,
     onCancelRouting,
+    onStop,
     stopPending = false,
     onSteer,
     onFollowUp,
@@ -189,27 +125,20 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
     soundEnabled,
     onSoundToggle,
     disabled,
-    sendDisabled = false,
+    sendDisabled: blocked = false,
     scopeKey = '',
     sessionId,
   }, ref) {
 
-    const { effort, legacyEffort } = useThinkingEffortStore();
-    const apiConfig = useSettingsStore((state) => state.activeApiConfig);
-    const modelReady = useSettingsStore((state) =>
-      getModelConfigReadiness(state.activeApiConfig, state.apiConfigLoaded, state.apiConfigLoadError).kind === 'ready');
-    const defaultFastMode = useConversationModelOptionsStore((state) => state.defaultFastMode);
-    const sessionOptions = useConversationModelOptionsStore((state) => sessionId ? state.conversations[sessionId] : undefined);
-    const setConversationOptions = useConversationModelOptionsStore((state) => state.setConversationOptions);
-    const connectionIdentity = modelConnectionIdentity(apiConfig);
-    const modelOptions = resolveConversationModelOptions(apiConfig, sessionOptions, { effort, legacyEffort, fastMode: defaultFastMode });
-    const defaultModelOptions = resolveConversationModelOptions(modelOptions.effectiveConfig, undefined, { effort, legacyEffort, fastMode: defaultFastMode });
-    const canChooseModel = Boolean(sessionId && apiConfig.authMode === 'chatgpt_plan' && apiConfig.planEnabled && apiConfig.credentialRef);
-    const [catalog, setCatalog] = useState<{ connection: string; models: ConversationModelChoice[]; failed: boolean } | null>(null);
-    const currentCatalog = catalog?.connection === connectionIdentity ? catalog : null;
+    const changingPermission = useExecutionPermissionStore(state =>
+      state.saving || Boolean(sessionId && state.sessions[sessionId]?.status === 'saving'));
+    const sendDisabled = blocked || changingPermission;
+    const modelState = useSettingsStore((state) =>
+      getModelConfigReadiness(state.activeApiConfig, state.apiConfigLoaded, state.apiConfigLoadError).kind);
     const chatFontSize = useAppearanceStore((state) => state.chatFontSize);
     const chatFontFamily = useAppearanceStore((state) => state.chatFontFamily);
     const attachmentReaderEnabled = usePreferencesStore((state) => state.preferences.habits.useLongTermMemory ?? true);
+    const runningEnterAction = usePreferencesStore(state => state.runningEnterAction);
 
     const textareaRef = useRef<HTMLTextAreaElement>(null);
     const routeMessageId = useId();
@@ -220,7 +149,6 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
     const readsRef = useRef(0);
     const sendingRef = useRef(false);
     const runSubmission = useRef<object | null>(null);
-    const [preferredRunMode, setPreferredRunMode] = useState<'queue' | 'steer'>('queue');
     const [runFeedback, setRunFeedback] = useState({ generation: 0, pending: false, error: '' });
     const mountedRef = useRef(true);
     const valueRef = useRef(value);
@@ -248,71 +176,12 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
     const hasReferenceAttachments = attachedFiles.some((file) => file.referenceOnly);
     const hasInlineAttachments = attachedFiles.some((file) => !file.referenceOnly);
     const attachmentSendNote = [
-      hasInlineAttachments && '普通附件的文字随消息发给模型。',
+      hasInlineAttachments && (hasReferenceAttachments ? '普通附件正文随消息发给模型。' : '正文随消息发给模型。'),
       hasReferenceAttachments && (attachmentReaderEnabled
-        ? '按需附件仅在模型读取时发送正文。'
-        : '长期记忆已关闭。按需附件只提供引用，模型无法读取正文。'),
+        ? '按需附件在模型读取时发送正文。'
+        : '长期记忆已关闭，按需附件仅有引用，正文不可读。'),
     ].filter(Boolean).join(' ');
     const status = fileStatus.generation === generation ? fileStatus : { reading: false, sending: false, error: '' };
-    const executionPermission = useExecutionPermissionStore((state) => state.permission);
-    const permissionLoading = useExecutionPermissionStore((state) => state.loading);
-    const permissionSaving = useExecutionPermissionStore((state) => state.saving);
-    const permissionError = useExecutionPermissionStore((state) => state.error);
-    const loadExecutionPermission = useExecutionPermissionStore((state) => state.load);
-    const changeExecutionPermission = useExecutionPermissionStore((state) => state.save);
-    const permissionLoaded = executionPermission !== null;
-    const permissionLabel = executionPermission !== 'ask'
-      ? EXECUTION_PERMISSION_OPTIONS.find((option) => option.value === executionPermission)?.label
-      : undefined;
-    const [environmentOpen, setEnvironmentOpen] = useState(false);
-    const environmentRef = useRef<HTMLDivElement>(null);
-    const environmentTriggerRef = useRef<HTMLButtonElement>(null);
-
-    useEffect(() => {
-      if (!environmentOpen || !canChooseModel || currentCatalog) return;
-      let active = true;
-      void chatgptPlanModels().then((models) => {
-        if (active) setCatalog({ connection: connectionIdentity, failed: false, models: models.map(model => ({
-          id: model.id, name: model.name, reasoning: model.reasoning, fastModeSupported: model.fast_mode_supported,
-        })) });
-      }).catch(() => { if (active) setCatalog({ connection: connectionIdentity, failed: true, models: [] }); });
-      return () => { active = false; };
-    }, [canChooseModel, connectionIdentity, currentCatalog, environmentOpen]);
-
-    useEffect(() => {
-      setEnvironmentOpen(false);
-    }, [scopeKey, isStreaming]);
-
-    useEffect(() => {
-      if (!environmentOpen) return;
-      const closeOnOutsideClick = (event: MouseEvent) => {
-        if (environmentRef.current && !environmentRef.current.contains(event.target as Node)) {
-          setEnvironmentOpen(false);
-        }
-      };
-      document.addEventListener('click', closeOnOutsideClick);
-      return () => document.removeEventListener('click', closeOnOutsideClick);
-    }, [environmentOpen]);
-
-    useEffect(() => {
-      if (import.meta.env.MODE === 'test') return;
-      let cancelled = false;
-      let retryTimer: ReturnType<typeof setTimeout> | undefined;
-
-      const loadWithRetry = async (attempt: number) => {
-        const loaded = await loadExecutionPermission();
-        if (!loaded && !cancelled && attempt < 4) {
-          retryTimer = setTimeout(() => void loadWithRetry(attempt + 1), 250 * (attempt + 1));
-        }
-      };
-
-      void loadWithRetry(0);
-      return () => {
-        cancelled = true;
-        if (retryTimer) clearTimeout(retryTimer);
-      };
-    }, [loadExecutionPermission]);
-
     // One bounded loader serves file selection, drop and paste. Concurrent
     // reads merge against the current draft and must not outlive their scope.
     useEffect(() => {
@@ -335,7 +204,7 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
         setFileDraft({ generation: readGeneration, files: combined });
       } catch (error) {
         if (current()) setFileStatus({ generation: readGeneration, reading: readsRef.current > 1,
-          sending: sendingRef.current, error: `${error instanceof Error ? error.message : '无法读取文件，请重新选择。'} 本次选择未添加任何附件，已有附件和输入文字未改变。` });
+          sending: sendingRef.current, error: `${error instanceof Error ? error.message : '无法读取文件，请重新选择。'} 本次附件未添加，原有附件和草稿已保留。` });
       } finally {
         if (current()) {
           readsRef.current--;
@@ -380,7 +249,12 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
     // ── Imperative handle ───────────────────────────────────────────────────
 
     useImperativeHandle(ref, () => ({
-      focus() { textareaRef.current?.focus({ preventScroll: true }); },
+      focus(position?: 'end') {
+        const input = textareaRef.current;
+        if (!input) return;
+        input.focus({ preventScroll: true });
+        if (position === 'end') input.setSelectionRange(input.value.length, input.value.length);
+      },
       insertIfEmpty(text: string) {
         if (value.trim()) return;
         onChange(text);
@@ -430,11 +304,10 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
     };
     const runPending = runFeedback.generation === generation && runFeedback.pending;
     const canSend = Boolean(value.trim() || attachedFiles.length > 0) && !isStreaming && !disabled && !sendDisabled && !status.reading && !status.sending && !runPending;
-    const hasRunMessageActions = Boolean(onSteer || onFollowUp);
-    const runMode = onSteer && onFollowUp ? preferredRunMode : onFollowUp ? 'queue' : 'steer';
-    const runActionLabel = runMode === 'queue' ? '加入队列' : '引导本轮';
-    const runPlaceholder = runMode === 'queue' ? '排到下一轮…' : '补充本轮指令…';
-    const canSubmitRunText = Boolean(value.trim()) && attachedFiles.length === 0 && !status.reading && !disabled && !sendDisabled && !runPending;
+    const runActionOrder: RunningEnterAction[] = runningEnterAction === 'steer' ? ['queue', 'steer'] : ['steer', 'queue'];
+    const runActions = runActionOrder.filter(action => action === 'queue' ? onFollowUp : onSteer);
+    const primaryRunAction = runActions.at(-1);
+    const canSubmitRunText = Boolean(value.trim()) && attachedFiles.length === 0 && !status.reading && !disabled && !sendDisabled && !stopPending && !runPending;
 
     const handleSend = useCallback(async (selection?: { pending: PendingRouteDecision; project: ComposerRouteProject | null }) => {
       if (selection ? !isCurrentRoute(selection.pending) : isCurrentRoute(pendingRouteRef.current)) return;
@@ -443,9 +316,7 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
       if ((!msg && submittedFiles.length === 0) || isStreaming || disabled || sendDisabled || readsRef.current || sendingRef.current || runSubmission.current) return;
       const { activeApiConfig, apiConfigLoaded, apiConfigLoadError } = useSettingsStore.getState();
       const readiness = getModelConfigReadiness(activeApiConfig, apiConfigLoaded, apiConfigLoadError);
-      // Scripted desktop tests provide their own model without saving credentials.
-      if (import.meta.env.VITE_ANGELBOT_DESKTOP_E2E !== '1'
-        && (readiness.kind === 'needs-credentials' || readiness.kind === 'invalid')) {
+      if (sendOpensModelSetup(readiness.kind)) {
         openModelSettings();
         return;
       }
@@ -497,9 +368,18 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
       });
     }, [value, isStreaming, disabled, sendDisabled, onSend, onChange, restoreFiles, isCurrentRoute, updatePendingRoute]);
 
-    const submitRunText = async (mode: 'queue' | 'steer') => {
+    const submitRunText = async (mode: RunningEnterAction, trigger?: HTMLButtonElement) => {
       const submit = mode === 'queue' ? onFollowUp : onSteer;
       if (!submit || !canSubmitRunText || runSubmission.current) return;
+      if (trigger) {
+        // Let the click finish assigning focus before this action is disabled or unmounted.
+        queueMicrotask(() => {
+          const active = document.activeElement;
+          if (scopeRef.current.generation === generation && (active === trigger || active === document.body)) {
+            textareaRef.current?.focus({ preventScroll: true });
+          }
+        });
+      }
       const request = {};
       const revision = valueRevisionRef.current;
       runSubmission.current = request;
@@ -520,11 +400,12 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
     };
 
     const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-      const alternateMode = isStreaming && Boolean(onSteer && onFollowUp) && e.shiftKey && (e.ctrlKey || e.metaKey);
+      const alternateMode = isStreaming && runActions.length === 2 && e.shiftKey && (e.ctrlKey || e.metaKey);
       if (e.key !== 'Enter' || (e.shiftKey && !alternateMode) || e.nativeEvent.isComposing) return;
       e.preventDefault();
-      if (isStreaming) void submitRunText(alternateMode ? (runMode === 'queue' ? 'steer' : 'queue') : runMode);
-      else void handleSend();
+      if (isStreaming) {
+        if (primaryRunAction) void submitRunText(alternateMode ? runActions[0] : primaryRunAction);
+      } else void handleSend();
     };
 
     const handleInput = useCallback(() => {
@@ -578,6 +459,7 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
           }}
         />
 
+        {queueContent}
         <div className="composer-bar" role={isStreaming ? 'group' : undefined} aria-label={isStreaming ? '运行控制' : undefined}>
           {isStreaming && runControls}
           {attachedFiles.length > 0 && (
@@ -595,7 +477,12 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
                       onChange={(event) => setAttachmentReferenceOnly(file, event.currentTarget.checked)} />
                     按需读取
                   </label>
-                  <button type="button" onClick={() => removeFile(file)} aria-label={`移除附件 ${file.name}`} title="移除附件">×</button>
+                  <button type="button" className="composer-file-remove" onClick={() => removeFile(file)}
+                    aria-label={'移除附件 ' + file.name} title="移除附件">
+                    <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                      <path d="m6 6 12 12M18 6 6 18" />
+                    </svg>
+                  </button>
                 </div>
               ))}
             </div>
@@ -620,8 +507,8 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
             onPaste={handlePaste}
             placeholder={
               stopPending ? '准备下一条消息…'
-                : isStreaming && hasRunMessageActions
-                ? runPlaceholder
+                : isStreaming && primaryRunAction
+                ? (primaryRunAction === 'queue' ? '输入下一轮消息，按 Enter 排队…' : '给当前任务补充要求，按 Enter 发送…')
                 : isStreaming
                 ? 'AngelBot 正在运行…'
                 : '给 AngelBot 发消息…'
@@ -657,114 +544,8 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
               >
                 <AttachIcon />
               </button>
+              <ConversationOptions key={sessionId} sessionId={sessionId} scopeKey={scopeKey} isStreaming={isStreaming} disabled={disabled} />
               {!isStreaming && <>
-                <div className="environment-disclosure" ref={environmentRef}
-                  onBlur={(event) => {
-                    if (!event.currentTarget.contains(event.relatedTarget)) setEnvironmentOpen(false);
-                  }}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Escape' && environmentOpen) {
-                      event.preventDefault();
-                      event.stopPropagation();
-                      setEnvironmentOpen(false);
-                      environmentTriggerRef.current?.focus();
-                    }
-                  }}>
-                  <button
-                    type="button"
-                    ref={environmentTriggerRef}
-                    className="env-dropdown-btn environment-disclosure-trigger"
-                    aria-expanded={environmentOpen}
-                    aria-controls="composer-environment-panel"
-                    onClick={() => setEnvironmentOpen((open) => !open)}
-                  >
-                    <span>对话选项</span>
-                    {permissionLabel && <span className="composer-permission-mode">{permissionLabel}</span>}
-                  </button>
-
-                  {environmentOpen && (
-                    <div id="composer-environment-panel" className="environment-panel">
-                      {canChooseModel ? (
-                        <div className="environment-panel-group">
-                          <div className="environment-panel-heading-row">
-                            <label htmlFor="composer-session-model" className="environment-panel-label">会话模型</label>
-                            <button type="button" className="environment-panel-text-button" onClick={() => {
-                              setEnvironmentOpen(false);
-                              openModelSettings();
-                            }}>模型设置</button>
-                          </div>
-                          <Select id="composer-session-model" value={modelOptions.model?.id ?? ''}
-                            disabled={disabled || !currentCatalog?.models.length}
-                            onChange={(event) => sessionId && setConversationOptions(sessionId, connectionIdentity, {
-                              model: currentCatalog?.models.find((model) => model.id === event.target.value),
-                            })}>
-                            <option value="">沿用默认 · {apiConfig.model}</option>
-                            {modelOptions.model && !currentCatalog?.models.some((model) => model.id === modelOptions.model?.id)
-                              && <option value={modelOptions.model.id}>{modelOptions.model.name}</option>}
-                            {currentCatalog?.models.filter((model) => model.id !== apiConfig.model).map((model) => (
-                              <option value={model.id} key={model.id}>{model.name}</option>
-                            ))}
-                          </Select>
-                          {!currentCatalog && <small className="environment-panel-status" role="status">正在读取账号模型…</small>}
-                          {currentCatalog?.failed && <small className="environment-panel-status" role="alert">
-                            无法读取账号模型。 <button type="button" onClick={() => setCatalog(null)}>重试</button>
-                          </small>}
-                        </div>
-                      ) : <button
-                        type="button"
-                        className="environment-panel-model"
-                        onClick={() => {
-                          setEnvironmentOpen(false);
-                          openModelSettings();
-                        }}
-                      >
-                        <span>
-                          <span className="environment-panel-label">模型</span>
-                          <strong>{apiConfig.model || '尚未配置'}</strong>
-                        </span>
-                        <span className="environment-panel-link">更改</span>
-                      </button>}
-                      {sessionId && modelOptions.thinkingEffort ? (
-                        <EnvironmentChoiceGroup<ThinkingEffort | 'inherit'>
-                          label="思考强度"
-                          value={modelOptions.effortOverride ?? 'inherit'}
-                          options={[{ value: 'inherit', label: defaultModelOptions.thinkingEffort
-                            ? `默认 · ${THINKING_LABELS[defaultModelOptions.thinkingEffort]}` : '沿用默认' }, ...getThinkingChoices(modelOptions.effectiveConfig)]}
-                          onSelect={(next) => setConversationOptions(sessionId, connectionIdentity, { thinkingEffort: next === 'inherit' ? undefined : next })}
-                          disabled={disabled}
-                        />
-                      ) : !modelOptions.effectiveConfig.reasoning?.notice && <div className="environment-panel-status">当前模型没有可调的思考强度。</div>}
-                      {modelOptions.effectiveConfig.reasoning?.notice && <div className="environment-panel-status">{modelOptions.effectiveConfig.reasoning.notice}</div>}
-                      {sessionId && modelOptions.effectiveConfig.fastModeSupported === true && (
-                        <EnvironmentChoiceGroup
-                          label="快速模式"
-                          value={modelSpeedChoice(modelOptions.fastOverride)}
-                          options={[{ value: 'inherit', label: defaultFastMode === undefined ? '沿用默认' : defaultFastMode ? '默认 · 快速' : '默认 · 标准' }, ...MODEL_SPEED_CHOICES]}
-                          onSelect={(next) => setConversationOptions(sessionId, connectionIdentity, { fastMode: next === 'inherit' ? undefined : next === 'fast' })}
-                          disabled={disabled}
-                        />
-                      )}
-                      <EnvironmentChoiceGroup<AgentExecutionPermission>
-                        label="执行权限"
-                        scope="全局"
-                        value={executionPermission}
-                        options={EXECUTION_PERMISSION_OPTIONS}
-                        onSelect={(next) => void changeExecutionPermission(next)}
-                        disabled={disabled || permissionLoading || !permissionLoaded || permissionSaving}
-                        describeOptions
-                      />
-                      {permissionLoading && <div className="environment-panel-status" role="status">正在读取执行权限…</div>}
-                      {permissionSaving && <div className="environment-panel-status" role="status">正在保存执行权限…</div>}
-                      {permissionError && !permissionLoading && !permissionSaving && (
-                        <div className="environment-panel-status" role="alert">
-                          {permissionLoaded ? '执行权限未能保存，请重试。' : '无法读取执行权限。'}
-                          {!permissionLoaded && <button type="button" onClick={() => void loadExecutionPermission()}>重新读取</button>}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-
                 <button
                   type="button"
                   className="composer-icon-button"
@@ -780,17 +561,22 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
             <div className="composer-bar-right">
               {isStreaming ? (
                 <>
-                  {onSteer && onFollowUp && <select className="composer-run-mode" aria-label="指令发送方式"
-                    disabled={stopPending}
-                    value={runMode} onChange={(event) => setPreferredRunMode(event.target.value === 'steer' ? 'steer' : 'queue')}>
-                    <option value="queue">排到下一轮</option>
-                    <option value="steer">引导本轮</option>
-                  </select>}
-                  {hasRunMessageActions && <button type="button" className="composer-submit" disabled={!canSubmitRunText}
-                    onClick={() => { void submitRunText(runMode); }} aria-label={runActionLabel}
-                    aria-busy={runPending || undefined} title={runPending ? `正在提交 · ${runActionLabel}` : runActionLabel}>
-                    <SendIcon />
-                  </button>}
+                  {value.trim() && runActions.map(action => {
+                    const primary = action === primaryRunAction;
+                    const label = action === 'queue' ? '排队' : '引导';
+                    return <button key={action} type="button" disabled={!canSubmitRunText}
+                      className={primary ? 'composer-run-action composer-run-action--primary' : 'composer-run-action'}
+                      title={`${action === 'queue' ? '当前任务结束后发送' : '给当前任务补充要求'} (${primary ? 'Enter' : 'Ctrl+Shift+Enter'})`}
+                      aria-keyshortcuts={primary ? 'Enter' : 'Control+Shift+Enter Meta+Shift+Enter'}
+                      onClick={event => void submitRunText(action, event.currentTarget)}>
+                      {label}{primary && <span aria-hidden="true">↵</span>}
+                    </button>;
+                  })}
+                  {runAction}
+                  {onStop && <IconButton tooltip label="停止运行" className="agent-run-stop"
+                    busy={stopPending} onClick={onStop}>
+                    <span className="agent-run-stop-icon" />
+                  </IconButton>}
                 </>
               ) : (
                 <button
@@ -798,7 +584,8 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
                   className="composer-submit"
                   disabled={!canSend || Boolean(currentRoute)}
                   onClick={() => { void handleSend(); }}
-                  title="发送"
+                  aria-label="发送"
+                  title={sendOpensModelSetup(modelState) ? '先打开模型设置，保留草稿' : '发送'}
                 >
                   <SendIcon />
                 </button>
@@ -806,9 +593,13 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
             </div>
           </div>
         </div>
-        {idleContent && modelReady && !disabled && !isStreaming && !sendDisabled && !currentRoute
+        {idleContent && modelState === 'ready' && !disabled && !isStreaming && !sendDisabled && !currentRoute
           && !status.reading && !status.sending && !status.error && !value.trim() && attachedFiles.length === 0 && idleContent}
       </div>
     );
   }
 );
+function sendOpensModelSetup(kind: ModelConfigReadiness['kind']) {
+  // Scripted desktop tests provide their own model without saving credentials.
+  return import.meta.env.VITE_ANGELBOT_DESKTOP_E2E !== '1' && (kind === 'needs-credentials' || kind === 'invalid');
+}

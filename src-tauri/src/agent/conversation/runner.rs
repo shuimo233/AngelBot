@@ -14,6 +14,10 @@
 //! stop a long turn between iterations, and `PendingMessageQueue`
 //! surfaces mid-turn user corrections.
 
+#[path = "connection_recovery.rs"]
+mod connection_recovery;
+use connection_recovery::{ModelRound, Recovery};
+
 use crate::agent::compaction::{CompactionHook, DefaultCompactionHook};
 use crate::agent::config::AgentConfig;
 use crate::agent::event::{AgentEvent, ContentBlockData};
@@ -1746,7 +1750,7 @@ mod tool_context_projection_tests {
 #[cfg(test)]
 mod tool_image_runtime_tests {
     use super::*;
-    use crate::agent::{AfterToolCallResult, Tool, ToolHandler, ToolResult, ToolResultCache};
+    use crate::agent::{AfterToolCallResult, Tool, ToolHandler, ToolResult};
     use crate::llm::{StopReason, ToolImage};
     use base64::{engine::general_purpose::STANDARD, Engine};
     use std::sync::atomic::AtomicUsize;
@@ -2159,33 +2163,6 @@ mod tool_image_runtime_tests {
             }
         }
     }
-
-    #[test]
-    fn image_observations_are_never_cached_or_evict_text_results() {
-        let (_, image) = image_fixture();
-        let cache = ToolResultCache::new(1, 0);
-        let text_args = serde_json::json!({"path":"text"});
-        let image_args = serde_json::json!({"path":"image"});
-        cache.put(
-            "read_file".into(),
-            text_args.clone(),
-            ToolResult::success("read_file", "text-only"),
-        );
-        for success in [true, false] {
-            let mut result = ToolResult::success_with_images(
-                "read_file",
-                "PNG observation",
-                vec![image.clone()],
-            );
-            result.success = success;
-            cache.put("read_file".into(), image_args.clone(), result);
-            assert!(cache.get("read_file", &image_args).is_none());
-            let retained = cache.get("read_file", &text_args).unwrap();
-            assert_eq!(retained.content, "text-only");
-            assert!(retained.images.is_empty());
-        }
-        assert_eq!(cache.hit_rate(), (2, 2));
-    }
 }
 
 /// The agent runner that manages the tool-calling loop
@@ -2201,6 +2178,8 @@ pub struct AgentRunner {
     execution_permission: String,
     execution_permission_reader: Option<Box<dyn Fn() -> Result<String, String> + Send + Sync>>,
     control_states: Option<Arc<Mutex<HashMap<String, AgentControlState>>>>,
+    recovery_effects: Option<Vec<(String, serde_json::Value)>>,
+    inference_checkpoint: Option<InferenceCheckpoint>,
     lifecycle_hook: Arc<dyn AgentLifecycleHook>,
     compaction_hook: Arc<dyn CompactionHook>,
     tool_lifecycle_hook: Arc<dyn ToolLifecycleHook>,
@@ -2225,7 +2204,14 @@ pub struct AgentRunner {
     content_block_index: Arc<AtomicU32>,
 }
 
+type InferenceCheckpoint = Box<dyn Fn(Option<&[AgentStep]>) + Send + Sync>;
+
 impl AgentRunner {
+    pub(crate) fn with_inference_checkpoint(mut self, checkpoint: InferenceCheckpoint) -> Self {
+        self.inference_checkpoint = Some(checkpoint);
+        self
+    }
+
     fn truncate_tool_result_for_context(result: String) -> String {
         let char_count = result.chars().count();
         if char_count <= MAX_TOOL_RESULT_CONTEXT_CHARS {
@@ -2852,7 +2838,7 @@ impl AgentRunner {
         let default_work_dir = config
             .work_dir
             .clone()
-            .or_else(|| dirs::document_dir())
+            .or_else(crate::profile_storage::default_workspace_directory)
             .unwrap_or_else(|| std::path::PathBuf::from("."));
         Self {
             provider: provider.clone(),
@@ -2866,6 +2852,8 @@ impl AgentRunner {
             execution_permission: "ask".to_string(),
             execution_permission_reader: None,
             control_states: None,
+            recovery_effects: None,
+            inference_checkpoint: None,
             lifecycle_hook: Arc::new(DefaultLifecycleHook),
             compaction_hook: Arc::new(DefaultCompactionHook::new(provider.clone())),
             tool_lifecycle_hook: Arc::new(DefaultToolLifecycleHook),
@@ -2888,7 +2876,7 @@ impl AgentRunner {
         let default_work_dir = config
             .work_dir
             .clone()
-            .or_else(|| dirs::document_dir())
+            .or_else(crate::profile_storage::default_workspace_directory)
             .unwrap_or_else(|| std::path::PathBuf::from("."));
         Self {
             provider: provider.clone(),
@@ -2902,6 +2890,8 @@ impl AgentRunner {
             execution_permission: "ask".to_string(),
             execution_permission_reader: None,
             control_states: None,
+            recovery_effects: None,
+            inference_checkpoint: None,
             lifecycle_hook: Arc::new(DefaultLifecycleHook),
             compaction_hook: Arc::new(DefaultCompactionHook::new(provider.clone())),
             tool_lifecycle_hook: Arc::new(DefaultToolLifecycleHook),
@@ -3277,6 +3267,7 @@ impl AgentRunner {
         {
             crate::agent::adaptive_constraints::render_opening_preference_timeline(
                 &self.config.adaptive_constraints,
+                ForegroundConversationState::opening_preference_query(user_message, &messages),
             )
         } else {
             String::new()
@@ -3300,6 +3291,7 @@ impl AgentRunner {
         // the model receives its existing results and is allowed to revise
         // its plan. The no-progress guard owns any eventual soft pause.
         let mut last_tool_batch_signature: Option<String> = None;
+        let mut recovery = Recovery::default();
         // Per-iteration guard accounting. Reset each `AgentRunner::run` so
         // counters never leak across turns.
         let mut side_effect_count: usize = 0;
@@ -3326,7 +3318,7 @@ impl AgentRunner {
             // branch kind. Both preserve every recorded step for audit.
             let guard_ctx = crate::agent::guards::GuardContext {
                 iteration,
-                turn_wall_clock_elapsed: turn_wall_clock_start.elapsed(),
+                turn_wall_clock_elapsed: recovery.active_elapsed(turn_wall_clock_start),
                 side_effect_count,
                 full_access: self.current_execution_permission() == "full_access",
                 no_progress_streak,
@@ -3491,84 +3483,35 @@ impl AgentRunner {
             // grow indefinitely.
             turn_state.iteration_id = iteration as u32;
 
-            // Emit MessageStart for each LLM call
-            self.emit(AgentEvent::MessageStart {
-                turn_id: turn_id.clone(),
-                message_id: message_id.clone(),
-            });
-
-            // Text and tool blocks share one runner-wide sequence. The delta
-            // receiver is asynchronous, so per-turn counters let narration
-            // jump behind a tool in the rendered timeline.
-            // Use an explicit `String` sender type so the channel type can be inferred.
-            let (delta_sender, mut delta_receiver): (
-                tokio::sync::mpsc::UnboundedSender<String>,
-                _,
-            ) = tokio::sync::mpsc::unbounded_channel();
-            let live_emitter = self.emitter.clone();
-            let live_session_id = session_id.clone();
-            let live_turn_id = turn_id.clone();
-            let live_message_id = message_id.clone();
-            let live_block_index = self.content_block_index.clone();
-            let live_iteration_id: u32 = iteration as u32;
-            let delta_task = tokio::spawn(async move {
-                while let Some(delta) = delta_receiver.recv().await {
-                    if let Some(emitter) = &live_emitter {
-                        // Emit the legacy MessageDelta for backward compatibility
-                        emitter.emit(
-                            &live_session_id,
-                            AgentEvent::MessageDelta {
-                                turn_id: live_turn_id.clone(),
-                                message_id: live_message_id.clone(),
-                                delta: delta.clone(),
-                            },
-                        );
-                        // Emit the new unified ContentBlock::Text with a sequential index
-                        let index = live_block_index.fetch_add(1, Ordering::SeqCst) + 1;
-                        emitter.emit(
-                            &live_session_id,
-                            AgentEvent::ContentBlock {
-                                turn_id: live_turn_id.clone(),
-                                message_id: live_message_id.clone(),
-                                index,
-                                iteration_id: live_iteration_id,
-                                block: ContentBlockData::Text { content: delta },
-                            },
-                        );
-                    }
-                }
-            });
-            let execution_kernel = ExecutionKernel::new(
-                self.cancellation.clone(),
-                // Providers retain their own connection/response deadlines.
-                // Bound the inference by the time left in this turn, not by
-                // a shorter per-request cap or a renewed budget after tools.
-                DEFAULT_WALL_CLOCK_BUDGET.saturating_sub(turn_wall_clock_start.elapsed()),
-            );
             let request = ForegroundConversationState::model_request(
                 &messages,
                 turn_clock,
                 &opening_preferences,
                 &steps,
             );
-            let kernel_result = execution_kernel
-                .run_model_turn(
-                    self.provider.as_ref(),
-                    &request,
-                    provider_tools,
-                    self.thinking_settings.as_ref(),
-                    Some(delta_sender.clone()),
+            // Only the inference wait is resumable. No tool can be running
+            // between these calls, including while transport retries sleep.
+            if let Some(save) = &self.inference_checkpoint {
+                save(Some(&steps));
+            }
+            let kernel_result = self
+                .request_model_round(
+                    ModelRound {
+                        session: &session_id,
+                        turn: &turn_id,
+                        message: &message_id,
+                        iteration: iteration as u32,
+                        started: turn_wall_clock_start,
+                        request: &request,
+                        tools: provider_tools,
+                    },
+                    &steps,
+                    &mut recovery,
                 )
                 .await;
-            // Cancellation drops the request too. Drain already-produced
-            // deltas before any terminal event, not after the turn ended.
-            drop(delta_sender);
-            let _ = delta_task.await;
-            let kernel_result = if self.cancellation.is_cancelled() {
-                Err(KernelModelTurnError::Cancelled)
-            } else {
-                kernel_result
-            };
+            if let Some(save) = &self.inference_checkpoint {
+                save(None);
+            }
             let chat_result = match kernel_result {
                 Ok(response) => Ok(response),
                 Err(KernelModelTurnError::Cancelled) => {
@@ -3963,8 +3906,19 @@ impl AgentRunner {
                             last_tool_batch_signature = Some(batch_signature);
                             // This batch will produce fresh tool results below, including
                             // useful error results that let the model change course.
-                            last_response_was_progress = true;
-                            no_progress_streak = 0;
+                            last_response_was_progress = !tool_calls.iter().all(|call| {
+                                recovery.completed_before_disconnect(
+                                    self,
+                                    &steps,
+                                    &call.name,
+                                    &call.arguments,
+                                )
+                            });
+                            if last_response_was_progress {
+                                no_progress_streak = 0;
+                            } else {
+                                no_progress_streak += 1;
+                            }
                             // Add assistant message with tool calls
                             record_private_message(
                                 &mut messages,
@@ -3993,6 +3947,11 @@ impl AgentRunner {
                             // shared kernel only observes the bounded batch
                             // lifecycle; its guard balances terminal/recovery
                             // exits as well.
+                            let execution_kernel = ExecutionKernel::new(
+                                self.cancellation.clone(),
+                                DEFAULT_WALL_CLOCK_BUDGET
+                                    .saturating_sub(recovery.active_elapsed(turn_wall_clock_start)),
+                            );
                             let controlled_tool_batch =
                                 execution_kernel.begin_controlled_tool_batch();
 
@@ -4060,6 +4019,26 @@ impl AgentRunner {
                                     continue;
                                 }
 
+                                // Side effects are sequential. A new model call id or a different
+                                // batch does not make a completed operation safe to replay.
+                                let call = disposition.call();
+                                if recovery.completed_before_disconnect(
+                                    self,
+                                    &steps,
+                                    &call.name,
+                                    &call.arguments,
+                                ) {
+                                    debug_assert_eq!(group.len(), 1);
+                                    record_private_message(&mut messages, transcript, LlmMessage {
+                                        role: "tool".into(),
+                                        content: "恢复前已成功执行相同操作，本次未重复执行。请使用已有回执，必要时只读核对。".into(),
+                                        tool_calls: None,
+                                        tool_call_id: call.id.clone(),
+                                        tool_images: Vec::new(),
+                                        protocol_state: None,
+                                    });
+                                    continue;
+                                }
                                 match disposition {
                                     ForegroundToolCallDisposition::Invalid { call, output }
                                     | ForegroundToolCallDisposition::NeedsConfirmation {

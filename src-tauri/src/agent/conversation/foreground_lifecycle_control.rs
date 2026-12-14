@@ -115,6 +115,7 @@ impl AgentEventEmitter for ForegroundLifecycleControl {
         // to the same host-admitted parent, including journaled terminal facts.
         match &mut event {
             AgentEvent::MessageStart { message_id, .. }
+            | AgentEvent::ModelRetry { message_id, .. }
             | AgentEvent::MessageDelta { message_id, .. }
             | AgentEvent::ContentBlock { message_id, .. }
             | AgentEvent::MessageUpdate { message_id, .. }

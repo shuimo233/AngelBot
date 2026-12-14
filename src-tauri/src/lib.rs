@@ -30,7 +30,6 @@ mod maa_routine;
 mod mcp_client;
 mod mcp_credentials;
 mod profile_storage;
-mod reranker;
 mod runtime_health;
 mod runtime_instance;
 mod settings_cache;
@@ -390,8 +389,12 @@ mod tests {
     }
 
     pub(crate) fn test_app_state() -> AppState {
+        test_app_state_with_connection(Connection::open_in_memory().unwrap())
+    }
+
+    pub(crate) fn test_app_state_with_connection(conn: Connection) -> AppState {
         AppState {
-            db: std::sync::Arc::new(Mutex::new(Connection::open_in_memory().unwrap())),
+            db: std::sync::Arc::new(Mutex::new(conn)),
             runtime_health: RuntimeHealthState::default(),
             delegation_pump: None,
             delegation_available: false,
@@ -721,8 +724,11 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     fn dev_http_skill_commands_share_the_registered_skill_state() {
-        let state = test_app_state();
         let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("skills.sqlite");
+        let conn = crate::db::init(&database).unwrap();
+        crate::db::migrate(&conn).unwrap();
+        let state = test_app_state_with_connection(conn);
         std::fs::write(
             directory.path().join("SKILL.md"),
             "# Test Skill\nDescription: Loaded through Dev HTTP\n\nVersion: 1.0.0\n",
@@ -734,12 +740,51 @@ mod tests {
             &serde_json::json!({"directory": directory.path()}),
             &state,
         );
-        assert_eq!(loaded["ok"], true);
+        assert_eq!(loaded["ok"], true, "{loaded}");
         assert_eq!(loaded["data"], 1);
 
         let skills = handle_dev_command("get_skills", &serde_json::Value::Null, &state);
-        assert_eq!(skills["ok"], true);
-        assert_eq!(skills["data"][0]["name"], "Test Skill");
+        assert_eq!(skills["ok"], true, "{skills}");
+        let installed = skills["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == "test-skill")
+            .unwrap();
+        assert_eq!(installed["name"], "Test Skill");
+        assert_eq!(installed["enabled"], true);
+        assert!(installed["source"].as_str().unwrap().ends_with("SKILL.md"));
+        let preview = handle_dev_command(
+            "get_skill_source",
+            &serde_json::json!({"skillId":"test-skill"}),
+            &state,
+        );
+        assert_eq!(preview["ok"], true, "{preview}");
+        assert!(preview["data"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Loaded through Dev HTTP"));
+
+        for enabled in [false, true] {
+            let result = handle_dev_command(
+                "set_skill_enabled",
+                &serde_json::json!({"skillId":"test-skill", "enabled":enabled}),
+                &state,
+            );
+            assert_eq!(result["ok"], true, "{result}");
+            let reopened = Connection::open(&database).unwrap();
+            let disabled = commands::skill::disabled_skills(&reopened).unwrap();
+            let instructions = state
+                .skills
+                .registry
+                .lock()
+                .unwrap()
+                .prompt_instructions("/test-skill", &disabled);
+            assert_eq!(
+                instructions.iter().any(|item| item.id == "test-skill"),
+                enabled
+            );
+        }
     }
 
     #[cfg(debug_assertions)]
@@ -756,6 +801,51 @@ mod tests {
         }
         assert_eq!(invoke(serde_json::json!({"description": 1}))["ok"], false);
         assert_eq!(invoke(serde_json::json!({}))["ok"], false);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn dev_http_profile_round_trips_and_reports_read_errors() {
+        use serde_json::{json, Value};
+
+        let state = test_app_state();
+        db::migrate(&state.db.lock().unwrap()).unwrap();
+        let invoke = |command, args| handle_dev_command(command, &args, &state);
+        let blank = json!({"name": "", "preferences": "", "habits": "", "background": ""});
+        assert_eq!(
+            invoke("get_profile", Value::Null),
+            json!({"ok": true, "data": blank})
+        );
+
+        let profile = json!({"name": "", "preferences": "fixture preference", "habits": "", "background": ""});
+        assert_eq!(
+            invoke("save_profile", json!({"profile": profile})),
+            json!({"ok": true, "data": null})
+        );
+        let invalid = invoke(
+            "save_profile",
+            json!({"profile": {"name": "private fixture"}}),
+        );
+        assert_eq!(invalid["ok"], false);
+        assert!(!invalid.to_string().contains("private fixture"));
+        assert_eq!(
+            invoke("get_profile", Value::Null),
+            json!({"ok": true, "data": profile})
+        );
+
+        state
+            .db
+            .lock()
+            .unwrap()
+            .execute("UPDATE profile SET habits=x'00' WHERE id=1", [])
+            .unwrap();
+        let broken = invoke("get_profile", Value::Null);
+        assert_eq!(broken["ok"], false);
+        assert!(broken["error"]
+            .as_str()
+            .unwrap()
+            .contains("用户档案读取失败"));
+        assert!(!broken.to_string().contains("fixture preference"));
     }
 
     #[cfg(debug_assertions)]
@@ -1088,6 +1178,8 @@ mod tests {
                 commands::message::get_agent_execution_permission,
                 commands::message::get_agent_execution_permission_expiry,
                 commands::message::set_agent_execution_permission,
+                commands::session_permission::get_session_execution_permission,
+                commands::session_permission::set_session_execution_permission,
             ])
             .build(mock_context(noop_assets()))
             .unwrap();
@@ -1132,6 +1224,40 @@ mod tests {
             "workspace_auto"
         );
         assert_eq!(invoke(expiry, json!({}))["data"], Value::Null);
+        let set_session = "set_session_execution_permission";
+        let get_session = "get_session_execution_permission";
+        let session = json!({"sessionId": "personal-main"});
+        assert_eq!(
+            invoke(get_session, session.clone()),
+            json!({"ok":true,"data":null})
+        );
+        assert_eq!(
+            invoke(
+                set_session,
+                json!({"sessionId":"personal-main","permission":"ask"})
+            )["data"],
+            "ask"
+        );
+        for invalid in [
+            session.clone(),
+            json!({"sessionId":"personal-main","permission":1}),
+            json!({"sessionId":"personal-main","permission":"unknown"}),
+            json!({"sessionId":"personal-main","permission":"ask","expiresAt":1}),
+            json!({"sessionId":"absent","permission":"full_access"}),
+            json!({"permission":"full_access"}),
+        ] {
+            assert_eq!(invoke(set_session, invalid)["ok"], false);
+        }
+        assert_eq!(invoke(get_session, session.clone())["data"], "ask");
+        assert_eq!(invoke(get, json!({}))["data"], "workspace_auto");
+        assert_eq!(
+            invoke(
+                set_session,
+                json!({"sessionId":"personal-main","permission":null})
+            ),
+            json!({"ok":true,"data":null})
+        );
+        assert_eq!(invoke(get_session, session), json!({"ok":true,"data":null}));
         assert_eq!(
             invoke(
                 set,
@@ -1425,7 +1551,7 @@ mod tests {
 fn load_deployment_environment() {
     // Fixtures must not recover credentials/opt-ins from the developer's .env
     // after their launcher has deliberately sanitized the child environment.
-    #[cfg(not(any(test, feature = "desktop-e2e")))]
+    #[cfg(not(any(test, feature = "desktop-e2e", feature = "desktop-trial")))]
     {
         let project_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -1460,11 +1586,6 @@ fn start_dev_http_server() {
     if let Err(e) = db::migrate(&conn) {
         eprintln!("[Dev HTTP] DB migrate failed: {}", e);
         return;
-    }
-    if let Ok(restored) = commands::settings::restore_enabled_scheduled_tasks(&conn) {
-        if restored > 0 {
-            eprintln!("[Dev HTTP] Restored {} scheduled task events", restored);
-        }
     }
     // Load .env before resolving the explicit Explorer environment opt-in.
     load_deployment_environment();
@@ -1527,26 +1648,14 @@ fn start_dev_http_server() {
             let _ = request.respond(resp);
             continue;
         }
-        let body = {
-            let mut bytes = Vec::new();
-            request.as_reader().read_to_end(&mut bytes).ok();
-            String::from_utf8(bytes).unwrap_or_default()
-        };
         let parsed: serde_json::Value =
-            serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
-        let cmd = parsed
-            .get("cmd")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let args_val = parsed
-            .get("args")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null);
+            serde_json::from_reader(std::io::BufReader::new(request.as_reader()))
+                .unwrap_or(serde_json::Value::Null);
 
         let state = std::sync::Arc::clone(&state);
         std::thread::spawn(move || {
-            let result = handle_dev_command(&cmd, &args_val, &state);
+            let cmd = parsed["cmd"].as_str().unwrap_or_default();
+            let result = handle_dev_command(cmd, &parsed["args"], &state);
             let body = serde_json::to_string(&result)
                 .unwrap_or_else(|_| r#"{"ok":false,"error":"serialization error"}"#.to_string());
             let mut resp = Response::from_string(&body);
@@ -1623,9 +1732,24 @@ fn dev_response<T: serde::Serialize>(
 }
 
 #[cfg(debug_assertions)]
-fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> serde_json::Value {
-    use rusqlite::params;
+fn dev_foreground_request<'a, T: serde::Deserialize<'a>>(
+    cmd: &str,
+    args: &'a serde_json::Value,
+) -> Result<T, String> {
+    T::deserialize(args.get("req").unwrap_or(args))
+        .map_err(|error| format!("invalid {cmd} request: {error}"))
+}
 
+#[cfg(debug_assertions)]
+fn dev_foreground_runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("failed to start foreground runtime: {error}"))
+}
+
+#[cfg(debug_assertions)]
+fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> serde_json::Value {
     const AUTOMATION_REQUIRES_DESKTOP: &str =
         "自动化执行仅可在桌面应用中操作；开发 HTTP 不会消耗日程。";
 
@@ -1651,9 +1775,9 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
             serde_json::json!({"ok": false, "error": "桌宠仅在 Windows 桌面版可用。"})
         }
         "interrupt_agent" | "submit_in_progress_command" | "pause_agent" | "resume_agent" => {
-            // Match the typed frontend's camelCase contract and use the same
-            // run-local signals as native IPC, including during model waits.
-            let result = (|| -> Result<serde_json::Value, String> {
+            dev_response(|| {
+                // Match the typed frontend's camelCase contract and use the same
+                // run-local signals as native IPC, including during model waits.
                 let session_id = args
                     .get("sessionId")
                     .and_then(serde_json::Value::as_str)
@@ -1661,12 +1785,12 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
                     .ok_or("invalid control session")?
                     .to_string();
                 match cmd {
-                    "interrupt_agent" => {
-                        commands::steering::interrupt_agent_impl(&state.steering, session_id)
-                            .and_then(|instruction| {
-                                serde_json::to_value(instruction).map_err(|error| error.to_string())
-                            })
-                    }
+                    "interrupt_agent" => commands::steering::interrupt_foreground(
+                        state, session_id,
+                    )
+                    .and_then(|instruction| {
+                        serde_json::to_value(instruction).map_err(|error| error.to_string())
+                    }),
                     "submit_in_progress_command" => {
                         let content = args
                             .get("content")
@@ -1690,72 +1814,45 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
                         Ok(serde_json::Value::Null)
                     }
                     _ => {
-                        let control = if cmd == "pause_agent" {
-                            agent::steering::AgentControlState::Paused
-                        } else {
-                            agent::steering::AgentControlState::Running
-                        };
-                        state.steering.set_control_state(session_id, control)?;
+                        commands::steering::set_foreground_paused(
+                            state,
+                            session_id,
+                            cmd == "pause_agent",
+                        )?;
                         Ok(serde_json::Value::Null)
                     }
                 }
-            })();
-            match result {
-                Ok(data) => serde_json::json!({"ok":true,"data":data}),
-                Err(error) => serde_json::json!({"ok":false,"error":error}),
-            }
-        }
-        "get_notification_settings" => commands::settings::get_notification_settings_impl(state)
-            .map(|settings| serde_json::json!({"ok": true, "data": settings}))
-            .unwrap_or_else(|error| serde_json::json!({"ok": false, "error": error})),
-        "save_notification_settings" => serde_json::from_value(args["settings"].clone())
-            .map_err(|error| error.to_string())
-            .and_then(|settings| {
-                commands::settings::save_notification_settings_impl(state, settings)
             })
-            .map(|()| serde_json::json!({"ok": true, "data": null}))
-            .unwrap_or_else(|error| serde_json::json!({"ok": false, "error": error})),
+        }
+        "get_notification_settings" => {
+            dev_response(|| commands::settings::get_notification_settings_impl(state))
+        }
+        "save_notification_settings" => dev_response(|| {
+            let settings = serde_json::from_value(args["settings"].clone())
+                .map_err(|error| error.to_string())?;
+            commands::settings::save_notification_settings_impl(state, settings)
+        }),
         "set_visible_chat_session" | "send_notification_channel" => {
             serde_json::json!({"ok": false, "error": "桌面通知需要桌面窗口。"})
         }
         "get_unread_chat_replies" => {
-            commands::chat_reply_notification::get_unread_chat_replies_impl(state)
-                .map(|targets| serde_json::json!({"ok": true, "data": targets}))
-                .unwrap_or_else(|error| serde_json::json!({"ok": false, "error": error}))
+            dev_response(|| commands::chat_reply_notification::get_unread_chat_replies_impl(state))
         }
-        "mark_chat_reply_read" => serde_json::from_value(args["target"].clone())
-            .map_err(|error| error.to_string())
-            .and_then(|target| {
-                commands::chat_reply_notification::mark_chat_reply_read_impl(state, &target)
-            })
-            .map(|marked| serde_json::json!({"ok": true, "data": marked}))
-            .unwrap_or_else(|error| serde_json::json!({"ok": false, "error": error})),
-        "get_workspaces" => commands::workspace::get_workspaces_impl(state)
-            .map(|v| serde_json::json!({"ok":true,"data":v}))
-            .unwrap_or_else(|e| serde_json::json!({"ok":false,"error":e})),
-        "resolve_workspace_intent" => {
-            // Dev HTTP has no native credential host. The same resolver works
-            // for available non-keychain profiles; plan/keychain failures are
-            // explicit and never fall back to another provider or API billing.
-            let result = tokio::runtime::Runtime::new()
-                .map_err(|_| "无法启动归属判断。".to_owned())
-                .and_then(|runtime| {
-                    runtime.block_on(commands::workspace::intent::resolve_impl(
-                        state,
-                        None,
-                        args.get("sessionId")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default(),
-                        args.get("content")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default(),
-                    ))
-                });
-            match result {
-                Ok(intent) => serde_json::json!({"ok":true,"data":intent}),
-                Err(error) => serde_json::json!({"ok":false,"error":error}),
-            }
-        }
+        "mark_chat_reply_read" => dev_response(|| {
+            let target = serde_json::from_value(args["target"].clone())
+                .map_err(|error| error.to_string())?;
+            commands::chat_reply_notification::mark_chat_reply_read_impl(state, &target)
+        }),
+        "get_workspaces" => dev_response(|| commands::workspace::get_workspaces_impl(state)),
+        "resolve_workspace_intent" => dev_response(|| {
+            // Dev HTTP has no native credential host.
+            tauri::async_runtime::block_on(commands::workspace::intent::resolve_impl(
+                state,
+                None,
+                args["sessionId"].as_str().unwrap_or_default(),
+                args["content"].as_str().unwrap_or_default(),
+            ))
+        }),
         "open_workspace" => commands::workspace::open_workspace_impl(
             state,
             args.get("id").and_then(|v| v.as_str()).unwrap_or_default(),
@@ -1891,66 +1988,46 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
             .map(|_| serde_json::json!({"ok": true}))
             .unwrap_or_else(|error| serde_json::json!({"ok": false, "error": error}))
         }
-        "send_message" | "continue_agent_task" | "edit_and_resend_message" => {
-            let args = args.get("req").unwrap_or(args);
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    return serde_json::json!({
-                        "ok": false,
-                        "error": format!("failed to start foreground runtime: {error}")
-                    });
+        "send_message" | "continue_agent_task" | "edit_and_resend_message" => dev_response(|| {
+            let runtime = dev_foreground_runtime()?;
+            runtime.block_on(async {
+                match cmd {
+                    "send_message" => {
+                        commands::message::send_message_from_dev_http(
+                            state,
+                            dev_foreground_request(cmd, args)?,
+                        )
+                        .await
+                    }
+                    "edit_and_resend_message" => {
+                        commands::message::edit_and_resend_message_impl(
+                            state,
+                            None,
+                            dev_foreground_request(cmd, args)?,
+                        )
+                        .await
+                    }
+                    _ => {
+                        commands::message::continue_agent_task_from_input(
+                            state,
+                            None,
+                            dev_foreground_request(cmd, args)?,
+                        )
+                        .await
+                    }
                 }
-            };
-            let result = runtime.block_on(async {
-                if cmd == "send_message" {
-                    let request: commands::foreground_message_contracts::SendMessageRequest =
-                        serde_json::from_value(args.clone())
-                            .map_err(|error| format!("invalid {cmd} request: {error}"))?;
-                    commands::message::send_message_from_dev_http(state, request).await
-                } else if cmd == "edit_and_resend_message" {
-                    let request: commands::message::EditAndResendMessageRequest =
-                        serde_json::from_value(args.clone())
-                            .map_err(|error| format!("invalid {cmd} request: {error}"))?;
-                    commands::message::edit_and_resend_message_impl(state, None, request).await
-                } else {
-                    let request: commands::message::ContinueAgentTaskInput =
-                        serde_json::from_value(args.clone())
-                            .map_err(|error| format!("invalid {cmd} request: {error}"))?;
-                    commands::message::continue_agent_task_from_input(state, None, request).await
-                }
-            });
-            match result {
-                Ok(message) => serde_json::json!({"ok": true, "data": message}),
-                Err(error) => serde_json::json!({"ok": false, "error": error}),
-            }
-        }
-        "extract_document_text" => {
-            let result = serde_json::from_value::<
-                commands::foreground_text_attachments::ExtractDocumentRequest,
-            >(args.get("req").unwrap_or(args).clone())
-            .map_err(|_| "文档读取请求无效。".to_string())
-            .and_then(commands::foreground_text_attachments::extract_document_text_impl);
-            match result {
-                Ok(snapshot) => serde_json::json!({"ok": true, "data": snapshot}),
-                Err(error) => serde_json::json!({"ok": false, "error": error}),
-            }
-        }
-        "get_messages" => {
-            let session_id = args
-                .get("sessionId")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            match commands::foreground_run_store::ForegroundRunStore::new(state.db.clone())
+            })
+        }),
+        "extract_document_text" => dev_response(|| {
+            let request = serde::Deserialize::deserialize(args.get("req").unwrap_or(args))
+                .map_err(|_| "文档读取请求无效。".to_owned())?;
+            commands::foreground_text_attachments::extract_document_text_impl(request)
+        }),
+        "get_messages" => dev_response(|| {
+            let session_id = args["sessionId"].as_str().unwrap_or_default();
+            commands::foreground_run_store::ForegroundRunStore::new(state.db.clone())
                 .project_session(session_id)
-            {
-                Ok(messages) => serde_json::json!({"ok": true, "data": messages}),
-                Err(error) => serde_json::json!({"ok": false, "error": error}),
-            }
-        }
+        }),
         "get_message_page" => {
             let result = serde_json::from_value(args.clone())
                 .map_err(|_| "消息分页请求无效。".to_owned())
@@ -2008,35 +2085,14 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
                 dev_field(args, "content")?,
             )
         }),
-        "resolve_agent_confirmation" => {
-            // Production Tauri IPC passes the typed request as `{ req: ... }`.
-            // Accept that shape here as well, while retaining compatibility
-            // with existing direct dev-HTTP callers.
-            let args = args.get("req").unwrap_or(&args);
-            let req: commands::message::InteractiveContinuation<
+        "resolve_agent_confirmation" => dev_response(|| {
+            let request: commands::message::InteractiveContinuation<
                 commands::message::ResolveAgentConfirmationRequest,
-            > = match serde_json::from_value(args.clone()) {
-                Ok(req) => req,
-                Err(error) => {
-                    return serde_json::json!({"ok": false, "error": format!("invalid {cmd} request: {error}")})
-                }
-            };
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    return serde_json::json!({"ok": false, "error": format!("failed to start foreground runtime: {error}")})
-                }
-            };
-            runtime
-                .block_on(commands::message::resolve_agent_confirmation_and_continue(
-                    state, None, req,
-                ))
-                .map(|v| serde_json::json!({"ok": true, "data": v}))
-                .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e}))
-        }
+            > = dev_foreground_request(cmd, args)?;
+            dev_foreground_runtime()?.block_on(
+                commands::message::resolve_agent_confirmation_and_continue(state, None, request),
+            )
+        }),
         "preflight_pending_desktop_action" => {
             let args = args.get("req").unwrap_or(&args);
             let session_id = args
@@ -2207,10 +2263,23 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
         "set_agent_execution_permission" => dev_response(|| {
             commands::message::set_agent_execution_permission_from_payload(state, args)
         }),
+        "get_session_execution_permission" => dev_response(|| {
+            commands::session_permission::get_override(state, dev_field(args, "sessionId")?)
+        }),
+        "set_session_execution_permission" => {
+            dev_response(|| commands::session_permission::set_from_payload(state, args))
+        }
         "read_session_file" => dev_response(|| {
             commands::file::read_scoped_file(
                 state,
                 Some(dev_field_alias(args, "sessionId", "session_id")?),
+                dev_field(args, "path")?,
+            )
+        }),
+        "read_session_png" => dev_response(|| {
+            commands::reply_export::read_session_png_impl(
+                state,
+                dev_field(args, "sessionId")?,
                 dev_field(args, "path")?,
             )
         }),
@@ -2284,11 +2353,28 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
         "chatgpt_plan_status" => serde_json::json!({
             "ok": false, "error": "浏览器开发模式无法读取 ChatGPT 授权，请在桌面应用中检查。"
         }),
+        "get_profile" => dev_response(|| commands::memory::get_profile_impl(state)),
+        "save_profile" => {
+            dev_response(|| commands::memory::save_profile_impl(state, dev_field(args, "profile")?))
+        }
         "initialize_memory_controls" => dev_response(|| {
             commands::memory::initialize_memory_controls_impl(state, dev_field(args, "legacy")?)
         }),
         "set_memory_controls" => dev_response(|| {
             commands::memory::set_memory_controls_impl(state, dev_field(args, "update")?)
+        }),
+        "get_library_rules" => {
+            dev_response(|| commands::library_rules::get_library_rules_impl(state))
+        }
+        "save_library_rule" => dev_response(|| {
+            commands::library_rules::save_library_rule_impl(state, dev_field(args, "input")?)
+        }),
+        "set_library_rule_enabled" => dev_response(|| {
+            commands::library_rules::set_library_rule_enabled_impl(
+                state,
+                dev_field(args, "id")?,
+                dev_field(args, "enabled")?,
+            )
         }),
         "get_learned_preferences" => dev_response(|| {
             commands::memory::get_learned_preferences_impl(state, dev_field(args, "query")?)
@@ -2455,19 +2541,21 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
             "ok": true,
             "data": commands::runtime_health::runtime_health(state)
         }),
-        "get_skills" => state
-            .skills
-            .registry
-            .lock()
-            .map(|registry| {
-                registry
-                    .all()
-                    .iter()
-                    .map(|skill| (*skill).clone())
-                    .collect::<Vec<_>>()
-            })
-            .map(|skills| serde_json::json!({"ok": true, "data": skills}))
-            .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e.to_string()})),
+        "get_skills" => dev_response(|| commands::skill::list_skills(state)),
+        "set_skill_enabled" => dev_response(|| {
+            commands::skill::save_skill_enabled(
+                state,
+                dev_field_alias(args, "skillId", "skill_id")?,
+                dev_field(args, "enabled")?,
+            )
+        }),
+        "get_skill_source" => dev_response(|| {
+            commands::skill::read_skill_source(state, dev_field_alias(args, "skillId", "skill_id")?)
+        }),
+        // These paths require the native app credential store and MCP process manager.
+        "get_mcp_servers" | "get_mcp_server_status" | "start_mcp_server" | "refresh_mcp_tools" => {
+            serde_json::json!({"ok": false, "error": "请在 AngelBot 桌面版中查看和检测应用连接"})
+        }
         "load_skills" => {
             let directory = args
                 .get("directory")
@@ -2617,8 +2705,16 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
                 dev_field(args, "workspaceId")?,
                 dev_field(args, "appId")?,
                 dev_field(args, "launchEmulator")?,
+                dev_field::<Option<bool>>(args, "allowAutoUpdate")?.unwrap_or(false),
                 dev_field(args, "timeoutSeconds")?,
                 dev_field(args, "expectedApp")?,
+            )
+        }),
+        "set_maa_auto_update" => dev_response(|| {
+            commands::automation::set_maa_auto_update_impl(
+                state,
+                dev_field(args, "id")?,
+                dev_field(args, "enabled")?,
             )
         }),
         "get_autostart" | "set_autostart" => {
@@ -2638,6 +2734,11 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
                 dev_field(args, "scriptArgs")?,
                 dev_field(args, "workingDir")?,
                 dev_field(args, "timeoutSeconds")?,
+                commands::automation::ScriptOptions {
+                    enabled: dev_field(args, "enabled")?,
+                    script_steps: dev_field(args, "scriptSteps")?,
+                    model_instruction: dev_field(args, "modelInstruction")?,
+                },
             )
         }),
         "delete_automation" => dev_response(|| {
@@ -2670,7 +2771,11 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
             serde_json::json!({"ok": true, "data": start})
         }
         "get_automation_runs" => dev_response(|| {
-            commands::automation::get_automation_runs_impl(state, dev_field(args, "automationId")?)
+            commands::automation::recent_automation_runs(
+                state,
+                dev_field(args, "automationId")?,
+                dev_field::<Option<bool>>(args, "includeOutput")?.unwrap_or(true),
+            )
         }),
         "get_automation_run" => dev_response(|| {
             commands::automation::get_automation_run_impl(
@@ -2761,20 +2866,14 @@ fn handle_dev_command(cmd: &str, args: &serde_json::Value, state: &AppState) -> 
         "save_channel_credential" | "clear_channel_credential" => {
             serde_json::json!({"ok": false, "error": "Channel credentials require the desktop OS keychain and are unavailable in Dev HTTP"})
         }
-        "get_agent_events" => {
-            let channel_id = args
-                .get("channelId")
-                .or_else(|| args.get("channel_id"))
-                .and_then(|value| value.as_str())
-                .unwrap_or_default();
-            let session_id = channel_id.strip_prefix("session-").unwrap_or(channel_id);
-            let events = state
-                .dev_event_store
-                .as_ref()
-                .map(|store| store.events_for(session_id))
-                .unwrap_or_default();
-            serde_json::json!({"ok": true, "data": {"events": events, "count": events.len()}})
-        }
+        "get_agent_events" => dev_response(|| {
+            commands::agent_event::get_agent_events_impl(
+                state,
+                dev_field_alias(args, "channelId", "channel_id")?,
+                dev_field::<Option<_>>(args, "after")?.as_ref(),
+                dev_field_alias::<Option<bool>>(args, "tailOnly", "tail_only")?.unwrap_or(false),
+            )
+        }),
         "get_agent_run_events" => {
             let session_id = args
                 .get("sessionId")
@@ -2814,6 +2913,31 @@ pub fn window_capture_helper_exit_code() -> Option<i32> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(all(
+        feature = "desktop-trial",
+        any(feature = "desktop-e2e", feature = "production-updater")
+    ))]
+    compile_error!(
+        "The portable desktop trial cannot include the test driver or production updater."
+    );
+
+    let context = tauri::generate_context!();
+    #[cfg(feature = "desktop-trial")]
+    {
+        if context.config().identifier != "com.angelbot.desktop.trial" {
+            runtime_instance::notify_failure(&std::io::Error::other(
+                "The desktop trial must be built with tauri.desktop-trial.conf.json.",
+            ));
+            return;
+        }
+        match profile_storage::prepare_trial_directories() {
+            Ok(path) => std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", path),
+            Err(error) => {
+                runtime_instance::notify_failure(&error);
+                return;
+            }
+        }
+    }
     if let Some(code) = window_capture_helper_exit_code() {
         std::process::exit(code);
     }
@@ -2941,10 +3065,10 @@ pub fn run() {
         eprintln!("[Startup] settings cache unavailable: {error}");
         runtime_health.add(RuntimeIssue::settings_defaults());
     }
-    if let Ok(restored) = commands::settings::restore_enabled_scheduled_tasks(&conn) {
-        if restored > 0 {
-            eprintln!("[Startup] Restored {} scheduled task events", restored);
-        }
+    match commands::settings::restore_enabled_scheduled_tasks(&mut conn) {
+        Ok(0) => {}
+        Ok(restored) => eprintln!("[Startup] Restored {restored} scheduled task events"),
+        Err(error) => eprintln!("[Startup] Scheduled task event recovery failed: {error}"),
     }
 
     let automation_clock = automation_clock::AutomationClock::prepare(
@@ -2963,7 +3087,7 @@ pub fn run() {
     // Start dev HTTP server in debug mode
     #[cfg(debug_assertions)]
     {
-        if !manual_desktop_acceptance() {
+        if !manual_desktop_acceptance() && !cfg!(feature = "desktop-trial") {
             std::thread::spawn(start_dev_http_server);
         }
     }
@@ -2991,7 +3115,11 @@ pub fn run() {
         .manage(commands::chat_reply_notification::ChatPresence::default())
         .plugin(
             tauri_plugin_keyring_store::Builder::new()
-                .service("com.angelbot.desktop")
+                .service(if cfg!(feature = "desktop-trial") {
+                    "com.angelbot.desktop.trial"
+                } else {
+                    "com.angelbot.desktop"
+                })
                 .build(),
         )
         .manage(AppState {
@@ -3033,6 +3161,7 @@ pub fn run() {
             commands::foreground_run_store::conversation_search::search_conversation_page,
             commands::reply_export::save_message_reply,
             commands::reply_export::save_session_file,
+            commands::reply_export::read_session_png,
             commands::foreground_text_attachments::extract_document_text,
             commands::message::resolve_agent_confirmation,
             commands::message::preflight_pending_desktop_action,
@@ -3041,6 +3170,8 @@ pub fn run() {
             commands::message::get_agent_execution_permission,
             commands::message::set_agent_execution_permission,
             commands::message::get_agent_execution_permission_expiry,
+            commands::session_permission::get_session_execution_permission,
+            commands::session_permission::set_session_execution_permission,
             commands::message::delete_message,
             commands::message::update_message_content,
             commands::message::edit_and_resend_message,
@@ -3065,6 +3196,9 @@ pub fn run() {
             commands::memory::initialize_memory_controls,
             commands::memory::set_memory_controls,
             commands::memory::get_learned_preferences,
+            commands::library_rules::get_library_rules,
+            commands::library_rules::save_library_rule,
+            commands::library_rules::set_library_rule_enabled,
             commands::memory::dismiss_learned_preference,
             commands::memory::save_memory,
             commands::memory::update_memory,
@@ -3197,6 +3331,7 @@ pub fn run() {
             commands::automation::get_workspace_automation_overview,
             commands::automation::create_automation,
             commands::automation::create_maa_automation,
+            commands::automation::set_maa_auto_update,
             commands::automation::set_automation_enabled,
             commands::automation::update_automation_daily_time,
             commands::automation::delete_automation,
@@ -3216,6 +3351,8 @@ pub fn run() {
             commands::channel::save_channel_credential,
             commands::channel::clear_channel_credential,
             commands::skill::get_skills,
+            commands::skill::set_skill_enabled,
+            commands::skill::get_skill_source,
             commands::skill::get_skill,
             commands::skill::load_skills,
             commands::skill::import_github_skills,
@@ -3269,7 +3406,12 @@ pub fn run() {
             let menu = Menu::with_items(app, &[&show, &pet, &quit])?;
             #[cfg(not(windows))]
             let menu = Menu::with_items(app, &[&show, &quit])?;
-            let mut tray = TrayIconBuilder::new().menu(&menu).tooltip("AngelBot");
+            let tray_title = if cfg!(feature = "desktop-trial") {
+                "AngelBot · 桌面试用"
+            } else {
+                "AngelBot"
+            };
+            let mut tray = TrayIconBuilder::new().menu(&menu).tooltip(tray_title);
             if let Some(icon) = app.default_window_icon() {
                 tray = tray.icon(icon.clone());
             }
@@ -3304,7 +3446,7 @@ pub fn run() {
                 let window = app.get_webview_window("main").unwrap();
                 if manual_desktop_acceptance() {
                     window.set_title("AngelBot · 原生隔离验收")?;
-                } else if !model_recovery_acceptance() {
+                } else if !model_recovery_acceptance() && !cfg!(feature = "desktop-trial") {
                     window.open_devtools();
                 }
             }
@@ -3328,7 +3470,6 @@ pub fn run() {
             .plugin(tauri_plugin_wdio_webdriver::init())
     };
 
-    let context = tauri::generate_context!();
     #[cfg(feature = "desktop-e2e")]
     let context = {
         let mut context = context;

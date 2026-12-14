@@ -1,9 +1,6 @@
 //! Agent toolchain integration tests with realistic scenarios.
 //!
-//! These tests simulate complete multi-step task flows through the full agent toolchain:
-//! Runner → Planner → ToT → Critique → CircuitBreaker
-//!
-//! Each test represents a concrete user scenario and validates the complete response.
+//! A scripted provider drives the foreground runner and its registered tools.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;

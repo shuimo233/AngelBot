@@ -50,6 +50,11 @@ pub struct Workspace {
     pub active_session_id: String,
     #[serde(rename = "directoryConfirmed")]
     pub directory_confirmed: bool,
+    #[serde(
+        rename = "autoContinueMessageId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub auto_continue_message_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -67,7 +72,15 @@ pub fn get_workspaces(state: State<AppState>) -> Result<Vec<Workspace>, String> 
 
 pub fn get_workspaces_impl(state: &AppState) -> Result<Vec<Workspace>, String> {
     let conn = state.db.lock().map_err(|error| error.to_string())?;
-    list_workspaces(&conn)
+    let mut workspaces = list_workspaces(&conn)?;
+    if super::foreground_history::table_exists(&conn, "task_runs")? {
+        let mut targets = super::foreground_run_store::restart::startup_targets(&conn)
+            .map_err(|e| e.to_string())?;
+        for workspace in &mut workspaces {
+            workspace.auto_continue_message_id = targets.remove(&workspace.active_session_id);
+        }
+    }
+    Ok(workspaces)
 }
 
 #[tauri::command]
@@ -334,6 +347,7 @@ fn workspace_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Workspace> {
         updated_at: row.get(5)?,
         active_session_id: row.get(6)?,
         directory_confirmed: row.get(7)?,
+        auto_continue_message_id: None,
     })
 }
 

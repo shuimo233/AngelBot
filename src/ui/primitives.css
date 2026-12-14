@@ -60,6 +60,7 @@
 .ui-button--primary,
 .btn-primary,
 button.primary {
+  box-shadow: var(--ui-shadow-primary);
   background: var(--ui-accent);
   border-color: var(--ui-accent);
   color: var(--ui-accent-ink);
@@ -75,6 +76,7 @@ button.primary:hover:not(:disabled) {
 
 .ui-button--secondary,
 .btn-secondary {
+  box-shadow: var(--ui-shadow-control);
   background: var(--ui-subtle);
   border-color: transparent;
   color: var(--ui-text);
@@ -169,6 +171,32 @@ button.lg {
   justify-content: center;
 }
 
+.ui-icon-button-touch-label { display: none; }
+.ui-icon-tooltip {
+  position: fixed;
+  z-index: calc(var(--ui-layer-dialog) + 1);
+  width: max-content;
+  max-width: calc(100vw - 8px);
+  /* Include the gap in the hover target as the pointer moves onto the label. */
+  padding-bottom: 4px;
+}
+.ui-icon-tooltip[data-side="below"] { padding: 4px 0 0; }
+.ui-icon-tooltip > span {
+  display: block;
+  padding: 4px 8px;
+  border-radius: var(--ui-radius-control);
+  background: var(--ui-text);
+  color: var(--ui-canvas);
+  font-size: var(--ui-size-sm);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  box-shadow: var(--ui-shadow-panel);
+}
+@media (hover: none) {
+  .ui-icon-button.ui-icon-button--hinted { width: auto; padding-inline: var(--ui-space-2); }
+  .ui-icon-button-touch-label { display: inline; }
+}
+
 .ui-button svg,
 .btn svg,
 :where(button.icon-button, button.icon-btn) svg {
@@ -216,6 +244,7 @@ button.lg {
   border: 1px solid var(--ui-border-strong);
   border-radius: var(--ui-radius-control);
   background: var(--ui-elevated);
+  box-shadow: var(--ui-shadow-inset);
   color: var(--ui-text);
   font-family: var(--ui-font-sans);
   font-size: var(--ui-size-base);
@@ -311,6 +340,7 @@ button.lg {
 }
 
 .ui-switch-track::after {
+  box-shadow: var(--ui-shadow-control);
   content: '';
   position: absolute;
   top: 3px;
@@ -402,6 +432,12 @@ button.lg {
   box-shadow: var(--ui-shadow-dialog);
 }
 
+@keyframes ui-dialog-appear {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.ui-dialog { animation: ui-dialog-appear var(--ui-duration-enter) var(--ui-ease); }
+
 .ui-dialog:focus {
   outline: none;
 }
@@ -412,6 +448,19 @@ button.lg {
   font-weight: 600;
   line-height: 1.5;
 }
+
+/* Inset depth changes while the hit target stays in the same place. */
+:is(.ui-button, .btn-primary, .btn-secondary, .btn-danger) {
+  transition: background-color var(--ui-duration-base) var(--ui-ease),
+    box-shadow var(--ui-duration-fast) var(--ui-ease);
+}
+:is(.ui-button--primary, .ui-button--secondary, .ui-button--danger, .btn-primary, .btn-secondary, .btn-danger):active:not(:disabled) {
+  box-shadow: var(--ui-shadow-inset);
+}
+.ui-button:disabled { box-shadow: none; }
+.ui-button[aria-busy="true"] { cursor: progress; }
+.ui-radio-choice input:checked + span { box-shadow: var(--ui-shadow-control); }
+input:is([type="range"], [type="checkbox"], [type="radio"]) { accent-color: var(--ui-accent); }
 
 @media (prefers-reduced-motion: reduce) {
   :where(button),

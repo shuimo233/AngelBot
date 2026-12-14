@@ -728,8 +728,7 @@ fn configured_model_completes_bounded_file_task() {
         {
             let mut reply = tokio::time::timeout(
                 Duration::from_secs(180),
-                send_message_impl(&state, Some(app.handle()), request(&goal), None,
-                    ForegroundUserTurn::Append, None, None, None),
+                send_message_impl(&state, Some(app.handle()), request(&goal)),
             ).await.expect("bounded live turn timed out").expect("Main turn must execute");
             if phase == "start" && permission == "ask" {
                 assert_eq!(reply.task_run.as_ref().unwrap().status, "awaiting_confirmation");
@@ -786,8 +785,7 @@ fn configured_model_completes_bounded_file_task() {
         if phase == "start" && permission == "ask" {
             let refused = tokio::time::timeout(Duration::from_secs(180),
                 send_message_impl(&state, Some(app.handle()), request(
-                    "请在当前项目新建 rejected.txt，内容为 decline-fixture。不要处理其他文件，不运行命令、不联网、不委派。"),
-                    None, ForegroundUserTurn::Append, None, None, None))
+                    "请在当前项目新建 rejected.txt，内容为 decline-fixture。不要处理其他文件，不运行命令、不联网、不委派。")))
                 .await.expect("bounded refusal preparation timed out").unwrap();
             assert_eq!(refused.task_run.as_ref().unwrap().status, "awaiting_confirmation");
             assert!(!workspace.join("rejected.txt").exists());
@@ -807,8 +805,7 @@ fn configured_model_completes_bounded_file_task() {
                 "rejection must not start a new model turn");
             let after = tokio::time::timeout(Duration::from_secs(180),
                 send_message_impl(&state, Some(app.handle()), request(
-                    "刚才拒绝的 rejected.txt 不再创建。请重新打开 summary.txt 并汇报 receipt 和三个金额，不修改文件。"),
-                    None, ForegroundUserTurn::Append, None, None, None))
+                    "刚才拒绝的 rejected.txt 不再创建。请重新打开 summary.txt 并汇报 receipt 和三个金额，不修改文件。")))
                 .await.expect("bounded post-rejection task timed out").unwrap();
             assert_eq!(after.task_run.as_ref().unwrap().status, "completed");
             for expected in [&receipt, "208.75", "10.00", "218.75"] {
@@ -824,8 +821,7 @@ fn configured_model_completes_bounded_file_task() {
             println!("LIVE_REJECTION verified: no file, no automatic model turn, next real task completed");
             let pending = tokio::time::timeout(Duration::from_secs(180),
                 send_message_impl(&state, Some(app.handle()), request(
-                    "请在当前项目新建 cancelled.txt，内容为 stop-fixture。不要处理其他文件，不运行命令、不联网、不委派。"),
-                    None, ForegroundUserTurn::Append, None, None, None))
+                    "请在当前项目新建 cancelled.txt，内容为 stop-fixture。不要处理其他文件，不运行命令、不联网、不委派。")))
                 .await.expect("bounded restart confirmation preparation timed out").unwrap();
             assert_eq!(pending.task_run.as_ref().unwrap().status, "awaiting_confirmation");
             assert!(!workspace.join("cancelled.txt").exists());
@@ -954,7 +950,7 @@ async fn verify_live_learning(
             "sessionId":"live-session", "role":"user", "content":content, "thinkingEffort":"low"
         })).unwrap();
         let reply = tokio::time::timeout(Duration::from_secs(180),
-            send_message_impl(state, Some(app), req, None, ForegroundUserTurn::Append, None, None, None))
+            send_message_impl(state, Some(app), req))
             .await.expect("bounded preference conversation timed out").unwrap();
         assert!(!reply.content.trim().is_empty(), "natural reply was empty: status={:?}, calls={:?}",
             reply.task_run.as_ref().map(|run| run.status.as_str()),

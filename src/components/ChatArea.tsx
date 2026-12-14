@@ -1,20 +1,22 @@
-import { Component, Fragment, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useCallback, type ErrorInfo, type ReactNode, type Ref } from 'react';
-import { changeFollowUps, useMessagesStore, type LiveBlock, type QueuedFollowUp } from '$stores/messages';
+import { Component, Fragment, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useCallback, type ErrorInfo, type ReactNode, type Ref } from 'react';
+import { changeFollowUps, MODEL_RETRY_STATUS, useMessagesStore, type LiveBlock, type QueuedFollowUp } from '$stores/messages';
 import type { QueueAction } from '$lib/commands/composer-queue';
+import { FollowUpQueue } from './Composer/FollowUpQueue';
 import { useSessionsStore } from '$stores/sessions';
 import { projectCandidatesForMessage, useWorkspacesStore } from '$stores/workspaces';
 import { resolveWorkspaceIntent, type Workspace } from '$lib/commands/workspace';
 import { usePreferencesStore } from '$stores/preferences';
 import { useSettingsStore } from '$stores/settings';
-import { useAppearanceStore } from '$stores/appearance';
 import { ComposerInput, type ComposerInputHandle, type ComposerRouteDecision, type ComposerRouteProject, type ComposerSendResult } from './Composer/ComposerInput';
-import { ChatEmptyState, ChatKnowledgeSuggestion, ChatStarterPrompts } from './ChatEmptyState';
+import { ChatEmptyState, ChatKnowledgeSuggestion, ChatStarterPrompts } from './ChatArea/ChatEmptyState';
 import { AUTOMATIONS_UPDATED_EVENT } from '$lib/automation-events';
 import type { ChatReplyTarget } from '$lib/chat-reply-notification';
-import { ChatHeader } from './ChatHeader';
-import { ConversationNavigation } from './ConversationNavigation';
+import { ChatHeader } from './ChatArea/ChatHeader';
+import { MessageTime } from './ChatArea/MessageTime';
+import { ConversationNavigation } from './ChatArea/ConversationNavigation';
 import { findTranscriptRow, messagePageBounds, TRANSCRIPT_PAGE_SIZE, useTranscriptWindow } from './ChatArea/useTranscriptWindow';
 import { latestResultToReview, unknownResultCalls } from './ChatArea/pendingResultReview';
+import { approvalLabel, isAwaitingApproval, latestConversationMessage, TASK_RECOVERY_LABELS } from './ChatArea/mainTaskActivity';
 import type { WorkspaceView } from './RightPanel';
 import { useThinkingEffortStore } from '$stores/thinkingEffort';
 import { resolveConversationModelOptions, useConversationModelOptionsStore } from '$stores/conversationModelOptions';
@@ -39,14 +41,14 @@ import { WorkspaceActivityCapsule } from './WorkspaceActivityCapsule';
 import { TaskDecisionCard } from './TaskDecisionCard';
 import { RuntimeHealthNotice } from './RuntimeHealthNotice';
 import { UpdateNotice } from './UpdateNotice';
-import { ModelConfigurationNotice } from './ModelConfigurationNotice';
+import { ModelConfigurationNotice } from './ChatArea/ModelConfigurationNotice';
 import { formatModelSendError, getModelConfigReadiness, openCurrentModelConnection } from '$lib/model-config';
-import { getToolDisplayName, parseMcpToolIdentity } from '$lib/tool-display';
+import { getToolDisplayName, isMemoryDiagnosticTool, parseMcpToolIdentity } from '$lib/tool-display';
 import { desktopActionOperation, desktopConfirmationOperation, getToolConfirmationSummary, requiresDesktopActionPreview, requiresDesktopConfirmationPreview } from '$lib/tool-confirmation';
-import { isResultUnknown, toolActionReceipt } from '$lib/tool-action-result';
+import { isResultUnknown, toolActionReceipt, UNKNOWN_ACTION_CONFIRMATION, unknownCommandReason } from '$lib/tool-action-result';
 import { DesktopActionApproval, type DesktopApprovalRecheck, type DesktopApprovalResolution } from './DesktopActionApproval';
 import { ToolActionApproval } from './ToolActionApproval';
-import { Button, Dialog } from '../ui';
+import { Button, Dialog, IconButton } from '../ui';
 
 const TIMELINE_REPLAY_CONCURRENCY = 4;
 const RECENT_TIMELINE_LIMIT = 6;
@@ -68,26 +70,11 @@ function formatArgValue(v: unknown): string {
   try { return JSON.stringify(v); } catch { return String(v); }
 }
 
-function timestampToDate(timestamp: number): Date {
-  // Optimistic client messages use Date.now() milliseconds, while persisted
-  // backend messages use Unix seconds.
-  return new Date(timestamp < 10_000_000_000 ? timestamp * 1000 : timestamp);
-}
-
 // ─── Tool Executing Indicator ─────────────────────────────────────────────────
 
 const INTERNAL_TOOL_NAMES = new Set(['record_task_understanding', 'pending_user_message']);
 const isInternalTool = (toolName: string) => INTERNAL_TOOL_NAMES.has(toolName);
 const isRestrictedNetworkExploration = (toolName: string) => toolName === 'delegate_network_exploration';
-const LIVE_RUN_PHASES = new Map([
-  ['正在理解你的请求', '正在理解请求'],
-  ['正在分析任务并规划下一步', '正在规划下一步'],
-  ['正在规划下一步', '正在规划下一步'],
-  ['正在生成回复', '正在生成回复'],
-  ['正在整理结果', '正在整理结果'],
-  ['正在继续任务', '正在继续任务'],
-  ['正在基于编辑后的消息重新生成', '正在重新生成'],
-]);
 
 /**
  * A failed confirmation IPC request has not changed the durable decision.
@@ -107,11 +94,6 @@ export function restoreRetryableLiveConfirmation(
       : block
   ));
 }
-
-const UNKNOWN_ACTION_CONFIRMATION = `Error: ${JSON.stringify({
-  code: 'RESULT_UNKNOWN',
-  message: '确认请求状态未知；目标应用可能已改变。请先在应用中核对，勿直接重试。',
-})}`;
 
 function markUnknownLiveConfirmation(blocks: LiveBlock[], callId: string): LiveBlock[] {
   return blocks.map((block) => block.kind === 'tool_call' && block.callId === callId
@@ -150,7 +132,7 @@ function markUnknownPersistedConfirmation(messageId: string, callId: string): vo
 }
 
 const ToolExecutingIndicator = ({ toolName }: { toolName: string }) => {
-  if (isInternalTool(toolName)) return null;
+  if (isInternalTool(toolName) || isMemoryDiagnosticTool(toolName)) return null;
   return (
     <div className="tool-executing-indicator">
       <span className="spinner spinner-sm"></span>
@@ -241,6 +223,25 @@ function isFailedToolResult(toolName: string, result?: ToolResult): boolean {
     && toolActionReceipt(toolName, result)?.status !== 'result_unknown';
 }
 
+function isChatVisibleTool(toolName: string, result?: ToolResult) {
+  return !isInternalTool(toolName) && (!isMemoryDiagnosticTool(toolName) || (result && (
+    isFailedToolResult(toolName, result) || isAwaitingApproval(result) || isResultUnknown(result)
+    || result.confirmationStatus === 'rejected' || result.verification?.matched === false
+  )));
+}
+
+function isRetainedHistoryReceipt(tool: ToolCall, result?: ToolResult) {
+  // Mirror the host's retained_original_history_receipt. A local checkpoint
+  // that had no effect is diagnostic detail, unlike a tool failure or denial.
+  if (tool.name !== 'context_compaction' || !/^context-compaction-(?:0|[1-9]\d*)$/.test(tool.id)
+    || result?.toolName !== tool.name || result.callId !== tool.id || result.success
+    || result.confirmationRequired || result.confirmationStatus || result.verification?.matched === false
+    || result.output !== 'Context compaction failed: checkpoint did not reduce the context; original history retained') return false;
+  const args = parseToolArguments(tool);
+  const tokens = args.before_tokens;
+  return Object.keys(args).length === 1 && typeof tokens === 'number' && Number.isSafeInteger(tokens) && tokens > 0;
+}
+
 const AgentStepTechnicalDetails = ({
   tool,
   result,
@@ -321,7 +322,7 @@ const AgentStepTechnicalDetails = ({
 
       {!redactNetworkScope && result && recalled.length === 0 && output != null && (
         <div className={`agent-step-output ${failed ? 'error' : ''}`}>
-          {failed && result.error && (
+          {failed && result.error && !editConflict(tool.name, result) && (
             <div className="agent-step-output-summary">{truncateTechnicalOutput(result.error, 600)}</div>
           )}
           {/* Issue #102: post-call verifier mismatch — render a red note
@@ -383,6 +384,50 @@ function ToolActionReceipts({
   );
 }
 
+// Only collapse complete host-authored notices on matching saved runs.
+// Preserve the message itself for copying, export, search and continuation.
+const INTERRUPTED_NOTICE = '上次运行中断，进度已保留。';
+const AUTO_CONTINUE_STATUS = '正在继续上次任务';
+// A failed IPC may already have reached the host. Never retry it on rerender
+// or another visit to this chat. The host owns durable admission across boots.
+const attemptedStartupReplies = new Set<string>();
+
+const MODEL_NOTICES = new Map([
+  ['模型请求未能完成。任务状态已安全保留，请检查模型连接后继续。', '模型请求未完成'],
+  ['模型请求未完成。请检查模型连接，恢复后可继续任务。', '模型请求未完成'],
+  ['模型服务连接失败或请求超时。请检查网络与系统代理，连接恢复后可继续任务。', '连接失败或超时，请检查网络与系统代理'],
+  ['模型输出中途断开。连接恢复后可继续任务。', '模型回复中断'],
+  ['等待模型服务响应超时。请检查网络，连接恢复后可继续任务。', '模型响应超时，请检查网络'],
+  ['模型服务暂时不可用。服务恢复后可继续任务。', '模型服务暂时不可用'],
+  ['模型请求过于频繁。稍等片刻后可继续任务。', '模型请求过于频繁，请稍后再试'],
+]);
+
+function compactRunTitle(message: Message) {
+  const run = message.taskRun;
+  if (message.role !== 'assistant' || run?.id !== message.id) return;
+  const text = message.content.trim();
+  if (run.status === 'needs_attention' && text === INTERRUPTED_NOTICE) return '上次进度已保留';
+  if (run.status === 'stopped' && text === '本次运行已停止。已完成的操作记录已保留；结果未确认的操作请先核对，不会自动重试。') {
+    return TASK_RECOVERY_LABELS.stopped;
+  }
+  if (run.status === 'needs_attention' || run.status === 'provider_unavailable' || run.status === 'failed') {
+    return MODEL_NOTICES.get(text.replace(/\s*此前已完成的操作结果已保留，不会自动重做。$/u, ''));
+  }
+}
+
+function RunTitle({ children, stopped = false }: { children: ReactNode; stopped?: boolean }) {
+  return (
+    <strong className="task-recovery-title">
+      <svg aria-hidden="true" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5">
+        <circle cx="10" cy="10" r="8" />
+        {stopped ? <rect x="7" y="7" width="6" height="6" rx="1" fill="currentColor" stroke="none" />
+          : <path d="M10 6v5m0 3v.1" strokeLinecap="round" />}
+      </svg>
+      {children}
+    </strong>
+  );
+}
+
 function ResultReviewCard({ message, onOpenFiles, cardRef }: {
   message: Message;
   onOpenFiles?: () => void;
@@ -394,17 +439,20 @@ function ResultReviewCard({ message, onOpenFiles, cardRef }: {
     ? workspaceFilePath(parseToolArguments(call).path)
     : null;
   const allWorkspaceActions = calls.every(({ name }) => ['run_project_command', 'write_file', 'edit_file'].includes(name));
-  const detail = call?.name === 'prepare_message_draft' ? '草稿可能已写入。请先到目标应用核对。'
+  const commandReason = call?.name === 'run_project_command'
+    ? unknownCommandReason(authoritativeToolResultsByCallId(message.toolResults ?? []).get(call.id))
+    : undefined;
+  const detail = commandReason ?? (call?.name === 'prepare_message_draft' ? '草稿可能已写入。请先到目标应用核对。'
     : call?.name === 'set_trusted_app_text' ? '输入框可能已改动。请先到目标应用核对。'
     : allWorkspaceActions ? '工作区文件可能已改动。请先核对实际结果，再决定下一步。'
-    : '操作可能已经生效。请先核对目标应用或服务，再决定下一步。';
+    : '操作可能已经生效。请先核对目标应用或服务，再决定下一步。');
   return (
     <section className="task-recovery-card task-result-review" aria-label="核对操作结果"
       tabIndex={cardRef ? -1 : undefined} ref={cardRef}>
       <div className="task-recovery-header">
-        <strong>结果待核对</strong>
+        <RunTitle>结果待核对</RunTitle>
         {onOpenFiles && allWorkspaceActions && (
-          <button type="button" onClick={file ? () => locateWorkspaceFile(file) : onOpenFiles}>
+          <button type="button" onClick={file ? event => locateWorkspaceFile(file, event.currentTarget) : onOpenFiles}>
             {file ? '核对目标文件' : '查看工作区文件'}
           </button>
         )}
@@ -413,22 +461,6 @@ function ResultReviewCard({ message, onOpenFiles, cardRef }: {
       {file && <p className="task-result-review__path">{file}</p>}
     </section>
   );
-}
-
-const TASK_RECOVERY_LABELS: Readonly<Partial<Record<string, string>>> = {
-  needs_attention: '任务未完成',
-  continue_suggested: '任务可继续',
-  stopped: '任务已停止',
-  paused: '任务已暂停',
-  failed: '任务失败',
-  provider_unavailable: '模型连接不可用',
-};
-
-function latestConversationMessage(messages: readonly Message[], sessionId: string | undefined) {
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index];
-    if (message.sessionId === sessionId && (message.role === 'assistant' || message.role === 'user')) return message;
-  }
 }
 
 type TaskRecoveryAction = 'continue' | 'resultsOnly';
@@ -453,11 +485,6 @@ function hasSavedWebSearchSource(output: string | undefined): boolean {
   } catch { return false; }
 }
 
-function isAwaitingApproval(result: ToolResult) {
-  return result.confirmationStatus === 'pending'
-    || (!result.success && /^(?:Error: )?Confirmation required/.test(result.output ?? ''));
-}
-
 function taskRecoveryState(message: Message) {
   const results = [...authoritativeToolResultsByCallId(message.toolResults ?? []).values()];
   const unknown = results.some(isResultUnknown);
@@ -477,7 +504,7 @@ function taskRecoveryState(message: Message) {
   const canCheckWrittenFiles = run?.status === 'provider_unavailable' && run.confirmationState !== 'pending'
     && action !== 'continue' && !unknown && !awaitingApproval
     && successful.some(result => result.toolName === 'write_file' || result.toolName === 'edit_file');
-  return { lastSuccess: successful.at(-1), unknown, action, canCheckWrittenFiles };
+  return { lastSuccess: successful.filter((result) => !isMemoryDiagnosticTool(result.toolName)).at(-1), unknown, action, canCheckWrittenFiles };
 }
 
 function approvedWriteBeforeModelFailure(message: Message, messages: readonly Message[]): string | null {
@@ -501,7 +528,7 @@ function approvedWriteBeforeModelFailure(message: Message, messages: readonly Me
   return workspaceFilePath(parseToolArguments(write).path);
 }
 
-function TaskRecoveryCard({ message, disabled, notice, onRecover, canLocateFiles, approvedWrite, cardRef }: {
+function TaskRecoveryCard({ message, disabled, notice, onRecover, canLocateFiles, approvedWrite, cardRef, byInput, record }: {
   message: Message;
   disabled: boolean;
   notice?: string;
@@ -509,6 +536,8 @@ function TaskRecoveryCard({ message, disabled, notice, onRecover, canLocateFiles
   canLocateFiles: boolean;
   approvedWrite: string | null;
   cardRef: Ref<HTMLElement>;
+  byInput: boolean;
+  record?: ReactNode;
 }) {
   const { lastSuccess, unknown, action, canCheckWrittenFiles } = taskRecoveryState(message);
   const fileOperation = lastSuccess && ['read_file', 'write_file', 'edit_file'].includes(lastSuccess.toolName)
@@ -522,17 +551,24 @@ function TaskRecoveryCard({ message, disabled, notice, onRecover, canLocateFiles
   const showLastFileLink = lastFilePath && !files.some(file => workspaceFilePath(file) === lastFilePath);
   const inheritedFile = approvedWrite && approvedWrite !== workspaceFilePath(path)
     && !files.some(file => workspaceFilePath(file) === approvedWrite) ? approvedWrite : null;
+  const summary = byInput && message.content.split(/[。\n]/u, 1)[0].trim();
+  const title = compactRunTitle(message);
+  const stopped = message.taskRun?.status === 'stopped';
+  const modelIssue = message.taskRun?.status === 'provider_unavailable' || message.modelRequestFailed
+    || (title && !stopped && message.content.trim() !== INTERRUPTED_NOTICE);
 
   return (
-    <section className="task-recovery-card" aria-label="任务恢复" tabIndex={-1} ref={cardRef}>
+    <section className={byInput ? 'task-recovery-card task-recovery-card--by-input' : 'task-recovery-card'}
+      aria-label="任务恢复" tabIndex={-1} ref={cardRef} data-tone={unknown ? 'review' : stopped ? 'quiet' : 'attention'}>
       <div className="task-recovery-header">
-        <strong>{unknown ? '结果待核对' : TASK_RECOVERY_LABELS[message.taskRun?.status ?? '']}</strong>
-        {action && <button type="button" disabled={disabled} onClick={() => onRecover(action)}>
+        <RunTitle stopped={stopped && !unknown}>{unknown ? '结果待核对' : title
+          ?? (byInput ? (summary && summary.length <= 60 ? summary : '上次模型请求未完成')
+            : TASK_RECOVERY_LABELS[message.taskRun?.status ?? ''])}</RunTitle>
+        {modelIssue && <button type="button" onClick={openCurrentModelConnection}>检查模型连接</button>}
+        {action && <button type="button" className="task-recovery-resume" disabled={disabled} onClick={() => onRecover(action)}>
           {action === 'resultsOnly' ? '用已有结果回答' : '继续任务'}
         </button>}
-        {(message.taskRun?.status === 'provider_unavailable' || message.modelRequestFailed) && (
-          <button type="button" onClick={openCurrentModelConnection}>检查模型连接</button>
-        )}
+        {record}
       </div>
       {lastSuccess && <p>
         最近成功 · {getToolDisplayName(lastSuccess.toolName)}
@@ -546,7 +582,7 @@ function TaskRecoveryCard({ message, disabled, notice, onRecover, canLocateFiles
           return <li key={path}>
             {relativePath && canLocateFiles ? <button type="button" className="message-file-link"
               title={`在工作台中定位 ${relativePath}`}
-              onClick={() => locateWorkspaceFile(relativePath)}>
+              onClick={event => locateWorkspaceFile(relativePath, event.currentTarget)}>
               {path}
             </button> : path}
           </li>;
@@ -562,6 +598,20 @@ function TaskRecoveryCard({ message, disabled, notice, onRecover, canLocateFiles
 function focusRecoveryCard(card: HTMLElement) {
   card.scrollIntoView?.({ block: 'nearest' });
   card.focus({ preventScroll: true });
+}
+
+// Only known pre-write conflicts can promise that this edit did not run.
+function editConflict(toolName: string, result?: ToolResult) {
+  if (toolName !== 'edit_file' || !result || result.success || isResultUnknown(result)
+    || isAwaitingApproval(result) || result.confirmationStatus === 'rejected' || result.confirmationStatus === 'cancelled') return null;
+  const reason = result.error || result.output || '';
+  if (reason.includes('old_string 在文件中未找到')) {
+    return { title: '没找到原文，这处未改', hint: '直接说「重读最新文件，接着改」即可。' };
+  }
+  if (reason.includes('old_string 匹配多处')) {
+    return { title: '原文出现多次，这处未改', hint: '告诉我改哪一处，比如「只改下午那一项」。' };
+  }
+  return null;
 }
 
 /** A user-visible explanation of an audited action, never hidden chain-of-thought. */
@@ -582,7 +632,7 @@ function getStepContext(tool: ToolCall, result?: ToolResult) {
   }
   const desktopReceipt = toolActionReceipt(tool.name, result);
   if (desktopReceipt) return desktopReceipt.explanation;
-  if (result?.success === false) return result.error ?? result.output ?? '该操作未能完成。';
+  if (result?.success === false) return editConflict(tool.name, result)?.title ?? result.error ?? result.output ?? '该操作未能完成。';
   try {
     const args = JSON.parse(tool.arguments) as Record<string, unknown>;
     const path = typeof args.path === 'string' ? args.path : undefined;
@@ -598,12 +648,14 @@ function getStepContext(tool: ToolCall, result?: ToolResult) {
 }
 
 function getRecoveryHint(toolName: string, result?: ToolResult) {
+  const conflict = editConflict(toolName, result);
+  if (conflict) return conflict.hint;
   const detail = `${result?.error ?? ''}\n${result?.output ?? ''}`.toLowerCase();
   if (toolName === 'write_file' && /missing (field|required argument)|arguments are invalid/.test(detail)) {
     return '检查操作参数是否包含目标路径和内容，然后重试。';
   }
   if (toolName === 'write_file') return '检查工作目录，并确认目标路径位于允许的工作区内。';
-  if (toolName === 'recall_memories') return '换用更具体的记忆查询，或在设置中检查记忆治理。';
+  if (toolName === 'recall_memories') return '换个更具体的说法，或去资料库「关于我」查看记忆。';
   const mcp = parseMcpToolIdentity(toolName);
   if (mcp) return `检查服务“${mcp.server}”是否仍在运行并提供“${mcp.tool}”，然后重试。`;
   if (toolName.startsWith('mcp_')) return '检查外部服务是否仍在运行并向当前工作区启用，然后重试。';
@@ -633,6 +685,7 @@ const AgentRunSteps = ({
   toolCalls = [],
   toolResults = [],
   taskCompleted,
+  recordOnly = false,
   reviewShown = false,
   sessionId,
   messageId,
@@ -642,6 +695,7 @@ const AgentRunSteps = ({
   toolCalls?: ToolCall[];
   toolResults?: ToolResult[];
   taskCompleted: boolean;
+  recordOnly?: boolean;
   reviewShown?: boolean;
   sessionId?: string;
   messageId: string;
@@ -654,20 +708,23 @@ const AgentRunSteps = ({
   ) => DesktopApprovalResolution | Promise<DesktopApprovalResolution>;
 }) => {
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const safeToolCalls = Array.isArray(toolCalls)
-    ? toolCalls.filter((tool): tool is ToolCall => Boolean(tool && tool.id && tool.name) && !isInternalTool(tool.name))
+  const validToolCalls = Array.isArray(toolCalls)
+    ? toolCalls.filter((tool): tool is ToolCall => Boolean(tool && tool.id && tool.name))
     : [];
-  const visibleCallIds = new Set(safeToolCalls.map((tool) => tool.id));
+  const visibleCallIds = new Set(validToolCalls.map((tool) => tool.id));
   const safeToolResults = Array.isArray(toolResults)
     ? toolResults.filter((result) => visibleCallIds.has(result.callId))
     : [];
-
-  if (safeToolCalls.length === 0) return null;
 
   // Every aggregate is derived from the same settled map used by the cards.
   // Otherwise duplicate persisted rows for A could make unfinished B look
   // complete, or let a stale pending row revive a terminal confirmation.
   const resultMap = authoritativeToolResultsByCallId(safeToolResults);
+  const safeToolCalls = validToolCalls.filter((tool) => {
+    const result = resultMap.get(tool.id);
+    return isChatVisibleTool(tool.name, result) && !(taskCompleted && isRetainedHistoryReceipt(tool, result));
+  });
+  if (safeToolCalls.length === 0) return null;
   const effectiveToolResults = safeToolCalls.flatMap((tool) => {
     const result = resultMap.get(tool.id);
     return result ? [result] : [];
@@ -681,7 +738,9 @@ const AgentRunSteps = ({
   const hasUnknownActionResult = safeToolCalls.some((tool) =>
     toolActionReceipt(tool.name, resultMap.get(tool.id))?.status === 'result_unknown'
   );
-  const hasFailure = safeToolCalls.some((tool) => isFailedToolResult(tool.name, resultMap.get(tool.id)));
+  const failedCalls = safeToolCalls.filter((tool) => isFailedToolResult(tool.name, resultMap.get(tool.id)));
+  const hasFailure = failedCalls.length > 0;
+  const conflict = failedCalls.length === 1 && editConflict(failedCalls[0].name, resultMap.get(failedCalls[0].id));
   const hasRejection = effectiveToolResults.some((result) => result.confirmationStatus === 'rejected');
   const completedCount = effectiveToolResults.filter((r) => r.success).length;
   const terminalCount = completedCount
@@ -699,7 +758,7 @@ const AgentRunSteps = ({
   const [summaryStatus, summaryText] = hasUnknownActionResult && reviewShown ? ['details', '操作待核对']
     : hasUnknownActionResult ? ['unknown', '有操作结果待核对']
     : hasPendingConfirmation ? ['needs_approval', '等待确认']
-    : hasFailure ? (taskCompleted ? ['completed', '任务已完成'] : ['failed', '有步骤失败'])
+    : hasFailure ? (taskCompleted ? ['completed', '任务已完成'] : ['failed', conflict ? conflict.title : '有步骤失败'])
     : hasRejection ? ['cancelled', '已按你的决定取消操作']
     : ['running', `${completedCount}/${safeToolCalls.length} 已完成`];
 
@@ -765,8 +824,10 @@ const AgentRunSteps = ({
         aria-expanded={detailsOpen}
         onClick={() => setDetailsOpen(true)}
       >
-        <span className="agent-run-disclosure-title">{summaryText}</span>
-        <span className="agent-run-disclosure-count">{safeToolCalls.length} 项</span>
+        {!recordOnly && <>
+          <span className="agent-run-disclosure-title">{summaryText}</span>
+          <span className="agent-run-disclosure-count">{safeToolCalls.length} 项</span>
+        </>}
         <span className="agent-run-disclosure-action">查看执行记录</span>
       </button>
 
@@ -921,8 +982,16 @@ function HistoricalRunDetails({ message, onLoad }: {
   };
   const loadedCurrent = loaded?.source === message;
   const blocks = message.timelineBlocks ?? (loadedCurrent ? loaded.result.timelineBlocks : undefined);
+  const resultMap = authoritativeToolResultsByCallId(message.toolResults ?? []);
+  const retained = new Set(message.taskRun?.status === 'completed' ? message.toolCalls
+    ?.filter((tool) => isRetainedHistoryReceipt(tool, resultMap.get(tool.id))).map((tool) => tool.id) : []);
   const steps = blocks?.filter((block): block is Extract<LiveBlock, { kind: 'tool_call' }> =>
-    block.kind === 'tool_call' && !isInternalTool(block.toolName) && block.toolName !== 'agent_loop');
+    block.kind === 'tool_call' && !isInternalTool(block.toolName) && block.toolName !== 'agent_loop'
+    && !retained.has(block.callId)
+    && (!isMemoryDiagnosticTool(block.toolName) || block.status === 'failed' || block.status === 'needs_approval'));
+  if ((message.toolCalls?.length || resultMap.size || blocks?.some((block) => block.kind === 'tool_call')) && !steps?.length
+    && !message.toolCalls?.some((tool) => !retained.has(tool.id) && isChatVisibleTool(tool.name, resultMap.get(tool.id)))
+    && ![...resultMap.values()].some((result) => !retained.has(result.callId) && isChatVisibleTool(result.toolName, result))) return null;
   return <div className="agent-run-integrated">
     <Button variant="ghost" size="small" className="agent-run-history-trigger" aria-haspopup="dialog" onClick={() => {
       setOpen(true);
@@ -1037,6 +1106,7 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, onOpenDelegat
   }, [messages, session?.id]);
   const latestMessage = latestConversationMessage(messages, session?.id);
   const resultToReview = useMemo(() => latestResultToReview(messages, session?.id), [messages, session?.id]);
+  const deliveryScope = useId();
   const replyDeliveries = useMemo(() => session?.id ? completedReplyDeliveries(messages, session.id) : null, [messages, session?.id]);
   const recoveryMessage = latestMessage?.role === 'assistant'
     && TASK_RECOVERY_LABELS[latestMessage.taskRun?.status ?? ''] ? latestMessage : undefined;
@@ -1052,7 +1122,6 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, onOpenDelegat
     void useSettingsStore.getState().refreshApiConfigReadiness();
   }, [recoveryMessage]);
   const input = useMessagesStore((state) => state.inputSessionId === session?.id ? state.input : '');
-  const backgroundImage = useAppearanceStore((state) => state.bgImage);
   const setInput = useMessagesStore((state) => state.setInput);
   const activateInput = useMessagesStore((state) => state.activateInput);
   const clearSubmittedInput = useMessagesStore((state) => state.clearSubmittedInput);
@@ -1066,22 +1135,35 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, onOpenDelegat
   const unsubscribeFromAgentEvents = useMessagesStore((state) => state.unsubscribeFromAgentEvents);
   const clearLiveActivity = useMessagesStore((state) => state.clearLiveActivity);
   const streamingText = useMessagesStore((state) => state.streamingText);
-  const liveStatus = useMessagesStore((state) => state.liveStatus);
+  const reconnecting = useMessagesStore((state) => state.liveStatus === MODEL_RETRY_STATUS);
+  const autoTurn = useRef<number | null>(null);
+  const restartCandidate = useRef<{ sessionId: string; messageId: string; generation: number } | null>(null);
+  const modelReady = useSettingsStore(state => state.apiConfigLoaded && (import.meta.env.VITE_ANGELBOT_DESKTOP_E2E === '1'
+    || getModelConfigReadiness(state.activeApiConfig, true, state.apiConfigLoadError).kind === 'ready'));
+  const preferencesReady = usePreferencesStore(state => !state.memoryControlsBusy && !state.memoryControlsError);
+  const liveBlocks = useMessagesStore((state) => state.liveBlocks);
   const liveToolSteps = useMessagesStore((state) => state.liveToolSteps);
   const runningTool = Object.values(liveToolSteps)
-    .filter((step) => step.status === 'running' && !isInternalTool(step.toolName)).at(-1);
-  const runningToolLabel = runningTool && getToolDisplayName(runningTool.toolName);
-  const liveRunPhase = runningToolLabel && runningToolLabel !== runningTool?.toolName
-    ? `正在${runningToolLabel}`
-    : LIVE_RUN_PHASES.get(liveStatus) ?? '正在执行';
-  const liveBlocks = useMessagesStore((state) => state.liveBlocks);
+    .filter((step) => step.status === 'running' && isChatVisibleTool(step.toolName)).at(-1);
+  const runningToolLabel = runningTool && !liveBlocks.some((block) =>
+    block.kind === 'tool_call' && block.callId === runningTool.callId)
+    ? getToolDisplayName(runningTool.toolName) : null;
   const liveMessageId = useMessagesStore((state) => state.liveMessageId);
   // The persisted step and the live stream may describe the same pending call.
   // Let the live card own its confirmation so the user sees one decision and
   // only one backend target preflight is started for that call.
-  const livePendingCallIds = new Set(liveBlocks.flatMap((block) =>
-    block.kind === 'tool_call' && block.status === 'needs_approval' ? [block.callId] : [],
-  ));
+  const livePendingCallIds = new Set<string>();
+  let approvalTool: string | undefined;
+  let inlineTool: string | undefined;
+  for (const block of liveBlocks) {
+    if (block.kind !== 'tool_call') continue;
+    if (block.status === 'needs_approval') {
+      livePendingCallIds.add(block.callId);
+      approvalTool ??= block.toolName;
+    } else if (workbenchOpen && block.status === 'running' && isChatVisibleTool(block.toolName)) {
+      inlineTool = block.toolName;
+    }
+  }
   const pendingProjectMessageRef = useRef<{
     text: string; files: TextAttachment[]; workspaceId: string; sessionId: string | null; sourceSessionId?: string; sourceInputToken: object;
     resolve: (result: ComposerSendResult) => void;
@@ -1167,16 +1249,31 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, onOpenDelegat
   }, [activeWorkspaceId, activeWorkspaceKind, messages.length]);
 
   useEffect(() => {
+    const sessionId = session?.id;
+    if (!sessionId) return;
     const onReferenceFile = (event: Event) => {
-      const path = (event as CustomEvent<{ path?: unknown }>).detail?.path;
-      if (typeof path !== 'string' || !path.trim()) return;
+      const { path, workspaceId } = (event as CustomEvent<{ path?: unknown; workspaceId?: unknown }>).detail ?? {};
+      if (typeof path !== 'string' || !path.trim() || /[\r\n]/.test(path)) return;
+      const { input, inputSessionId } = useMessagesStore.getState();
+      if ((workspaceId !== undefined && workspaceId !== activeWorkspaceId)
+        || useWorkspacesStore.getState().activeWorkspaceId !== activeWorkspaceId
+        || useSessionsStore.getState().activeSessionId !== sessionId || inputSessionId !== sessionId) return;
+
       const reference = `[引用文件: ${path.trim()}]`;
-      const current = useMessagesStore.getState().input.trim();
-      setInput(current ? `${current}\n${reference}` : reference, true);
+      const lines = input.split(/\r?\n/);
+      let draft = input;
+      if (!lines.includes(reference)) {
+        const separator = input && !input.endsWith('\n') ? '\n' : '';
+        draft = `${input}${separator}${reference}\n`;
+      } else if (lines.at(-1) === reference) {
+        draft += '\n';
+      }
+      setInput(draft, true);
+      composerInputRef.current?.focus('end');
     };
     window.addEventListener('angelbot:reference-file', onReferenceFile);
     return () => window.removeEventListener('angelbot:reference-file', onReferenceFile);
-  }, [setInput]);
+  }, [activeWorkspaceId, session?.id, setInput]);
 
   const isCurrentSessionGeneration = (sessionId: string, generation: number) =>
     sessionGenerationRef.current === generation
@@ -1185,6 +1282,12 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, onOpenDelegat
     && isCurrentSessionGeneration(pauseAction.sessionId, pauseAction.generation)
     && pauseAction.stopEpoch === stopEpochRef.current ? pauseAction : null;
   const isPaused = currentPauseAction?.paused ?? false;
+  const runStatus = isStopping ? '正在停止…' : currentPauseAction?.error ? '运行状态未确认'
+    : currentPauseAction?.pending ? `正在请求${isPaused ? '继续运行' : '暂停'}…`
+      : isPaused ? '已暂停' : reconnecting ? MODEL_RETRY_STATUS
+        : runningToolLabel && runningToolLabel !== runningTool?.toolName ? `正在${runningToolLabel}`
+          : isStreaming && autoTurn.current === sessionGenerationRef.current && !liveBlocks.length && !streamingText
+            ? AUTO_CONTINUE_STATUS : null;
   const currentHistoryAction = historyAction?.sessionId === session?.id
     && historyAction?.generation === sessionGenerationRef.current ? historyAction : null;
   const historyBlocked = Boolean(currentHistoryAction?.pending || currentHistoryAction?.error);
@@ -1300,6 +1403,9 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, onOpenDelegat
             if (!current()) continue;
             const msgs = page.messages;
             const preserved = retainUnchangedTimelines(msgs, transcript, sessionId);
+            if (initial && !page.hasNewer && page.autoContinueMessageId) {
+              restartCandidate.current = { sessionId, messageId: page.autoContinueMessageId, generation };
+            }
             commitTailPage(page, preserved, initial ? 'replace' : afterId ? 'append' : 'refresh');
             setHistoryAction((state) => state?.kind === 'load' && state.sessionId === sessionId
               && state.generation === readGeneration ? null : state);
@@ -1347,13 +1453,30 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, onOpenDelegat
     return () => {
       disposed = true;
       subscription.unsubscribe();
+      restartCandidate.current = null;
       historyAttempt.current = null;
+      sessionGenerationRef.current++;
     };
   }, [session?.id, clearMessages, loadMessages, hydrateTimelineBlocks, updateTranscriptTail, commitTailPage]);
 
   useEffect(() => () => unsubscribeFromAgentEvents(), [session?.id, unsubscribeFromAgentEvents]);
 
   const [streamingMsgId, setStreamingMsgId] = useState<string | null>(null);
+  // Keep the workbench tied to the same visible turn as the run controls.
+  // Never infer ongoing work from retained blocks after the reply settles.
+  const toolLabel = inlineTool && getToolDisplayName(inlineTool);
+  const pending = livePendingCallIds.size > 0 && !isStopping;
+  const turnLabel = pending ? approvalLabel(approvalTool)
+    : runStatus ?? (toolLabel && toolLabel !== inlineTool ? `正在${toolLabel}` : '正在处理请求');
+  const turnId = showRunControls && latestMessage?.id === streamingMsgId ? streamingMsgId : null;
+  useLayoutEffect(() => {
+    if (!workbenchOpen || !session?.id || !turnId) return;
+    const liveTurn = { sessionId: session.id, messageId: turnId, label: turnLabel, pending };
+    useMessagesStore.setState({ liveTurn });
+    return () => {
+      if (useMessagesStore.getState().liveTurn === liveTurn) useMessagesStore.setState({ liveTurn: null });
+    };
+  }, [workbenchOpen, session?.id, turnId, turnLabel, pending]);
   const isVisibleMessage = useCallback((message: Message) => message.sessionId === session?.id && (
     (isStreaming && message.id === streamingMsgId) || message.id === recoveryMessage?.id || message.id === resultToReview?.id
     || message.id === replyTarget?.messageId || message.id === unreadReply?.messageId
@@ -1376,7 +1499,11 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, onOpenDelegat
     ? recoveryMessage?.id : undefined;
   const latestReviewId = !showRunControls && resultToReview?.id === latestMessage?.id
     ? resultToReview?.id : undefined;
-  const currentActionCardId = latestReviewId ?? recoveryCardId;
+  const recoveryByInput = Boolean(activeWorkspaceKind === 'personal' && !hasNewer && recoveryCardId && recoveryMessage
+    && (recoveryMessage.taskRun?.status === 'provider_unavailable' || recoveryMessage.modelRequestFailed)
+    && !compactRunTitle(recoveryMessage)
+    && !approvedWrite && !recoveryMessage.taskFacts?.modifiedFiles?.length && !taskRecoveryState(recoveryMessage).lastSuccess);
+  const currentActionCardId = latestReviewId ?? (recoveryByInput ? undefined : recoveryCardId);
   useLayoutEffect(() => {
     const card = recoveryCardRef.current;
     if (!card || !currentActionCardId || hasNewer) return;
@@ -1481,11 +1608,14 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, onOpenDelegat
   };
   useEffect(() => {
     const onReviewResult = (event: Event) => {
-      if (resultToReview && (event as CustomEvent<unknown>).detail === resultToReview.id) jumpToMessage(resultToReview.id, true, true);
+      const id = (event as CustomEvent<unknown>).detail;
+      if (typeof id === 'string' && (id === resultToReview?.id || (latestMessage?.role === 'assistant' && id === latestMessage.id))) {
+        void jumpToMessage(id, true, true);
+      }
     };
     window.addEventListener('angelbot:review-result-in-chat', onReviewResult);
     return () => window.removeEventListener('angelbot:review-result-in-chat', onReviewResult);
-  }, [jumpToMessage, resultToReview]);
+  }, [jumpToMessage, resultToReview, latestMessage]);
   const pendingApproval = hasNewer && !renderedMessages.some(message => message.id === latestMessage?.id)
     && (livePendingCallIds.size > 0 || latestMessage?.taskRun?.status === 'awaiting_confirmation'
     || [...authoritativeToolResultsByCallId(latestMessage?.toolResults ?? []).values()]
@@ -1495,7 +1625,7 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, onOpenDelegat
   // navigated away from the bottom of the conversation.
   useEffect(() => {
     scrollToLatestIfFollowing();
-  }, [renderedMessages, streamingText, liveStatus, liveToolSteps, scrollToLatestIfFollowing]);
+  }, [renderedMessages, streamingText, liveBlocks, liveToolSteps, scrollToLatestIfFollowing]);
 
   const confirmationPlaceholderRef = useRef<{ id: string; generation: number } | null>(null);
   const [failedDesktopPreview, setFailedDesktopPreview] = useState<Omit<DesktopApprovalRecheck, 'onRecheck'> | null>(null);
@@ -1779,7 +1909,7 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, onOpenDelegat
     }
   };
 
-  const onContinueTask = async (messageId: string, action: TaskRecoveryAction) => {
+  const onContinueTask = async (messageId: string, action: TaskRecoveryAction, automatic = false) => {
     const sessionId = session?.id;
     if (!sessionId || isStreamingRef.current || historyBlocked || historyAttempt.current || routingRequest.current
       || resolvingCallId || dispatchingFollowUps.current.has(sessionId) || isStopPending(sessionId)) return;
@@ -1790,7 +1920,7 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, onOpenDelegat
     const readiness = getModelConfigReadiness(activeApiConfig, apiConfigLoaded, apiConfigLoadError);
     if (import.meta.env.VITE_ANGELBOT_DESKTOP_E2E !== '1'
       && (readiness.kind === 'needs-credentials' || readiness.kind === 'invalid')) {
-      openCurrentModelConnection();
+      if (!automatic) openCurrentModelConnection();
       return;
     }
 
@@ -1803,17 +1933,27 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, onOpenDelegat
     setPauseAction(null);
     pauseAttemptRef.current = null;
     clearLiveActivity();
-    useMessagesStore.getState().setLiveStatus(resultsOnly ? '正在根据已有结果回答' : '正在继续任务');
+    if (automatic) autoTurn.current = generation;
+    useMessagesStore.getState().setLiveStatus(automatic ? AUTO_CONTINUE_STATUS : resultsOnly ? '正在根据已有结果回答' : '正在继续任务');
     isStreamingRef.current = true;
     setIsStreaming(true);
     try {
       await subscribeToAgentEvents(sessionId);
       if (!current() || stopEpoch !== stopEpochRef.current) return;
+      if (automatic) {
+        const latest = latestConversationMessage(useMessagesStore.getState().messages, sessionId);
+        if (latest?.id !== messageId || latest.taskRun?.status !== 'needs_attention'
+          || taskRecoveryState(latest).action !== 'continue') return;
+      }
       setStreamingMsgId(placeholderId);
       appendMessage({ id: placeholderId, sessionId, role: 'assistant', content: '', createdAt: Date.now() });
       let reply: Message | undefined;
       try {
-        reply = await continueAgentTask({ sessionId, messageId, interaction: currentForegroundInteraction(sessionId), ...(resultsOnly ? { resultsOnly: true } : {}) });
+        if (automatic) attemptedStartupReplies.add(messageId);
+        reply = await continueAgentTask({
+          sessionId, messageId, interaction: currentForegroundInteraction(sessionId),
+          ...(automatic ? { automatic: true } : {}), ...(resultsOnly ? { resultsOnly: true } : {}),
+        });
       } catch (error) {
         if (current() && stopEpoch === stopEpochRef.current) {
           setRecoveryNotice({ messageId, text: formatModelSendError(error) });
@@ -1851,6 +1991,17 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, onOpenDelegat
       }
     }
   };
+
+  useEffect(() => {
+    const candidate = restartCandidate.current;
+    if (!candidate || !modelReady || !preferencesReady || historyBlocked) return;
+    restartCandidate.current = null;
+    const { sessionId, messageId, generation } = candidate;
+    if (!isCurrentSessionGeneration(sessionId, generation) || attemptedStartupReplies.has(messageId)
+      || recoveryMessage?.id !== messageId || recoveryMessage.taskRun?.status !== 'needs_attention'
+      || resultToReview?.id === messageId || pending || showRunControls || routingBusy || pendingProjectMessageRef.current) return;
+    void onContinueTask(messageId, 'continue', true);
+  });
 
   const togglePause = async () => {
     if (!session?.id || !isStreamingRef.current || isStopPending(session.id)) return;
@@ -2306,10 +2457,17 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, onOpenDelegat
   }, []);
 
   const showEmptyState = messages.length === 0 && !historyBlocked;
+  const renderRecoveryCard = (record?: ReactNode) => recoveryCardId && recoveryMessage && (
+    <TaskRecoveryCard message={recoveryMessage} disabled={historyBlocked || routingBusy || Boolean(resolvingCallId)}
+      notice={recoveryNotice?.messageId === recoveryCardId ? recoveryNotice.text : undefined}
+      onRecover={(action) => { void onContinueTask(recoveryCardId, action); }}
+      canLocateFiles={Boolean(onToggleWorkbench || onOpenWorkbenchView)}
+      approvedWrite={approvedWrite} cardRef={recoveryCardRef} byInput={recoveryByInput} record={record} />
+  );
 
   return (
     <main className="main-with-nav">
-      <div className="chat-area">
+      <div className={activeWorkspaceKind === 'personal' ? 'chat-area chat-area--daily' : 'chat-area'}>
         <RuntimeHealthNotice renderHeader={(runtimeStatus) => <ChatHeader
           onToggleWorkbench={onToggleWorkbench} workbenchOpen={workbenchOpen} runtimeStatus={runtimeStatus} />} />
         {missingReplySession && missingReplySession === session?.id && <aside className="workspace-route-notice" role="status">
@@ -2321,44 +2479,52 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, onOpenDelegat
         <TaskDecisionCard decision={taskDecision} />
       <div className={`chat-main${showEmptyState ? ' chat-main--empty' : ''}`}>
       <div className={`chat-transcript${(hasOlder || renderedMessages.some(message => message.role === 'user')) ? ' chat-transcript--indexed' : ''}`}>
-      {backgroundImage && <img className="chat-background-image" src={backgroundImage} alt="" aria-hidden="true" draggable={false} />}
       <div className="messages" ref={containerRef} onScroll={updateFollowLatest}>
         {showEmptyState && <ChatEmptyState />}
         {pagingError && <p className="conversation-page" role="status">{pagingError}</p>}
         {hasOlder && <button className="conversation-page" type="button" aria-disabled={paging} onClick={(event) => loadAdjacent('older', event.detail === 0, event.currentTarget)}>加载更早消息</button>}
-        {renderedMessages.map((message) => {
+        {renderedMessages.map((message, index) => {
           const reviewingResult = !showRunControls && message.id === resultToReview?.id;
+          const compactTitle = !(isStreaming && message.id === streamingMsgId) && compactRunTitle(message);
+          // A failed agent_loop receipt describes the terminal notice itself.
+          // Keep its log, but do not mark successful tools as a second failure.
+          const recordOnly = Boolean(compactTitle && !reviewingResult
+            && message.toolResults?.some(result => result.toolName === 'agent_loop' && !result.success)
+            && message.toolResults.every(result => result.toolName === 'agent_loop' || result.success));
+          const steps = message.role === 'assistant' && (message.toolCalls?.length ?? 0) > 0 && (
+            !message.timelineBlocks?.length
+            || message.toolResults?.some((result) =>
+              result.confirmationStatus === 'pending' || result.confirmationStatus === 'rejected'
+              || isFailedToolResult(result.toolName, result))
+          ) && (
+            <AgentRunSteps
+              toolCalls={isStreaming && liveMessageId
+                && (message.id === streamingMsgId || message.id === liveMessageId)
+                ? message.toolCalls?.filter((tool) => !livePendingCallIds.has(tool.id))
+                : message.toolCalls}
+              toolResults={message.toolResults}
+              recordOnly={recordOnly}
+              taskCompleted={message.taskRun?.status === 'completed'}
+              reviewShown={!showRunControls && message.id === resultToReview?.id}
+              sessionId={session?.id}
+              messageId={message.id}
+              desktopRecheck={desktopRecheck}
+              onResolveConfirmation={isStopping ? undefined : onResolveConfirmation}
+            />
+          );
+          const inlineRecovery = !hasNewer && !recoveryByInput && message.id === recoveryCardId;
           const delivery = onOpenWorkbenchView && !reviewingResult && !(isStreaming && message.id === streamingMsgId)
-            ? windowDeliveries?.get(message.id) : undefined;
+            ? windowDeliveries?.get(message.id)?.map((file, index) => ({ ...file, buttonId: `${deliveryScope}-${message.id}-${index}` })) : undefined;
           return (
           <Fragment key={message.id}>
-          <div className={`message-row ${message.role}`} data-conversation-message-id={message.id}>
+          <div className={`message-row ${message.role}`} data-conversation-message-id={message.id}
+            role="group" aria-label={message.role === 'assistant' ? 'AngelBot 回复' : message.role === 'user' ? '用户消息' : undefined}>
             <div className={`message-content ${(
               message.timelineBlocks?.length
               || (isStreaming && message.role === 'assistant' && message.id === streamingMsgId && liveBlocks.length)
               || (message.role === 'assistant' && (message.toolCalls?.length ?? 0) > 0)
             ) ? 'message-content--agent-turn' : ''}`}>
-              {/* Tool execution: compact inline badges, not a separate panel */}
-              {message.role === 'assistant' && (message.toolCalls?.length ?? 0) > 0 && (
-                !message.timelineBlocks?.length
-                || message.toolResults?.some((result) =>
-                  result.confirmationStatus === 'pending' || result.confirmationStatus === 'rejected'
-                  || isFailedToolResult(result.toolName, result))
-              ) && (
-                <AgentRunSteps
-                  toolCalls={isStreaming && liveMessageId
-                    && (message.id === streamingMsgId || message.id === liveMessageId)
-                    ? message.toolCalls?.filter((tool) => !livePendingCallIds.has(tool.id))
-                    : message.toolCalls}
-                  toolResults={message.toolResults}
-                  taskCompleted={message.taskRun?.status === 'completed'}
-                  reviewShown={!showRunControls && message.id === resultToReview?.id}
-                  sessionId={session?.id}
-                  messageId={message.id}
-                  desktopRecheck={desktopRecheck}
-                  onResolveConfirmation={isStopping ? undefined : onResolveConfirmation}
-                />
-              )}
+              {!recordOnly && steps}
 
               {message.role === 'user' && Boolean(message.textAttachments?.length) && (
                 <div className="message-text-attachments" aria-label="已发送文本附件">
@@ -2396,6 +2562,11 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, onOpenDelegat
                     onResolveConfirmation={onBlockResolveConfirmation}
                   />
                 </div>
+              ) : compactTitle ? (
+                !inlineRecovery && <div className="task-recovery-header task-recovery-history">
+                  <RunTitle stopped={message.taskRun?.status === 'stopped'}>{compactTitle}</RunTitle>
+                  {recordOnly && steps}
+                </div>
               ) : message.timelineBlocks?.length ? (
                 <div className="message-bubble message-bubble--completed-agent-turn">
                   {message.content.trim() ? (
@@ -2424,22 +2595,13 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, onOpenDelegat
                   cardRef={message.id === latestReviewId ? recoveryCardRef : undefined} />
               ) : delivery ? <ReplyFileDelivery files={delivery} /> : null}
 
-              {!hasNewer && message.id === recoveryCardId && (
-                <TaskRecoveryCard message={message} disabled={historyBlocked || routingBusy || Boolean(resolvingCallId)}
-                  notice={recoveryNotice?.messageId === message.id ? recoveryNotice.text : undefined}
-                  onRecover={(action) => { void onContinueTask(message.id, action); }}
-                  canLocateFiles={Boolean(onToggleWorkbench || onOpenWorkbenchView)}
-                  approvedWrite={approvedWrite}
-                  cardRef={recoveryCardRef} />
-              )}
+              {inlineRecovery && renderRecoveryCard(recordOnly && steps)}
 
               {windowTimelineIds.has(message.id) && <HistoricalRunDetails message={message} onLoad={readHistoricalTimeline} />}
 
               <div className="message-footer">
-                <span className="message-time">
-                  {message.role === 'user' && '你 · '}
-                  {timestampToDate(message.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                </span>
+                <MessageTime timestamp={message.createdAt} fromUser={message.role === 'user'}
+                  previous={activeWorkspaceKind === 'personal' ? renderedMessages[index - 1]?.createdAt : undefined} />
                 <MessageActions
                   message={message}
                   disabled={(showRunControls || historyBlocked) && message.role === 'user'}
@@ -2474,7 +2636,7 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, onOpenDelegat
               : () => jumpToMessage(resultToReview.id, true, true)}>查看待核对结果</button>
           </div>
         )}
-        {recoveryCardId && (hasNewer || offscreenRecoveryId === recoveryCardId) && (
+        {recoveryCardId && !recoveryByInput && (hasNewer || offscreenRecoveryId === recoveryCardId) && (
           <div className="chat-history-feedback">
             <button type="button" onClick={revealRecoveryCard}>查看任务恢复</button>
           </div>
@@ -2487,42 +2649,8 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, onOpenDelegat
             ?? '未能确认删除或更新对话，请重新载入后核对结果，勿直接重复删除或发送。'}</span>
           {currentHistoryAction.error && <button type="button" onClick={() => { void handleHistoryAction(); }}>重新载入对话</button>}
         </div>}
-        {session?.id && waitingFollowUps.length > 0 && <section className="composer-queue" aria-label="待发送队列">
-          <header>
-            <span>队列 <span className="composer-queue-count">{waitingFollowUps.length}</span></span>
-            {!isStreaming && <button type="button" disabled={Boolean(isStopping || dispatchingFollowUp || historyBlocked || routingBusy || queuedFollowUps[0]?.unconfirmed || editingFollowUp?.id === queuedFollowUps[0]?.id)}
-              onClick={() => { void sendNextFollowUp(); }}>发送下一条</button>}
-          </header>
-          <ol>
-            {waitingFollowUps.map((item, index) => <li key={item.id}>
-              {editingFollowUp?.id === item.id ? <>
-                <textarea className="composer-queue-text composer-queue-editor" rows={2} autoFocus aria-label="待发消息内容" value={editingFollowUp.text}
-                  onChange={(event) => setEditingFollowUp({ id: item.id, text: event.target.value })} />
-                <button type="button" disabled={!editingFollowUp.text.trim()} onClick={async () => {
-                  if (await updateQueue(session.id, { kind: 'edit', id: item.id, text: editingFollowUp.text })) setEditingFollowUp(null);
-                }}>保存</button>
-                <button type="button" onClick={() => setEditingFollowUp(null)}>取消</button>
-              </> : <>
-                <span className="composer-queue-text" title={item.text}>
-                  {item.unconfirmed && <strong>送达待核对 · </strong>}{item.text}
-                </span>
-                <button type="button" aria-label={`上移第 ${index + 1} 条待发消息`} title="上移"
-                  disabled={index === 0 || item.unconfirmed || waitingFollowUps[index - 1]?.unconfirmed}
-                  onClick={() => { void updateQueue(session.id, { kind: 'moveUp', id: item.id }); }}>↑</button>
-                <button type="button" aria-label={`编辑第 ${index + 1} 条待发消息`} title="编辑"
-                  disabled={item.unconfirmed} onClick={() => setEditingFollowUp({ id: item.id, text: item.text })}>编辑</button>
-                <button type="button" aria-label={`移除第 ${index + 1} 条待发消息`} title="移除"
-                  onClick={() => { void updateQueue(session.id, { kind: 'remove', id: item.id }); }}>×</button>
-              </>}
-            </li>)}
-          </ol>
-        </section>}
-        {session && queueError?.sessionId === session.id && <div className="chat-history-feedback" role="alert">
-          <span>未能更新待发队列。{queueError.text}</span>
-          <button type="button" onClick={() => { void updateQueue(session.id, { kind: 'read' }); }}>重新载入队列</button>
-        </div>}
         {draftSaveFailed && <p className="chat-history-feedback" role="status">未能将草稿更新保存到本机，重新打开前请先复制需要保留的内容。</p>}
-        <ModelConfigurationNotice />
+        {recoveryByInput ? renderRecoveryCard() : !showRunControls && <ModelConfigurationNotice />}
         <ComposerInput
           ref={composerInputRef}
           value={input}
@@ -2530,32 +2658,35 @@ export function ChatArea({ onToggleWorkbench, onOpenWorkbenchView, onOpenDelegat
           onSend={sendFromComposer}
           sessionId={session?.id}
           scopeKey={`${activeWorkspaceId ?? ''}:${session?.id ?? ''}`}
+          queueContent={session && <FollowUpQueue key={session.id} items={waitingFollowUps}
+            editing={editingFollowUp} setEditing={setEditingFollowUp}
+            update={action => updateQueue(session.id, action)}
+            error={queueError?.sessionId === session.id ? queueError.text : undefined}
+            showSend={!isStreaming}
+            sendDisabled={Boolean(isStopping || dispatchingFollowUp || historyBlocked || routingBusy || queuedFollowUps[0]?.unconfirmed || editingFollowUp?.id === queuedFollowUps[0]?.id)}
+            sendNext={() => void sendNextFollowUp()} focusComposer={() => composerInputRef.current?.focus()} />}
           idleContent={showEmptyState && <>
             <ChatStarterPrompts isProject={activeWorkspaceKind === 'project'}
               onDraftSelect={(prompt) => composerInputRef.current?.insertIfEmpty(prompt)} />
             <ChatKnowledgeSuggestion onDismiss={() => composerInputRef.current?.focus()} />
           </>}
           onCancelRouting={routingBusy ? () => { routingRequest.current = null; setRoutingBusy(false); } : undefined}
-          runControls={showRunControls && (
+          runControls={showRunControls && runStatus && (
             <div className="agent-run-controls">
-              <div className="agent-run-status" role="status">
-                <span className="agent-run-status-dot" data-attention={isPaused || Boolean(currentPauseAction?.error)} aria-hidden="true" />
-                <span>{isStopping ? '正在停止…' : currentPauseAction?.error ? '运行状态未确认'
-                  : currentPauseAction?.pending ? `正在请求${isPaused ? '继续运行' : '暂停'}…`
-                    : isPaused ? '已暂停' : liveRunPhase}</span>
-              </div>
-              <div className="agent-run-actions">
-                <button type="button" onClick={togglePause} disabled={isStopping || currentPauseAction?.pending}
-                  aria-busy={currentPauseAction?.pending || undefined}>{isPaused ? '继续运行' : '暂停'}</button>
-                <button type="button" className="agent-run-stop" title="停止运行" aria-label="停止运行"
-                  disabled={isStopping} aria-busy={isStopping || undefined} onClick={onAbort}>
-                  <span className="agent-run-stop-icon" aria-hidden="true" />
-                  停止
-                </button>
-              </div>
+              <div className="agent-run-status" role="status">{runStatus}</div>
               {currentPauseAction?.error && <p className="agent-run-error" role="alert">{currentPauseAction.error}</p>}
             </div>
           )}
+          runAction={showRunControls && (
+            <IconButton tooltip size="small" className={isPaused ? 'agent-run-resume' : 'agent-run-pause'}
+              label={isPaused ? '继续运行' : '暂停'} onClick={togglePause}
+              disabled={isStopping} busy={currentPauseAction?.pending}>
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                {isPaused ? <path d="M5 2.75 13 8l-8 5.25z" /> : <path d="M4 3h3v10H4zM9 3h3v10H9z" />}
+              </svg>
+            </IconButton>
+          )}
+          onStop={onAbort}
           stopPending={isStopping}
           onSteer={onSteer}
           onFollowUp={onFollowUp}

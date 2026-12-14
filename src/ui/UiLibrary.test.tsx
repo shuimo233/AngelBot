@@ -15,6 +15,16 @@ describe('interactive UI library', () => {
     expect(screen.getByRole('status').textContent).toContain('没有执行实际文件操作');
   });
 
+  it('uses the live Markdown renderer and shared reduced-motion switch', () => {
+    render(<UiLibrary />);
+    fireEvent.click(screen.getByRole('radio', { name: '长文' }));
+    expect(screen.getByRole('heading', { name: '周五复盘' })).toBeDefined();
+    fireEvent.click(screen.getByLabelText('减少动态效果'));
+    expect(document.documentElement.hasAttribute('data-reduced-motion')).toBe(true);
+    cleanup();
+    expect(document.documentElement.hasAttribute('data-reduced-motion')).toBe(false);
+  });
+
   it('connects validation errors to the field and can stop a busy example', () => {
     render(<UiLibrary />);
     fireEvent.click(screen.getByRole('button', { name: '测试示例校验' }));
