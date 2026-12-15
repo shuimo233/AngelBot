@@ -14,7 +14,8 @@ class LocalDesktopTests(unittest.TestCase):
     def setUp(self):
         storage = tempfile.TemporaryDirectory()
         self.addCleanup(storage.cleanup)
-        root = Path(storage.name)
+        # Match release.ROOT even when Windows supplies an 8.3 alias for TEMP.
+        root = Path(storage.name).resolve()
         self.build = root / "compiled"
         self.build.mkdir()
         self.dest = root / "windows"

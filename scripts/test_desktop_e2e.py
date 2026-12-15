@@ -3486,11 +3486,11 @@ raise SystemExit(run_model_recovery(Path(sys.argv[1]), unexpected, unexpected, T
         self.assertEqual(startup.count("load_deployment_environment();"), 2)
         message_source = (REPO_ROOT / "src-tauri/src/commands/message.rs").read_text(encoding="utf-8")
         self.assertNotIn("generate_title_from_content", message_source)
-        normal_config = json.loads((REPO_ROOT / "src-tauri/tauri.conf.json").read_text())
+        normal_config = json.loads((REPO_ROOT / "src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
         # Tauri's native drop interception prevents HTML File-based drops on Windows.
         # Keep explicit user-selected bytes on the same bounded attachment path.
         self.assertIs(normal_config["app"]["windows"][0].get("dragDropEnabled"), False)
-        config = json.loads((REPO_ROOT / "src-tauri/tauri.desktop-e2e.conf.json").read_text())
+        config = json.loads((REPO_ROOT / "src-tauri/tauri.desktop-e2e.conf.json").read_text(encoding="utf-8"))
         # Windows known-folder resolution does not honor APPDATA environment
         # overrides for WebView2. Its default cache follows the app identifier.
         self.assertEqual(config.get("identifier"), "com.angelbot.desktop.e2e")
@@ -3499,7 +3499,7 @@ raise SystemExit(run_model_recovery(Path(sys.argv[1]), unexpected, unexpected, T
             "frontendDist": "target/desktop-e2e/frontend",
             "beforeBuildCommand": "npm run build -- --outDir src-tauri/target/desktop-e2e/frontend",
         })
-        trial_config = json.loads((REPO_ROOT / "src-tauri/tauri.desktop-trial.conf.json").read_text())
+        trial_config = json.loads((REPO_ROOT / "src-tauri/tauri.desktop-trial.conf.json").read_text(encoding="utf-8"))
         self.assertEqual(trial_config["identifier"], "com.angelbot.desktop.trial")
         self.assertNotIn(trial_config["identifier"], {normal_config["identifier"], config["identifier"]})
         self.assertEqual(trial_config["build"]["frontendDist"], "../dist/trial")
