@@ -6,6 +6,7 @@ import { useSettingsStore } from '$stores/settings';
 import { useThemeStore } from '$stores/theme';
 import { useWorkspacesStore } from '$stores/workspaces';
 import { SidebarToggleIcon } from './SidebarToggleIcon';
+import brandMark from '../../src-tauri/icons/128x128.png';
 import './Sidebar.css';
 
 interface SidebarProps {
@@ -16,6 +17,7 @@ interface SidebarProps {
   open?: boolean;
   onClose?: () => void;
   unreadWorkspaceIds?: ReadonlySet<string>;
+  pendingWorkspaceIds?: ReadonlySet<string>;
   onWorkspaceOpened?: (workspaceId: string) => void;
 }
 const NAVIGATION: { id: AppPage; label: string }[] = [
@@ -30,10 +32,11 @@ const SearchIcon = () => <svg width="14" height="14" viewBox="0 0 24 24" fill="n
 const NavIcon = ({ page }: { page: AppPage }) => <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
   {page === 'chat' ? <path d="M5 4h14v12H9l-4 4V4zM9 8h6M9 12h4" />
     : page === 'tasks' ? <><rect x="4" y="5" width="16" height="15" rx="2" /><path d="M8 3v4M16 3v4M4 10h16m-10 5 2 2 4-4" /></>
+    : page === 'knowledge' ? <path d="m3 8 9-5 9 5-9 5zM3 12l9 5 9-5M3 16l9 5 9-5" />
     : <><path d="M4 5h6l2 2h8v13H4zM8 11h8M8 15h5" /></>}
 </svg>;
 
-export function Sidebar({ onToggleTheme, dark, onOpenSettings, onOpenQuickSwitch, open, onClose, unreadWorkspaceIds, onWorkspaceOpened }: SidebarProps) {
+export function Sidebar({ onToggleTheme, dark, onOpenSettings, onOpenQuickSwitch, open, onClose, unreadWorkspaceIds, pendingWorkspaceIds, onWorkspaceOpened }: SidebarProps) {
   const layout = useThemeStore((state) => state.layout);
   const setLayout = useThemeStore((state) => state.setLayout);
   const profile = useSettingsStore((state) => state.activeProfile);
@@ -82,6 +85,8 @@ export function Sidebar({ onToggleTheme, dark, onOpenSettings, onOpenQuickSwitch
   const unconfirmedDirectoryCount = projects.filter((workspace) => workspace.directoryConfirmed === false).length;
   const currentNav = currentPage === 'chat' && activeWorkspace?.kind === 'project' ? 'projects' : currentPage;
   const hasUnreadPersonal = personal && unreadWorkspaceIds?.has(personal.id);
+  const pendingPersonal = personal && pendingWorkspaceIds?.has(personal.id);
+  const pendingProject = workspaces.some(workspace => workspace.kind === 'project' && pendingWorkspaceIds?.has(workspace.id));
   const hasUnreadProject = workspaces.some(workspace => workspace.kind === 'project' && unreadWorkspaceIds?.has(workspace.id));
   const choose = useCallback(async (id: string) => {
     if (openingWorkspaceId) return;
@@ -102,19 +107,23 @@ export function Sidebar({ onToggleTheme, dark, onOpenSettings, onOpenQuickSwitch
   }, [onClose, onWorkspaceOpened, openWorkspace, openingWorkspaceId, setPage]);
   return <aside className={`sidebar${open ? ' open' : ''}`}>
     <div className="sidebar-identity">
+      <img className="sidebar-brand-mark" src={brandMark} alt="" />
       <span className="sidebar-profile-name">{profile.name.trim() || 'AngelBot'}</span>
       <button type="button" className="sidebar-layout-toggle" aria-label="切换界面布局" aria-pressed={layout === 'B'} title={layout === 'A' ? '收起文字侧栏，切换到 B 生活视图' : '展开文字侧栏，切换到 A 安静工作区'} onClick={() => setLayout(layout === 'A' ? 'B' : 'A')}><SidebarToggleIcon /></button>
     </div>
     {onOpenQuickSwitch && <button type="button" className="sidebar-quick-switch" title="快速切换 (Ctrl+K)" aria-label="快速切换" onClick={onOpenQuickSwitch}><SearchIcon /><span>查找与切换</span><kbd>Ctrl K</kbd></button>}
     <nav className="sidebar-primary-nav" aria-label="主导航">{NAVIGATION.map((item) => {
-      const unread = item.id === 'chat' ? hasUnreadPersonal : item.id === 'projects' && hasUnreadProject;
+      const pending = item.id === 'chat' ? pendingPersonal : item.id === 'projects' && pendingProject;
+      const unread = !pending && (item.id === 'chat' ? hasUnreadPersonal : item.id === 'projects' && hasUnreadProject);
       return <button key={item.id} type="button" disabled={item.id === 'chat' && (!personal || Boolean(openingWorkspaceId))}
         aria-current={currentNav === item.id ? 'page' : undefined} aria-label={item.label}
-        aria-description={unread ? '有新回复' : undefined} data-unread-reply={unread || undefined}
-        title={item.label} className={`sidebar-primary-nav-item ${currentNav === item.id ? 'active' : ''}`} onClick={() => {
+        aria-description={pending ? '待确认' : unread ? '有新回复' : undefined} data-unread-reply={unread || undefined}
+        data-pending-approval={pending || undefined} title={pending ? item.label + ' · 待确认' : item.label} className={`sidebar-primary-nav-item ${currentNav === item.id ? 'active' : ''}`} onClick={() => {
           if (item.id === 'chat' && personal) { void choose(personal.id); return; }
           setPage(item.id); onClose?.();
-        }}><NavIcon page={item.id} /><span>{item.label}</span></button>;
+        }}><NavIcon page={item.id} /><span>{item.label}</span>
+        {pending && <small className="sidebar-approval" aria-hidden="true">待确认</small>}
+      </button>;
     })}</nav>
     <div className="sidebar-feedback">
       {projectError && <p className="sidebar-project-error" role="alert">{projectError}</p>}
@@ -127,11 +136,16 @@ export function Sidebar({ onToggleTheme, dark, onOpenSettings, onOpenQuickSwitch
         {unconfirmedDirectoryCount > 0 && <button type="button" className="sidebar-restore-directories" onClick={() => window.dispatchEvent(new CustomEvent('open-settings', { detail: 'data' }))}>确认恢复目录（{unconfirmedDirectoryCount}）</button>}
         {projectShortcuts.map((workspace) => {
           const active = activeWorkspaceId === workspace.id && currentPage === 'chat';
-          const unread = unreadWorkspaceIds?.has(workspace.id);
+          const pending = pendingWorkspaceIds?.has(workspace.id);
+          const unread = !pending && unreadWorkspaceIds?.has(workspace.id);
           return <button key={workspace.id} type="button" className={`session-item-select ${active ? 'active' : ''}`}
             onClick={() => void choose(workspace.id)} title={workspace.rootPath} disabled={Boolean(openingWorkspaceId)}
             aria-current={active || undefined} aria-busy={openingWorkspaceId === workspace.id || undefined}
-            aria-description={unread ? '有新回复' : undefined} data-unread-reply={unread || undefined}><FolderIcon /><span className="session-item-title">{workspace.name}</span></button>;
+            aria-description={pending ? '待确认' : unread ? '有新回复' : undefined}
+            data-pending-approval={pending || undefined} data-unread-reply={unread || undefined}>
+            <FolderIcon /><span className="session-item-title">{workspace.name}</span>
+            {pending && <small className="sidebar-approval" aria-hidden="true">待确认</small>}
+          </button>;
         })}
         {projects.length > projectShortcuts.length && currentPage !== 'projects' && <button type="button" className="sidebar-browse-projects" onClick={() => { setPage('projects'); onClose?.(); }}>全部项目</button>}
         {projects.length === 0 && !loadingWorkspaces && !workspaceError && <div className="session-empty"><div className="session-empty-hint">暂无项目</div></div>}

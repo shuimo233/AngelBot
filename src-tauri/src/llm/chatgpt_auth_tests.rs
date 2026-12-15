@@ -277,9 +277,13 @@ fn fixture_jwks() -> JwkSet {
     serde_json::from_value(json!({"keys":[{"kty":"OKP","crv":"Ed25519","use":"sig","alg":"EdDSA","kid":"fixture-key","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]})).unwrap()
 }
 fn identity_jwt(subject: &str, audience: &str, nonce: &str, expiry: u64) -> String {
+    identity_jwt_at(subject, audience, nonce, now() - 1, expiry)
+}
+
+fn identity_jwt_at(subject: &str, audience: &str, nonce: &str, issued: u64, expiry: u64) -> String {
     let mut header = Header::new(Algorithm::EdDSA);
     header.kid = Some("fixture-key".into());
-    encode(&header, &json!({"iss":ISSUER,"sub":subject,"aud":audience,"iat":now()-1,"exp":expiry,"nonce":nonce,"email":"fixture@example.invalid"}),
+    encode(&header, &json!({"iss":ISSUER,"sub":subject,"aud":audience,"iat":issued,"exp":expiry,"nonce":nonce,"email":"fixture@example.invalid"}),
         &EncodingKey::from_ed_der(&STANDARD.decode(FIXTURE_PKCS8).unwrap())).unwrap()
 }
 
@@ -551,6 +555,25 @@ fn callback_requires_state_issued_id_and_bound_returning_registration() {
     expired.expires_at = std::time::Instant::now() - Duration::from_secs(1);
     assert!(parse_callback("/auth/callback?state=anything", &mut expired).is_err());
     assert!(expired.consumed);
+}
+
+#[test]
+fn signed_identity_accepts_small_clock_skew_only_for_issue_time() {
+    let current = now();
+    let verify = |issued: u64, expiry: u64, nonce: &str| {
+        let token = identity_jwt_at("fixture-subject", "oaiapp_fixture", nonce, issued, expiry);
+        verify_identity(
+            &token,
+            &fixture_jwks(),
+            "oaiapp_fixture",
+            Some("fixture-nonce"),
+        )
+    };
+    assert!(verify(current + 9, current + 3600, "fixture-nonce").is_ok());
+    assert!(verify(current + 90, current + 3600, "fixture-nonce")
+        .is_err_and(|error| error.contains("同步系统时间")));
+    assert!(verify(current - 60, current - 10, "fixture-nonce").is_err());
+    assert!(verify(current + 9, current + 3600, "bad-nonce").is_err());
 }
 
 #[test]
@@ -1158,6 +1181,8 @@ async fn unexpired_access_without_refresh_token_remains_usable_until_expiry() {
         .unwrap();
     tokens.refresh_token = None;
     tokens.expires_at = now().saturating_add(30);
+    let status = record.status();
+    assert!(status.connected && status.plan_enabled && !status.needs_sign_in);
     store.save(&record).unwrap();
     let source = source_at_epoch(&session, &reference, record.authorization_epoch);
     source.validate_session().unwrap();
@@ -1177,6 +1202,18 @@ async fn unexpired_access_without_refresh_token_remains_usable_until_expiry() {
         LlmFailureKind::Authentication
     );
     assert_eq!(transport.refresh_count.load(Ordering::SeqCst), 0);
+    let expired = record.status();
+    assert!(!expired.plan_enabled && expired.needs_sign_in);
+    record
+        .registration
+        .as_mut()
+        .unwrap()
+        .tokens
+        .as_mut()
+        .unwrap()
+        .refresh_token = Some("fixture-renewable".to_owned());
+    let renewable = record.status();
+    assert!(renewable.plan_enabled && !renewable.needs_sign_in);
 }
 
 #[tokio::test]

@@ -152,7 +152,7 @@ async function openDataSettings() {
   await browser.$('button[aria-label="设置"]').click();
   const dialog = await browser.$('[role="dialog"][aria-modal="true"]');
   await dialog.waitForDisplayed({ timeout: 10_000 });
-  await dialog.$('button=数据').click();
+  await dialog.$('button=数据管理').click();
   return dialog;
 }
 

@@ -54,14 +54,41 @@ describe('SettingsModal model save confirmation through native commands', () => 
     });
   });
 
+  it('keeps edited suggestions across category changes and guards a jump to the library without accepting them', async () => {
+    const user = userEvent.setup();
+    const close = vi.fn();
+    nativeInvoke.mockImplementation(async (command: string) => {
+      if (command === 'load_api_config') return savedPlan;
+      if (command === 'get_evolution_proposals') {
+        return [{ id: 'fact', proposalType: 'memory', content: '喜欢绘画', importance: 5 }];
+      }
+      if (command === 'get_memories') return [];
+      throw new Error(command);
+    });
+    render(<SettingsModal isOpen initialPage="memory" onClose={close} />);
+    await user.type(await screen.findByLabelText('建议记住的内容'), '和摄影');
+    await user.click(screen.getByLabelText('永久保留'));
+    await user.click(screen.getByRole('button', { name: '对话' }));
+    await user.click(screen.getByRole('button', { name: '人物卡与试答' }));
+    expect(close).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: '继续编辑' }));
+    expect(await screen.findByLabelText('建议记住的内容')).toHaveValue('喜欢绘画和摄影');
+    expect(screen.getByLabelText('永久保留')).toBeChecked();
+    await user.click(screen.getByRole('button', { name: '关于我' }));
+    expect(screen.getByRole('alert')).toHaveTextContent('尚未加入长期记忆');
+    await user.click(screen.getByRole('button', { name: '放弃未保存修改并关闭' }));
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(nativeInvoke.mock.calls.map(([cmd]) => cmd)).not.toContain('accept_evolution_proposal');
+  });
+
   async function openAndEdit(onClose = () => {}) {
     const user = userEvent.setup();
     const frame = render(<SettingsModal isOpen initialPage="api" onClose={onClose} />);
     await user.click(await screen.findByRole('button', { name: '配置当前连接' }));
     await screen.findByText('offline-account · 已授权套餐用量');
     await waitFor(() => expect(loads).toBe(1));
-    await user.clear(screen.getByLabelText('模型标识'));
-    await user.type(screen.getByLabelText('模型标识'), 'new-plan-model');
+    await user.clear(screen.getByLabelText('默认模型'));
+    await user.type(screen.getByLabelText('默认模型'), 'new-plan-model');
     return { user, frame };
   }
 
@@ -71,7 +98,7 @@ describe('SettingsModal model save confirmation through native commands', () => 
     const user = userEvent.setup();
     render(<SettingsModal isOpen initialPage="api" initialModelConnection="current" onClose={() => {}} />);
     const editor = within(await screen.findByRole('dialog', { name: /OpenAI.*连接/ }));
-    expect(editor.getByLabelText('模型标识')).toHaveValue(savedPlan.model);
+    expect(editor.getByLabelText('默认模型')).toHaveValue(savedPlan.model);
     expect(await editor.findByText(needsSignIn ? 'offline-account · 需要重新授权套餐用量' : 'offline-account · 已授权套餐用量')).toBeVisible();
     if (needsSignIn) expect(editor.getByRole('button', { name: 'Continue with ChatGPT' })).toBeEnabled();
     else expect(editor.queryByRole('button', { name: 'Continue with ChatGPT' })).not.toBeInTheDocument();
@@ -81,6 +108,36 @@ describe('SettingsModal model save confirmation through native commands', () => 
     expect(nativeInvoke.mock.calls.map(([command]) => command)).toEqual(needsSignIn
       ? ['load_api_config', 'chatgpt_plan_status']
       : ['load_api_config', 'chatgpt_plan_status', 'chatgpt_plan_models']);
+  });
+
+  it.each([true, false])('rechecks the grant after model discovery fails without retrying it (expired %s)', async expired => {
+    const granted = await planStatus();
+    let reads = 0;
+    nativeInvoke.mockImplementation(async (command: string) => {
+      if (command === 'load_api_config') return savedPlan;
+      if (command === 'chatgpt_plan_models') throw new Error('model lookup failed');
+      if (command === 'chatgpt_plan_status') {
+        reads += 1;
+        if (expired && reads > 1) return { ...granted, connected: false, planEnabled: false, needsSignIn: true };
+        return granted;
+      }
+      throw new Error(command);
+    });
+    render(<SettingsModal isOpen initialPage="api" initialModelConnection="current" onClose={() => {}} />);
+    const editor = within(await screen.findByRole('dialog', { name: /OpenAI.*连接/ }));
+    await waitFor(() => expect(reads).toBe(2));
+    expect(editor.getByLabelText('默认模型')).toHaveValue(savedPlan.model);
+    if (expired) {
+      expect(await editor.findByText('ChatGPT 套餐授权已失效，请重新登录。')).toBeVisible();
+      expect(editor.getByRole('button', { name: 'Continue with ChatGPT' })).toBeEnabled();
+      expect(editor.getByRole('button', { name: '测试连接' })).toBeDisabled();
+    } else {
+      expect(await editor.findByText(/无法读取账号模型列表/)).toBeVisible();
+      expect(editor.queryByRole('button', { name: 'Continue with ChatGPT' })).not.toBeInTheDocument();
+    }
+    expect(nativeInvoke.mock.calls.map(([cmd]) => cmd)).toEqual([
+      'load_api_config', 'chatgpt_plan_status', 'chatgpt_plan_models', 'chatgpt_plan_status',
+    ]);
   });
 
   it('retains an existing connection draft until the user explicitly chooses the saved connection', async () => {
@@ -101,7 +158,7 @@ describe('SettingsModal model save confirmation through native commands', () => 
     } satisfies ApiProviderConfig);
     render(<SettingsModal isOpen initialPage="api" initialModelConnection="current" onClose={() => {}} />);
     const editor = within(await screen.findByRole('dialog', { name: /DeepSeek.*连接/ }));
-    expect(editor.getByLabelText('模型标识')).toHaveValue('deepseek-v4-fast');
+    expect(editor.getByLabelText('默认模型')).toHaveValue('deepseek-v4-fast');
     expect(nativeInvoke.mock.calls.map(([command]) => command)).toEqual(['load_api_config']);
   });
 
@@ -110,20 +167,20 @@ describe('SettingsModal model save confirmation through native commands', () => 
       ? async () => { throw new Error('offline readback unavailable'); }
       : async () => savedPlan;
     const { user } = await openAndEdit();
-    await user.click(screen.getByRole('button', { name: /^保存$/ }));
+    await user.click(screen.getByRole('button', { name: '保存并使用' }));
     await waitFor(() => expect(screen.getByRole('button', { name: '重试保存' })).toBeEnabled());
     expect(screen.queryByRole('button', { name: '已保存' })).not.toBeInTheDocument();
     expect(screen.getByRole('alert')).toHaveTextContent('无法确认模型配置已生效');
-    expect(screen.getByLabelText('模型标识')).toHaveValue('new-plan-model');
+    expect(screen.getByLabelText('默认模型')).toHaveValue('new-plan-model');
   });
 
   it('retains the specific save failure and draft without automatically retrying', async () => {
     save = async () => { throw new Error('configuration is busy; retry after the active task finishes'); };
     const { user } = await openAndEdit();
-    await user.click(screen.getByRole('button', { name: /^保存$/ }));
+    await user.click(screen.getByRole('button', { name: '保存并使用' }));
     await waitFor(() => expect(screen.getByRole('button', { name: '重试保存' })).toBeEnabled());
     expect(screen.getByRole('alert')).toHaveTextContent('模型配置保存未能确认成功：configuration is busy; retry after the active task finishes');
-    expect(screen.getByLabelText('模型标识')).toHaveValue('new-plan-model');
+    expect(screen.getByLabelText('默认模型')).toHaveValue('new-plan-model');
     expect(screen.queryByRole('button', { name: '已保存' })).not.toBeInTheDocument();
     expect(nativeInvoke.mock.calls.filter(([command]) => command === 'save_api_config')).toHaveLength(1);
     expect(loads).toBe(1);
@@ -134,18 +191,18 @@ describe('SettingsModal model save confirmation through native commands', () => 
     save = () => pendingSave.promise;
     const close = vi.fn();
     const { user } = await openAndEdit(close);
-    await user.click(screen.getByRole('button', { name: /^保存$/ }));
+    await user.click(screen.getByRole('button', { name: '保存并使用' }));
     expect(screen.getByRole('button', { name: '保存中…' })).toBeDisabled();
-    await user.clear(screen.getByLabelText('模型标识'));
-    await user.type(screen.getByLabelText('模型标识'), 'newer-plan-model');
+    await user.clear(screen.getByLabelText('默认模型'));
+    await user.type(screen.getByLabelText('默认模型'), 'newer-plan-model');
     expect(screen.getByRole('button', { name: '返回' })).toBeDisabled();
     await user.keyboard('{Escape}');
     expect(screen.getByRole('dialog', { name: /OpenAI.*连接/ })).toBeInTheDocument();
     expect(screen.queryByRole('dialog', { name: '放弃未保存的配置？' })).not.toBeInTheDocument();
     await act(async () => { pendingSave.resolve(undefined); });
     await waitFor(() => expect(loads).toBe(2));
-    expect(screen.getByLabelText('模型标识')).toHaveValue('newer-plan-model');
-    expect(screen.getByRole('button', { name: /^保存$/ })).toBeEnabled();
+    expect(screen.getByLabelText('默认模型')).toHaveValue('newer-plan-model');
+    expect(screen.getByRole('button', { name: '保存并使用' })).toBeEnabled();
     expect(useSettingsStore.getState().activeApiConfig.model).toBe('new-plan-model');
     expect(close).not.toHaveBeenCalled();
   });
@@ -155,7 +212,7 @@ describe('SettingsModal model save confirmation through native commands', () => 
     save = () => new Promise<void>((_resolve, reject) => { rejectSave = reject; });
     const onClose = vi.fn();
     const { user, frame } = await openAndEdit(onClose);
-    await user.click(screen.getByRole('button', { name: /^保存$/ }));
+    await user.click(screen.getByRole('button', { name: '保存并使用' }));
     frame.rerender(<SettingsModal isOpen initialPage="personality" onClose={onClose} />);
     await screen.findByRole('heading', { name: '性格' });
     await act(async () => { rejectSave(new Error('offline model save failed')); });
@@ -177,7 +234,7 @@ describe('SettingsModal model save confirmation through native commands', () => 
     expect(close).not.toHaveBeenCalled();
     expect(screen.getByRole('dialog', { name: '放弃未保存的配置？' })).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '继续编辑' }));
-    expect(screen.getByLabelText('模型标识')).toHaveValue('new-plan-model');
+    expect(screen.getByLabelText('默认模型')).toHaveValue('new-plan-model');
     expect(useSettingsStore.getState().profile.bio).toBe('未保存的性格修改');
     await user.click(document.querySelector('.settings-overlay')!);
     expect(close).not.toHaveBeenCalled();
@@ -235,10 +292,10 @@ describe('SettingsModal model save confirmation through native commands', () => 
 
   it('clears saved confirmation after a subsequent model edit', async () => {
     const { user } = await openAndEdit();
-    await user.click(screen.getByRole('button', { name: /^保存$/ }));
+    await user.click(screen.getByRole('button', { name: '保存并使用' }));
     await screen.findByRole('button', { name: '已保存' });
-    await user.type(screen.getByLabelText('模型标识'), '-next');
+    await user.type(screen.getByLabelText('默认模型'), '-next');
     expect(screen.queryByRole('button', { name: '已保存' })).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /^保存$/ })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '保存并使用' })).toBeEnabled();
   });
 });

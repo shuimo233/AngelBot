@@ -3,6 +3,8 @@
 //! The user-facing Angel runner owns this surface. Delegated workers receive
 //! their own capability-limited registry and must never call this module.
 
+mod time_window;
+
 use crate::agent::ToolRegistry;
 use crate::AppState;
 use chrono::Utc;
@@ -21,7 +23,7 @@ pub(crate) struct ForegroundToolSurface<'a> {
 }
 
 /// Conservative pre-build estimate used by context-budget admission.
-pub(crate) const ESTIMATED_TOOL_COUNT: usize = 25;
+pub(crate) const ESTIMATED_TOOL_COUNT: usize = 26;
 
 /// One Main-Agent registry and the opaque MCP definition revisions that were
 /// visible when it was built. The catalog exists only long enough to bind a
@@ -61,6 +63,7 @@ impl<'a> ForegroundToolSurface<'a> {
     /// Delegated workers must use a separate registry and capability policy.
     pub(crate) fn install(&self, registry: &mut ToolRegistry) {
         crate::agent::handlers::register_common_builtin_handlers(registry);
+        time_window::register(registry);
         crate::agent::handlers::register_extension_handlers(registry, self.state.db.clone());
         // These handlers only echo model-supplied text. Main already reasons
         // and extracts entities natively; neither is a host action or evidence.
@@ -252,7 +255,11 @@ impl<'a> ForegroundToolSurface<'a> {
             workspace_files_available,
         );
         if let Some(root) = file_root.as_ref() {
-            crate::agent::handlers::register_workspace_file_handlers(&mut registry);
+            crate::agent::handlers::register_session_file_handlers(
+                &mut registry,
+                self.state.db.clone(),
+                session_id.clone(),
+            );
             let workspace_kind: Option<String> = {
                 let conn = self.state.db.lock().map_err(|error| error.to_string())?;
                 conn.query_row(
@@ -575,6 +582,84 @@ mod tests {
     }
 
     #[test]
+    fn weekly_report_preserves_local_changes_across_broad_replacements() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = state_with_pending_network_confirmation(directory.path());
+        let conn = Connection::open(directory.path().join("data.db")).unwrap();
+        crate::db::migrate(&conn).unwrap();
+        let original = json!({"path":"周报.md","content":"# 周报\n联调中\n\n- 压测\n"});
+        conn.execute(
+            "INSERT INTO agent_steps(id, session_id, tool_name, tool_input, success, seq, created_at)
+             VALUES ('first', 'personal-main', 'write_file', ?1, 1, 1, '2026-12-14')",
+            [original.to_string()],
+        ).unwrap();
+        state.db = Arc::new(Mutex::new(conn));
+        let tools = ForegroundToolSurface::new(&state, None)
+            .build_for_session_with_mcp_revisions("personal-main".into())
+            .unwrap()
+            .registry;
+        let root = crate::commands::file::resolve_work_dir(&state, Some("personal-main")).unwrap();
+        let file = root.join("周报.md");
+        let manual = "# 周报\r\n联调中\r\n\r\n- 北馆压测\r\n> 手写备注\r\n";
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&file, manual).unwrap();
+        let apply = |name: &str, args| {
+            tools
+                .execute(&ToolCall::new(name.into(), args), "test", &root)
+                .result
+        };
+        let edit = |old: &str, new: &str| {
+            apply(
+                "edit_file",
+                json!({"path":"./周报.md","old_string":old,"new_string":new}),
+            )
+        };
+        let rejected = edit(
+            "联调中\n\n- 北馆压测\n> 手写备注\n",
+            "已通过\n\n- 北馆压测\n- 无障碍\n",
+        );
+        assert!(
+            !rejected.success && rejected.content.contains("手改"),
+            "{rejected:?}"
+        );
+        assert!(!apply("write_file", original.clone()).success);
+        let mut absolute = original.clone();
+        absolute["path"] = json!(crate::commands::file::display_work_dir(
+            &file.canonicalize().unwrap()
+        ));
+        let blocked = apply("write_file", absolute.clone());
+        assert!(!blocked.success);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), manual);
+        let mut corrected = absolute.clone();
+        corrected["content"] = json!(manual.replace("联调中", "已通过"));
+        assert!(apply("write_file", corrected.clone()).success);
+        let repaired = |retry: &serde_json::Value| {
+            crate::agent::operation_repair_matches(
+                "write_file",
+                "test",
+                &absolute,
+                &blocked.content,
+                "write_file",
+                retry,
+            )
+        };
+        assert!(repaired(&corrected));
+        corrected["path"] = json!("别的.md");
+        assert!(!repaired(&corrected));
+        std::fs::write(&file, manual).unwrap();
+        assert!(edit("联调中", "已通过").success);
+        assert!(edit("- 北馆压测", "- 北馆压测\n- 无障碍").success);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "# 周报\r\n已通过\r\n\r\n- 北馆压测\r\n- 无障碍\r\n> 手写备注\r\n"
+        );
+        // A targeted edit can still intentionally correct one user-authored line.
+        assert!(edit("手写备注", "修订备注").success);
+        std::fs::write(&file, original["content"].as_str().unwrap()).unwrap();
+        assert!(edit("联调中\n\n- 压测", "通过\n\n- 交付").success);
+    }
+
+    #[test]
     fn personal_results_use_normal_files_without_project_commands_or_delegation_root() {
         let directory = tempfile::tempdir().unwrap();
         let mut state = state_with_pending_network_confirmation(directory.path());
@@ -768,22 +853,8 @@ mod tests {
         )
         .unwrap();
         AppState {
-            db: Arc::new(Mutex::new(conn)),
-            runtime_health: crate::runtime_health::RuntimeHealthState::default(),
-            delegation_pump: None,
-            delegation_available: false,
-            delegated_model_factory:
-                crate::agent::delegated_model_host::DeferredKeychainDelegatedModelHostFactory::new(),
-            foreground_automation_pump: Default::default(),
-            mcp_manager: Arc::new(crate::mcp_client::McpProcessManager::new()),
-            file_watcher: crate::file_watcher::FileWatcherManager::new(),
-            cached_settings: crate::settings_cache::new_cache(),
-            steering: crate::commands::steering::SteeringState::new(),
-            skills: crate::commands::skill::SkillState::new(),
-            event_emitter: None,
             dev_event_store: None,
-            desktop_adapter: crate::desktop_control::create_mock_adapter(),
-            desktop_action_previews: Default::default(),
+            ..crate::tests::test_app_state_with_connection(conn)
         }
     }
 
@@ -850,6 +921,7 @@ mod tests {
             "remember_fact",
             "create_goal",
             "verify_result",
+            "calculate_time_window",
             "inspect_desktop_capabilities",
             "create_automation",
             "schedule_reminder",

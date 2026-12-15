@@ -91,16 +91,15 @@ fn parse_plan_models(value: serde_json::Value) -> Result<Vec<AvailableModel>, St
 pub async fn chatgpt_plan_models(app: tauri::AppHandle) -> Result<Vec<AvailableModel>, String> {
     let status = chatgpt_auth::status(&app)?;
     if !status.plan_enabled {
-        return Err("ChatGPT plan access needs authorization".into());
+        return Err("请在「模型与 API」中重新授权 ChatGPT 套餐。".into());
     }
     let source = chatgpt_auth::credential_source(
         &app,
         status.credential_ref.as_deref().unwrap_or_default(),
     )?;
-    let token = source
-        .bearer_token()
-        .await
-        .map_err(|error| crate::llm::auth::credential_notice(error).diagnostic)?;
+    let token = source.bearer_token().await.map_err(|error| {
+        crate::llm::auth::credential_notice(error, ModelAuthMode::ChatgptPlan).diagnostic
+    })?;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())

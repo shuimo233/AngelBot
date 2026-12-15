@@ -76,6 +76,8 @@ export interface MemoryInput {
 
 export interface UpdateMemoryRequest {
   id: string;
+  /** The scope captured when editing began. Required for a scope change. */
+  expectedScope?: string;
   scope: string;
   category: string;
   content: string;
@@ -409,6 +411,22 @@ export interface LearnedPreference {
   /** Unix seconds of the verified user message, when its original quote is available. */
   sourceCreatedAt?: number;
 }
+
+export interface LibraryRule {
+  id: string;
+  content: string;
+  original: string;
+  enabled: boolean;
+  source: string;
+  conversation: string | null;
+  sourceTime: number;
+}
+
+export const getLibraryRules = () => invoke<LibraryRule[]>('get_library_rules');
+export const saveLibraryRule = (content: string, id?: string) =>
+  invoke<void>('save_library_rule', { input: { id, content } });
+export const setLibraryRuleEnabled = (id: string, enabled: boolean) =>
+  invoke<void>('set_library_rule_enabled', { id, enabled });
 
 export async function getLearnedPreferences(query = ''): Promise<LearnedPreference[]> {
   return invoke<LearnedPreference[]>('get_learned_preferences', { query: query.trim() });

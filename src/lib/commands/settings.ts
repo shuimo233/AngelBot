@@ -38,6 +38,7 @@ export interface NotificationSettings {
   chat_reply: boolean;
   reminder: boolean;
   task_complete: boolean;
+  task_issues_only?: boolean;
   file_change: boolean;
   system: boolean;
 }
@@ -53,6 +54,13 @@ export async function setAgentExecutionPermission(
 ): Promise<AgentExecutionPermission> {
   return invoke<AgentExecutionPermission>('set_agent_execution_permission', { permission, permanent: true });
 }
+
+// null inherits the global preference. An IPC failure must never imply inheritance.
+export const getSessionExecutionPermission = (sessionId: string) =>
+  invoke<AgentExecutionPermission | null>('get_session_execution_permission', { sessionId });
+
+export const setSessionExecutionPermission = (sessionId: string, permission: AgentExecutionPermission | null) =>
+  invoke<AgentExecutionPermission | null>('set_session_execution_permission', { sessionId, permission });
 
 export async function getScheduledTasks(): Promise<ScheduledTask[]> {
   return invoke<ScheduledTask[]>('get_scheduled_tasks');

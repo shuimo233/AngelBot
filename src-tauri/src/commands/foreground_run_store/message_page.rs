@@ -39,6 +39,8 @@ pub(crate) struct MessagePage {
     has_older: bool,
     has_newer: bool,
     reset: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auto_continue_message_id: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -134,6 +136,17 @@ fn project_page(conn: &Connection, request: &MessagePageRequest) -> Result<Messa
     hydrate_task_runs_from_db(conn, &mut page.messages)?;
     hydrate_older_goal(conn, session_id, &mut page.messages)?;
     hydrate_task_facts_from_db(conn, &mut page.messages)?;
+    if matches!(cursor, Cursor::Latest)
+        && page
+            .messages
+            .last()
+            .and_then(|m| m.task_run.as_ref())
+            .is_some_and(|r| r.status == "needs_attention" && r.resumable)
+    {
+        page.auto_continue_message_id = super::restart::candidate(conn, session_id)
+            .map_err(|e| e.to_string())?
+            .map(|(id, _)| id);
+    }
     Ok(page)
 }
 
@@ -226,6 +239,7 @@ fn message_page(has_older: bool, has_newer: bool, reset: bool) -> MessagePage {
         has_older,
         has_newer,
         reset,
+        auto_continue_message_id: None,
     }
 }
 

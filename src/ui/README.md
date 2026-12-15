@@ -21,7 +21,11 @@ Keep the existing one-modal-at-a-time convention. This layer deliberately does n
 
 ## Visual language
 
-Warm off-white canvas, amber actions and quiet neutral surfaces; dark mode uses charcoal rather than tinted glass. Windows local fonts only, no emoji or external font requests. Use the 4/8 spacing scale, 400/500/600 weights and caption/body/reading/title sizes. Control/panel/dialog radii are 6/10/12 px; do not add wildcard class-name reskins.
+Use neutral reading surfaces and low-saturation blue-grey for actions, focus, selection and links. Reserve gold for brand details. Keep character artwork in navigation, welcome and library surfaces. Identify speakers in ordinary conversation through text and alignment. Use local fonts and the 4/8px spacing grid.
+
+Light falls from above. Primary buttons have the clearest lower edge; secondary controls have less relief. Inputs can read slightly recessed. Dialogs have higher elevation. Use shared motion and elevation tokens in primitives. Keep navigation labels and streaming text stationary. Hover, press and focus must stay legible with reduced motion.
+
+Settings, Library and Automation opt into the r12 prototype's tactile controls with `<TactileControls.Provider value>`. The same `Button`, `RadioChoices` and `Switch` components then draw independent key faces, inset tracks and square thumbs. The setting follows React portals. Ghost controls, icons, navigation and regular chat retain their lighter treatment. Keep the native target fixed and move only the face. Tune the shared `--ui-key-*` tokens in `tokens.css` and the control states in `tactile.css`. Use the gallery’s form examples for preview, then check pointer, keyboard and reduced motion on the actual page, including dialogs rendered through portals.
 
 Use proximity, heading hierarchy and small surface differences to group content. `.ui-surface` and notices have no decorative outline; ordinary buttons use a quiet fill instead of an outlined box. Do not give every section, navigation item or list row a divider. Keep visible input boundaries, error cues, selected-state markers and keyboard focus; tables/tree connectors and genuinely separate embedded content can retain necessary lines. Dialogs use the overlay and one restrained elevation treatment, not nested outlined cards. Examples and settings labels should describe their function directly, without promotional slogans.
 
@@ -35,14 +39,6 @@ Run `npm run dev`, then open **http://127.0.0.1:5173/ui.html**. The standalone g
 
 Use `python scripts/verify.py quick` while editing and `full` before handoff. Library tests cover native behavior, field descriptions, focus and dialog portals; token tests check light/dark text contrast. These tests do not replace visual checks at desktop/narrow widths or real desktop IPC acceptance.
 
-### Integration evidence · 2026-10-01
+### Maintaining shared controls
 
-- `quick` and offline `full` passed: frontend 314 passed / 6 skipped; Rust 934 passed / 1 opt-in ignored. Production build, release preflight and diff checks passed. No live model credentials or user runtime data were used by the full run.
-- Browser visual checks covered the gallery in light/dark, its confirmation portal and safe initial focus, plus the actual conversation/settings surfaces and the 900 px narrow shell. The browser-only app preview intentionally has no desktop IPC backend; this is not a fresh real-model or native desktop-operation acceptance run.
-- Shared foundations and settings controls are integrated; the existing right workbench remains. The gallery is a reference composition, not a claim that every application page has been individually redesigned. Removed historical token sets, generic button implementations and wildcard radius reskins rather than adding another theme overlay.
-
-### Low-border refinement · later on 2026-10-01
-
-- Removed decorative outlines and repeated dividers from the shared surfaces, navigation, chat suggestions, settings groups and component gallery; meaningful input/error/focus boundaries remain. Gallery labels now describe functions directly. Windows single-line native selects are aligned with text inputs without changing multi-select sizing.
-- Final canonical `frontend` passed: 327 tests passed / 6 skipped and production build passed. Browser checks covered light/dark gallery, actual chat/API-settings surfaces and the visible 2 px keyboard focus indicator. The desktop IPC backend is not attached to this browser-only preview.
-- This round's `full` did not pass: the computer-operation test `commands::desktop::tests::changing_executable_cannot_carry_fill_authority` failed at `src-tauri/src/commands/desktop.rs:548` (expected error wording). That Rust module is outside this UI change; its work-in-progress edits were preserved, not weakened or reverted. Rust compilation passed on the subsequent check. The earlier successful full run above is historical evidence, not a claim that the current whole worktree passes.
+Use a production primitive whenever its semantics match. Keep page composition and layout local. Introduce a shared component when callers need the same behavior or an accessibility contract warrants a single implementation. Add its real API to the gallery and check the corresponding desktop page in both themes. The gallery imports the production Markdown renderer and reading stylesheet. Sample actions affect only preview state.

@@ -41,24 +41,31 @@ output/
 tmp/
 .docker/
 .superpowers/
-# Keep canonical docs, selected research, and one frozen evidence archive.
+# Keep current documentation, selected research, and dated evidence archives.
 # Other local historical design material stays ignored, not an active plan.
 docs/*
 !docs/README.md
+!docs/usage.md
 !docs/current-roadmap.md
 !docs/design-philosophy.md
 !docs/desktop-beta-checklist.md
+!docs/desktop-trial-windows.md
 !docs/images/
 docs/images/*
-!docs/images/preview-0.2.0-appearance.jpg
-!docs/images/preview-0.2.0-conversation.jpg
-!docs/images/preview-0.2.0-projects.jpg
+!docs/images/appearance.png
+!docs/images/conversation.png
+!docs/images/project-workbench.png
+!docs/images/conversation-dark.png
+!docs/images/project-workbench-dark.png
 !docs/architecture-decisions.md
 !docs/delegated-agent-framework-spec.md
 !docs/delegated-network-capability-spec.md
 !docs/archive/
 docs/archive/*
 !docs/archive/implementation-evidence-2026-10-17.md
+!docs/archive/roadmap-product-evidence.md
+!docs/archive/roadmap-module-evidence.md
+!docs/archive/roadmap-prior-queues.md
 !docs/research/
 docs/research/*
 !docs/research/connected-services-windows.md

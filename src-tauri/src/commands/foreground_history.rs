@@ -21,6 +21,11 @@ use uuid::Uuid;
 
 const PRIVATE_TRANSCRIPT_KEY: &str = "privateProtocolTranscript";
 
+#[cfg(test)]
+mod transcript_tests;
+#[cfg(test)]
+pub(super) use transcript_tests::private_protocol_edit_fixture;
+
 mod working_view;
 pub(crate) use working_view::{main_plan_history_from_window, main_working_history_from_window};
 #[cfg(test)]
@@ -231,12 +236,19 @@ impl CheckpointHistory {
     ) -> Result<Option<Self>, String> {
         let window = ConversationWindow::load(conn, session, before)?;
         let ids = serde_json::to_string(&window.ids).map_err(|e| e.to_string())?;
-        let (managed,unsettled): (bool,bool) = conn.query_row(
-            "SELECT count(*)>0,COALESCE(max(t.status!='completed' OR t.confirmation_state='pending'),0) FROM task_runs t JOIN json_each(?2) s ON s.value=t.message_id
-             JOIN messages m ON m.id=t.message_id AND m.session_id=t.session_id
-             WHERE t.session_id=?1 AND m.created_at<?3",
-            params![session,ids,before],|r|Ok((r.get(0)?,r.get(1)?)),
-        ).map_err(|e|e.to_string())?;
+        // Legacy chats can have no runs. Otherwise probe by window message ID.
+        let (managed, unsettled): (bool, bool) = conn
+            .query_row(
+                "SELECT count(*) > 0, coalesce(max(t.status != 'completed' OR t.confirmation_state = 'pending'), 0)
+                 FROM (SELECT 1 FROM task_runs WHERE session_id = ?1 LIMIT 1) AS has_runs
+                 CROSS JOIN json_each(?2) s
+                 CROSS JOIN task_runs t ON t.message_id = s.value
+                 CROSS JOIN messages m ON m.id = t.message_id AND m.session_id = t.session_id
+                 WHERE t.session_id = ?1 AND m.created_at < ?3",
+                params![session, ids, before],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|e| e.to_string())?;
         if unsettled && !allow_working {
             return Ok(None);
         }
@@ -318,14 +330,31 @@ impl ConversationWindow {
     pub(crate) fn load(conn: &Connection, session: &str, before: i64) -> Result<Self, String> {
         let branch = conversation_branch(conn, session, None)?;
         let ids: Vec<String> = branch.anchors.into_iter().map(|a| a.id).collect();
+        let has_anchor: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM context_summaries
+                 WHERE session_id = ?1 AND anchor_message_id IS NOT NULL)",
+                [session],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !has_anchor {
+            return Ok(Self { ids, summary: None });
+        }
         let encoded = serde_json::to_string(&ids).map_err(|e| e.to_string())?;
-        let selected:Option<(usize,String)>=conn.query_row(
-            "SELECT CAST(s.key AS INTEGER),c.summary FROM context_summaries c
-             JOIN json_each(?2) s ON s.value=c.anchor_message_id
-             JOIN messages m ON m.id=c.anchor_message_id AND m.session_id=c.session_id
-             WHERE c.session_id=?1 AND m.created_at<?3 ORDER BY CAST(s.key AS INTEGER) DESC,c.compressed_at DESC,c.rowid DESC LIMIT 1",
-            params![session,encoded,before],|r|Ok((r.get(0)?,r.get(1)?)),
-        ).optional().map_err(|e|e.to_string())?;
+        let selected: Option<(usize, String)> = conn
+            .query_row(
+                "SELECT CAST(s.key AS INTEGER), c.summary
+                 FROM json_each(?2) s
+                 CROSS JOIN context_summaries c ON c.session_id = ?1 AND c.anchor_message_id = s.value
+                 CROSS JOIN messages m ON m.id = c.anchor_message_id AND m.session_id = c.session_id
+                 WHERE m.created_at < ?3
+                 ORDER BY CAST(s.key AS INTEGER) DESC, c.compressed_at DESC, c.rowid DESC LIMIT 1",
+                params![session, encoded, before],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
         let (start, summary) = selected
             .map(|(position, text)| (position + 1, Some(text)))
             .unwrap_or((0, None));
@@ -1376,6 +1405,7 @@ mod tests {
                 text_attachments: vec![],
                 created_at: 2,
                 parent_id: None,
+                cited_knowledge_ids: vec![],
                 is_deleted: None,
                 tool_calls: Some(calls),
                 tool_results: Some(results),
@@ -1432,6 +1462,7 @@ mod tests {
             content: "Inspect the target first".into(),
             created_at: 2,
             parent_id: None,
+            cited_knowledge_ids: vec![],
             is_deleted: None,
             task_run: None,
             task_facts: None,

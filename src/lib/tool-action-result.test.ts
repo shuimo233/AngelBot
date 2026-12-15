@@ -16,6 +16,14 @@ describe('tool action result semantics', () => {
       success: true, output: '{"status":"verified"}',
     })).toBeNull();
   });
+  it('shows the exit code and the final error line from a failed project command', () => {
+    const output = 'Error: ' + JSON.stringify({ code: 'COMMAND_FAILED', exit_code: 7,
+      stdout: 'intermediate data', stderr: 'preliminary diagnostics\n缺少必填金额\n' });
+    expect(toolActionReceipt('run_project_command', { success: false, output })).toEqual({
+      status: 'failed', label: '命令未成功', explanation: '退出码 7 · 缺少必填金额',
+    });
+    expect(toolActionReceipt('run_project_command', { success: false, output, confirmationStatus: 'rejected' })).toBeNull();
+  });
   it('keeps dispatch separate from verified completion', () => {
     expect(toolActionReceipt('open_trusted_app', {
       success: true,

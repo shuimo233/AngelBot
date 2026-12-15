@@ -1,18 +1,21 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
+import { useProposalEdits } from './pages/MemorySettings';
 import { SettingsRouter } from './SettingsRouter';
 import type { SettingsPage } from './types';
+import { useNavigationStore, type LibraryDestination } from '$stores/navigation';
 import { hasUnsavedApiConfig, useSettingsStore } from '$stores/settings';
 import { useDialogFocus } from '$lib/useDialogFocus';
-import { InlineNotice } from '../../ui';
+import { Button, InlineNotice, TactileControls } from '../../ui';
 
 interface SettingsModalProps {
   isOpen: boolean;
   initialPage?: SettingsPage;
+  onPageChange?: (page: SettingsPage) => void;
   initialModelConnection?: 'current';
   onClose: () => void;
 }
 
-export function SettingsModal({ isOpen, initialPage = 'personality', initialModelConnection, onClose }: SettingsModalProps) {
+export function SettingsModal({ isOpen, initialPage = 'notifications', initialModelConnection, onPageChange, onClose }: SettingsModalProps) {
   const [activePage, setActivePage] = useState<SettingsPage>(initialPage);
   const [openCurrentConnection, setOpenCurrentConnection] = useState(false);
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
@@ -34,12 +37,28 @@ export function SettingsModal({ isOpen, initialPage = 'personality', initialMode
   activePageRef.current = activePage;
   const openGeneration = useRef(0);
   const profileChanged = profile !== activeProfile && JSON.stringify(profile) !== JSON.stringify(activeProfile);
-  const unsaved = profileChanged || hasUnsavedApiConfig(apiConfig, activeApiConfig);
+  const proposalEdits = useProposalEdits();
+  const [drafts, setDrafts] = proposalEdits;
+  const proposalChanged = Object.keys(drafts).length > 0;
+  const configChanged = profileChanged || hasUnsavedApiConfig(apiConfig, activeApiConfig);
+  const unsaved = proposalChanged || configChanged;
+  function navigate(page: SettingsPage) {
+    setActivePage(page);
+    onPageChange?.(page);
+  }
   const requiresExplicitSave = activePage === 'personality' || activePage === 'api';
-  const requestClose = useCallback(() => {
+  const pendingLibrary = useRef<LibraryDestination | null>(null);
+  const finishClose = useCallback(() => {
+    const destination = pendingLibrary.current;
+    pendingLibrary.current = null;
+    onClose();
+    if (destination) useNavigationStore.getState().openLibrary(destination);
+  }, [onClose]);
+  const requestClose = useCallback((destination?: LibraryDestination) => {
+    pendingLibrary.current = destination ?? null;
     if (saveState === 'saving' || saveState === 'error' || unsaved) setCloseRequested(true);
-    else onClose();
-  }, [saveState, unsaved, onClose]);
+    else finishClose();
+  }, [saveState, unsaved, finishClose]);
   const dialogRef = useDialogFocus<HTMLDivElement>({
     isOpen,
     onClose: requestClose,
@@ -48,6 +67,7 @@ export function SettingsModal({ isOpen, initialPage = 'personality', initialMode
 
   useEffect(() => {
     if (isOpen) {
+      pendingLibrary.current = null;
       const generation = ++openGeneration.current;
       setCloseRequested(false);
       setSaveState('idle');
@@ -74,9 +94,9 @@ export function SettingsModal({ isOpen, initialPage = 'personality', initialMode
   useEffect(() => {
     if (isOpen && closeRequested && !unsaved && saveState !== 'saving' && saveState !== 'error') {
       setCloseRequested(false);
-      onClose();
+      finishClose();
     }
-  }, [isOpen, closeRequested, unsaved, saveState, onClose]);
+  }, [isOpen, closeRequested, unsaved, saveState, finishClose]);
 
   useEffect(() => {
     setSaveState((state) => state === 'saving' ? state : 'idle');
@@ -127,62 +147,72 @@ export function SettingsModal({ isOpen, initialPage = 'personality', initialMode
     : '';
 
   const saveAction = requiresExplicitSave && (
-    <button
+    <Button variant="primary"
       className={`settings-save-btn ${saveState === 'saved' ? 'success' : ''}`}
       onClick={() => { void handleSave(); }}
-      aria-busy={saveState === 'saving'}
-      disabled={saveState === 'saving' || (activePage === 'personality' && !profileChanged && saveState !== 'error')}
+      busy={saveState === 'saving'}
+      disabled={activePage === 'personality' && !profileChanged && saveState !== 'error'}
     >
-      {saveState === 'saved' ? '已保存' : saveState === 'saving' ? '保存中…' : saveState === 'error' ? '重试保存' : '保存'}
-    </button>
+      {saveState === 'saved' ? '已保存' : saveState === 'saving' ? '保存中…' : saveState === 'error' ? '重试保存' : activePage === 'api' ? '保存并使用' : '保存'}
+    </Button>
   );
 
   return (
-    <div className="settings-overlay" onClick={requestClose}>
-      <div
-        ref={dialogRef}
-        className="settings-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="settings-dialog-title"
-        aria-describedby={saveHint && activePage !== 'api' ? 'settings-save-hint' : undefined}
-        tabIndex={-1}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="settings-header">
-          <button className="settings-close-btn" onClick={requestClose} aria-label="关闭">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <line x1="18" y1="6" x2="6" y2="18" />
-              <line x1="6" y1="6" x2="18" y2="18" />
-            </svg>
-          </button>
-          <h2 id="settings-dialog-title" className="settings-header-title">设置</h2>
-          {saveHint && activePage !== 'api' && <InlineNotice id="settings-save-hint" className="settings-save-error" tone="danger">{saveHint}</InlineNotice>}
-          {activePage !== 'api' && saveAction}
-        </div>
-        {closeRequested && <div className="settings-leave-prompt" role="alert">
-          <p>{saveState === 'saving'
-            ? '正在保存，完成后将核对是否可以关闭。关闭设置不会取消已提交的保存。'
-            : saveState === 'error'
-              ? '本次保存未能确认成功。请先核对配置；关闭不会自动重试保存。'
-              : '还有未保存的模型或性格修改。'}</p>
-          <div>
-            <button type="button" onClick={() => setCloseRequested(false)}>继续编辑</button>
-            <button type="button" disabled={saveState === 'saving'} onClick={() => {
-              setCloseRequested(false);
-              loadProfile();
-              discardApiConfigDraft();
-              onClose();
-            }}>放弃未保存修改并关闭</button>
+    <TactileControls.Provider value>
+      <div className="settings-overlay" onClick={() => requestClose()}>
+        <div
+          ref={dialogRef}
+          className="settings-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="settings-dialog-title"
+          aria-describedby={saveHint && activePage !== 'api' ? 'settings-save-hint' : undefined}
+          tabIndex={-1}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="settings-header">
+            <button className="settings-close-btn" onClick={() => requestClose()} aria-label="关闭">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
+            </button>
+            <h2 id="settings-dialog-title" className="settings-header-title">设置</h2>
+            {saveHint && activePage !== 'api' && <InlineNotice id="settings-save-hint" className="settings-save-error" tone="danger">{saveHint}</InlineNotice>}
+            {activePage !== 'api' && saveAction}
           </div>
-        </div>}
-        <SettingsRouter activePage={activePage} onNavigate={setActivePage} apiSaveAction={activePage === 'api' ? saveAction : null}
-          apiSaveError={saveHint} apiSaving={saveState === 'saving'} openCurrentConnection={openCurrentConnection}
-          onCurrentConnectionHandled={() => setOpenCurrentConnection(false)} onApiEditorClosed={() => {
-            setSaveState('idle');
-            setSaveError('');
-          }} />
+          {closeRequested && <div className="settings-leave-prompt" role="alert">
+            <p>{saveState === 'saving'
+              ? '正在保存，完成后将核对是否可以关闭。关闭设置不会取消已提交的保存。'
+              : saveState === 'error'
+                ? '本次保存未能确认成功。请先核对配置；关闭不会自动重试保存。'
+                : proposalChanged
+                  ? configChanged ? '记忆建议和其他设置还有未保存的修改。' : '记忆建议有修改，尚未加入长期记忆。'
+                  : '还有未保存的模型或性格修改。'}</p>
+            <div>
+              <Button size="small" onClick={() => {
+                pendingLibrary.current = null;
+                setCloseRequested(false);
+                if (proposalChanged) navigate('memory');
+                else if (!requiresExplicitSave && unsaved) navigate(profileChanged ? 'personality' : 'api');
+              }}>继续编辑</Button>
+              <Button size="small" variant="danger" disabled={saveState === 'saving'} onClick={() => {
+                setCloseRequested(false);
+                setDrafts({});
+                loadProfile();
+                discardApiConfigDraft();
+                finishClose();
+              }}>放弃未保存修改并关闭</Button>
+            </div>
+          </div>}
+          <SettingsRouter onOpenLibrary={requestClose} proposalEdits={proposalEdits} activePage={activePage} onNavigate={navigate} apiSaveAction={activePage === 'api' ? saveAction : null}
+            apiSaveError={saveHint} apiSaving={saveState === 'saving'} openCurrentConnection={openCurrentConnection}
+            onCurrentConnectionHandled={() => setOpenCurrentConnection(false)} onApiEditorClosed={() => {
+              setSaveState('idle');
+              setSaveError('');
+            }} />
+        </div>
       </div>
-    </div>
+    </TactileControls.Provider>
   );
 }

@@ -8,6 +8,10 @@ use serde::Serialize;
 use tauri_plugin_dialog::DialogExt;
 
 const MAX_REPLY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
+const FILE_TOO_LARGE: &str = "文件超过 16 MiB，请通过文件管理器复制。";
+const MAX_PNG_EDGE: u32 = 8192;
+const MAX_PNG_PIXELS: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Serialize, PartialEq)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -131,13 +135,83 @@ pub(crate) fn session_file_snapshot(
         return Err("只能另存文件，不能另存目录。".to_owned());
     }
     let mut bytes = Vec::new();
-    file.take(16 * 1024 * 1024 + 1)
+    file.take(MAX_FILE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;
-    if bytes.len() > 16 * 1024 * 1024 {
-        return Err("文件超过 16 MiB，请通过文件管理器复制。".to_owned());
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(FILE_TOO_LARGE.to_owned());
     }
     Ok((name, bytes))
+}
+
+/// Display-only snapshot from a user-selected workspace entry.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPng {
+    data_url: String,
+    width: u32,
+    height: u32,
+}
+
+fn visible_png_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.') && part.trim() == part)
+        && !path.chars().any(|c| {
+            c.is_control()
+                || matches!(c, ':' | '\\' | '\u{061c}' | '\u{200b}'..='\u{200f}' |
+                    '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+        })
+}
+
+pub(crate) fn read_session_png_impl(
+    state: &crate::AppState,
+    session_id: &str,
+    path: &str,
+) -> Result<SessionPng, String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    if !visible_png_path(path) {
+        return Err("仅支持当前工作区中可见的 PNG 相对路径。".into());
+    }
+    let (name, bytes) = session_file_snapshot(state, session_id, path).map_err(|error| {
+        if error == FILE_TOO_LARGE {
+            "图片超过 16 MiB，无法预览。"
+        } else {
+            // File errors may include the absolute workspace path.
+            "无法读取当前会话的图片，请检查文件是否存在及工作区访问权限。"
+        }
+    })?;
+    if !visible_png_path(&name) {
+        return Err("该路径指向的文件不支持 PNG 预览。".into());
+    }
+    let (width, height) =
+        crate::bounded_png::validate(&bytes, MAX_FILE_BYTES, MAX_PNG_EDGE, MAX_PNG_PIXELS)
+            .map_err(|_| "请使用有效的静态 PNG，单边不超过 8192 像素，总像素不超过 16777216。")?;
+    let mut data_url = String::from("data:image/png;base64,");
+    STANDARD.encode_string(&bytes, &mut data_url);
+    Ok(SessionPng {
+        data_url,
+        width,
+        height,
+    })
+}
+
+#[tauri::command]
+pub async fn read_session_png(
+    app: tauri::AppHandle,
+    session_id: String,
+    path: String,
+) -> Result<SessionPng, String> {
+    use tauri::Manager;
+    tauri::async_runtime::spawn_blocking(move || {
+        read_session_png_impl(&app.state::<crate::AppState>(), &session_id, &path)
+    })
+    .await
+    .map_err(|_| "图片预览暂不可用。".to_owned())?
 }
 
 #[tauri::command]
@@ -215,6 +289,95 @@ pub async fn save_message_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_png_preview_is_bounded_and_stays_in_the_selected_root() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use std::fs;
+
+        fn image(width: u32) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut bytes, width, 1);
+            encoder.set_color(png::ColorType::Grayscale);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&vec![42; width as usize])
+                .unwrap();
+            bytes
+        }
+
+        let state = crate::tests::test_app_state();
+        let temp = tempfile::tempdir().unwrap();
+        let selected = temp.path().join("personal");
+        let other = temp.path().join("outside");
+        fs::create_dir_all(selected.join("图表")).unwrap();
+        fs::create_dir(&other).unwrap();
+        let bytes = image(2);
+        let path = "图表/结果.PNG";
+        fs::write(selected.join(path), &bytes).unwrap();
+        fs::write(other.join("other.png"), &bytes).unwrap();
+        fs::write(selected.join("fake.png"), b"<svg></svg>").unwrap();
+        fs::write(selected.join("wrong.bin"), &bytes).unwrap();
+        fs::write(selected.join("wide.png"), image(MAX_PNG_EDGE + 1)).unwrap();
+        fs::File::create(selected.join("large.png"))
+            .unwrap()
+            .set_len(MAX_FILE_BYTES as u64 + 1)
+            .unwrap();
+        crate::tests::create_test_directory_link(&selected.join("redirect"), &other);
+        {
+            let conn = state.db.lock().unwrap();
+            crate::db::migrate(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO sessions(id,title,created_at,updated_at,work_dir)
+                 VALUES('selected','',1,1,?1),('other','',1,1,?2)",
+                params![selected.to_str().unwrap(), other.to_str().unwrap()],
+            )
+            .unwrap();
+        }
+        let read = |session: &str, path: &str| read_session_png_impl(&state, session, path);
+        let preview = read("selected", path).unwrap();
+        assert_eq!((preview.width, preview.height), (2, 1));
+        assert_eq!(
+            preview.data_url,
+            format!("data:image/png;base64,{}", STANDARD.encode(bytes))
+        );
+        #[cfg(debug_assertions)]
+        {
+            let result = crate::handle_dev_command(
+                "read_session_png",
+                &serde_json::json!({
+                    "sessionId": "selected", "path": path
+                }),
+                &state,
+            );
+            assert_eq!(result["ok"], true);
+            assert_eq!(result["data"]["dataUrl"], preview.data_url);
+        }
+        for bad in ["fake.png", "wrong.bin", "wide.png", "redirect/other.png"] {
+            assert!(read("selected", bad).is_err(), "{bad}");
+        }
+        let absolute = selected.join(path);
+        for bad in [
+            "../outside/other.png",
+            ".hidden/secret.png",
+            "https://example.invalid/p.png",
+            "图表/../图表/结果.PNG",
+            "图表/结\u{202e}果.png",
+            absolute.to_str().unwrap(),
+        ] {
+            assert!(!visible_png_path(bad), "{bad}");
+            assert!(read("selected", bad).is_err(), "{bad}");
+        }
+        assert!(read("missing", path).is_err());
+        let missing = read("other", path).err().unwrap();
+        assert!(!missing.contains(temp.path().to_str().unwrap()));
+        assert!(read("selected", "large.png")
+            .err()
+            .unwrap()
+            .contains("16 MiB"));
+    }
 
     #[test]
     fn only_visible_bounded_assistant_text_can_be_selected() {

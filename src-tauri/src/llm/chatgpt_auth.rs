@@ -117,16 +117,22 @@ impl Record {
         let tokens = available.and_then(|registration| registration.tokens.as_ref());
         let pending_refresh =
             available.is_some_and(|registration| registration.pending_refresh.is_some());
-        let connected = tokens.is_some() || pending_refresh;
+        // Mirror bearer resolution without refreshing from a passive status
+        // read. An expired access token can recover only with a refresh token
+        // or a replacement already awaiting identity verification.
+        let connected = pending_refresh
+            || tokens
+                .is_some_and(|grant| grant.expires_at > now() || grant.refresh_token.is_some());
         ChatGptPlanStatus {
             connected,
             // The previous grant permitted the refresh. Keep its settings
             // entry available so a new model source can resume verification.
             plan_enabled: pending_refresh
-                || tokens.is_some_and(|tokens| {
-                    tokens.access_token.is_some()
-                        && tokens.scopes.iter().any(|scope| scope == DIRECT_SCOPE)
-                }),
+                || (connected
+                    && tokens.is_some_and(|tokens| {
+                        tokens.access_token.is_some()
+                            && tokens.scopes.iter().any(|scope| scope == DIRECT_SCOPE)
+                    })),
             needs_sign_in: registration.is_some() && !connected,
             account_label: registration.map(|registration| {
                 let label = registration.email.as_deref().unwrap_or("ChatGPT 账号");
@@ -813,6 +819,10 @@ struct Identity {
     email: Option<String>,
 }
 
+// An issuer clock slightly ahead of the desktop does not make an ID token
+// invalid. This bound is only for issued-at, never for expiry or not-before.
+const ID_TOKEN_ISSUE_SKEW_SECS: u64 = 30;
+
 fn verify_identity(
     jwt: &str,
     jwks: &JwkSet,
@@ -835,7 +845,9 @@ fn verify_identity(
         return Err(invalid());
     }
     let kid = header.kid.as_deref().ok_or_else(invalid)?;
-    let jwk = jwks.find(kid).ok_or_else(invalid)?;
+    let jwk = jwks
+        .find(kid)
+        .ok_or("未找到 ChatGPT 登录签名对应的公钥，请稍后重试。")?;
     if jwk
         .common
         .key_algorithm
@@ -863,23 +875,39 @@ fn verify_identity(
     validation.set_audience(&[client_id]);
     validation.set_required_spec_claims(&["sub", "exp", "iat", "iss", "aud"]);
     let identity = decode::<Identity>(jwt, &key, &validation)
-        .map_err(|_| invalid())?
+        .map_err(|error| {
+            use jsonwebtoken::errors::ErrorKind;
+            match error.kind() {
+                ErrorKind::ExpiredSignature | ErrorKind::ImmatureSignature => {
+                    "ChatGPT 身份凭据不在有效期内，请检查系统时间后重新登录。".to_owned()
+                }
+                ErrorKind::InvalidAudience | ErrorKind::InvalidIssuer => {
+                    "ChatGPT 身份凭据的签发方或应用不匹配，已停止登录。".to_owned()
+                }
+                ErrorKind::InvalidSignature => "ChatGPT 登录签名校验失败，已停止登录。".to_owned(),
+                _ => invalid(),
+            }
+        })?
         .claims;
+    if identity.iat > now().saturating_add(ID_TOKEN_ISSUE_SKEW_SECS) {
+        return Err(format!("本机时间早于 ChatGPT 凭据签发时间超过 {ID_TOKEN_ISSUE_SKEW_SECS} 秒，请同步系统时间后重新登录。"));
+    }
     if identity.sub.is_empty()
-        || identity.iat > now().saturating_add(5)
         || identity
             .azp
             .as_deref()
             .is_some_and(|party| party != client_id)
         || matches!(&identity.aud, Audience::Many(audiences) if audiences.len() > 1 && identity.azp.as_deref() != Some(client_id))
-        || expected_nonce.is_some_and(|nonce| {
-            identity
-                .nonce
-                .as_deref()
-                .is_none_or(|returned| !secret_equal(returned, nonce))
-        })
     {
         return Err(invalid());
+    }
+    if expected_nonce.is_some_and(|nonce| {
+        identity
+            .nonce
+            .as_deref()
+            .is_none_or(|returned| !secret_equal(returned, nonce))
+    }) {
+        return Err("ChatGPT 返回的身份与本次登录请求不匹配，请从 AngelBot 重新登录。".into());
     }
     Ok(identity)
 }

@@ -1,4 +1,5 @@
-import { useId } from 'react';
+import { useContext, useId } from 'react';
+import { TactileControls } from './TactileControls';
 
 export function RadioChoices<T extends string>({ label, value, options, onChange }: {
   label: string;
@@ -7,13 +8,14 @@ export function RadioChoices<T extends string>({ label, value, options, onChange
   onChange: (value: T) => void;
 }) {
   const name = useId();
+  const raised = useContext(TactileControls);
   return (
-    <div className="ui-radio-choices" role="radiogroup" aria-label={label}>
+    <div className={raised ? 'ui-radio-choices ui-key-group' : 'ui-radio-choices'} role="radiogroup" aria-label={label}>
       {options.map(option => (
-        <label className="ui-radio-choice" key={option.value}>
+        <label className={raised ? 'ui-radio-choice ui-key' : 'ui-radio-choice'} key={option.value}>
           <input type="radio" name={name} value={option.value} checked={option.value === value}
             onChange={() => onChange(option.value)} />
-          <span>{option.label}</span>
+          <span className={raised ? 'ui-key-face' : undefined}>{option.label}</span>
         </label>
       ))}
     </div>

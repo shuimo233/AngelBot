@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 
-export const CHAT_TYPOGRAPHY = { minSize: 12, maxSize: 20, defaultSize: 14, maxFamilyLength: 80 };
+export const CHAT_TYPOGRAPHY = { minSize: 12, maxSize: 20, defaultSize: 15, maxFamilyLength: 80 };
 const DEFAULT_BACKGROUND_OPACITY = 15;
 
 interface AppearancePreferences {

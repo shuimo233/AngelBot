@@ -15,6 +15,24 @@ export interface AgentEvent {
   data: unknown;
 }
 
+interface EventCursor {
+  streamId: string;
+  sequence: number;
+}
+
+interface EventPage {
+  events: AgentEvent[];
+  cursor: EventCursor;
+  gap: boolean;
+  snapshotMessageId: string | null;
+}
+
+function pollSessionEvents(sessionId: string, after?: EventCursor): Promise<EventPage> {
+  return invoke('get_agent_events', { channelId: `session-${sessionId}`, after, tailOnly: !after });
+}
+
+type RecoverStream = (messageId: string | null, current: () => boolean) => Promise<void>;
+
 export interface DurableAgentRunEvent {
   id: string;
   run_id: string;
@@ -43,6 +61,7 @@ export type AgentEventType =
   | 'AgentStart'
   | 'TurnStart'
   | 'MessageStart'
+  | 'ModelRetry'
   | 'MessageDelta'
   | 'MessageUpdate'  // Issue #094
   | 'MessageEnd'
@@ -60,6 +79,7 @@ export interface EventData {
   AgentStart: { session_id: string; timestamp: number };
   TurnStart: { turn_id: string; session_id: string; message: string };
   MessageStart: { turn_id: string; message_id: string };
+  ModelRetry: { turn_id: string; message_id: string; iteration_id: number; attempt: number; retry_after_ms: number };
   MessageDelta: { turn_id: string; message_id: string; delta: string };
   MessageUpdate: { turn_id: string; message_id: string; content: string; is_final: boolean };  // Issue #094
   MessageEnd: { turn_id: string; message_id: string; full_text: string };
@@ -149,13 +169,24 @@ function latestUnsettledToolBlockIndex(blocks: readonly LiveBlock[], callId: str
   return -1;
 }
 
+// Retries reuse the iteration. Only discard interrupted text seen before
+// this event, never receipts or the new answer that follows it.
+export function discardInterruptedText(blocks: readonly LiveBlock[], iterationId: number): LiveBlock[] {
+  return blocks.filter((block) => block.kind !== 'text' || block.iterationId !== iterationId);
+}
+
 /** Rebuild the visible text/tool stream from the append-only run journal. */
 export function contentBlocksFromDurableEvents(
   events: DurableAgentRunEvent[],
   durableToolResults: readonly DurableToolResult[] = [],
 ): LiveBlock[] {
-  const blocks: LiveBlock[] = [];
+  let blocks: LiveBlock[] = [];
   for (const event of events) {
+    if (event.payload.type === 'ModelRetry') {
+      const retry = event.payload.data as EventData['ModelRetry'];
+      if (event.run_id === retry.message_id) blocks = discardInterruptedText(blocks, retry.iteration_id);
+      continue;
+    }
     if (event.payload.type !== 'ContentBlock') continue;
     const data = event.payload.data as EventData['ContentBlock'];
     const { index, iteration_id: iterationId, block } = data;
@@ -267,7 +298,7 @@ export function subscribeAgentSessionEvents(sessionId: string, callback: Session
 class AgentEventManager {
   private handlers: Map<AgentEventType, Set<EventHandler<AgentEventType>>> = new Map();
   private unlistenFns: Map<string, UnlistenFn> = new Map();
-  private isListening = false;
+  private listeningSession: string | null = null;
   private generation = 0;
 
   /**
@@ -291,9 +322,9 @@ class AgentEventManager {
   /**
    * Subscribe to all agent events for a session
    */
-  async subscribeToSession(sessionId: string): Promise<void> {
-    if (this.isListening && this.unlistenFns.has(sessionId)) return;
-    if (this.isListening) this.destroy();
+  async subscribeToSession(sessionId: string, recover?: RecoverStream): Promise<void> {
+    if (this.listeningSession === sessionId) return;
+    if (this.listeningSession !== null) this.destroy();
     else {
       // A superseded registration may still be pending. Release its lease now,
       // without erasing the new caller's already-installed message handlers.
@@ -329,19 +360,17 @@ class AgentEventManager {
     // Polling is only for a browser-only Dev HTTP session.  A desktop runner
     // already pushes the same events through Tauri's event bus; polling there
     // duplicates deltas and can make streamed text appear twice.
-    if (!subscribedToDesktopEvents) this.startPolling(sessionId, generation);
-    this.isListening = true;
+    if (!subscribedToDesktopEvents) await this.startPolling(sessionId, generation, recover);
+    if (generation === this.generation) this.listeningSession = sessionId;
   }
 
-  /**
-   * Unsubscribe from session events
-   */
   unsubscribe(sessionId: string): void {
-    const unlisten = this.unlistenFns.get(sessionId);
-    if (unlisten) {
-      unlisten();
-      this.unlistenFns.delete(sessionId);
-    }
+    if (this.listeningSession !== sessionId && !this.unlistenFns.has(sessionId)) return;
+    this.generation += 1;
+    this.unlistenFns.get(sessionId)?.();
+    this.unlistenFns.delete(sessionId);
+    this.stopPolling();
+    this.listeningSession = null;
   }
 
   /**
@@ -364,38 +393,58 @@ class AgentEventManager {
    * Fallback polling mechanism
    */
   private pollingInterval: number | null = null;
-  private lastEventCount = 0;
-
-  private startPolling(sessionId: string, generation: number): void {
-    if (this.pollingInterval) return;
-    this.lastEventCount = 0;
-
-    this.pollingInterval = window.setInterval(async () => {
-      if (generation !== this.generation) return;
+  private async startPolling(sessionId: string, generation: number, recover?: RecoverStream): Promise<void> {
+    const current = () => generation === this.generation;
+    let cursor: EventCursor | undefined;
+    let incomplete = false;
+    let pending = false;
+    let snapshot: { messageId: string | null } | undefined;
+    const poll = async (establishing = false) => {
+      if (pending || !current()) return;
+      pending = true;
       try {
-        const response = await invoke<{ events: AgentEvent[] }>('get_agent_events', {
-          channelId: `session-${sessionId}`,
-        });
-        if (generation !== this.generation) return;
-        // Handle polled events
-        if (response.events.length > this.lastEventCount) {
-          const newEvents = response.events.slice(this.lastEventCount);
-          this.lastEventCount = response.events.length;
-          newEvents.forEach((event) => {
-            if (generation === this.generation) this.dispatch(event);
-          });
+        if (snapshot) {
+          await recover?.(snapshot.messageId, current);
+          if (!current()) return;
+          snapshot = undefined;
         }
-      } catch (e) {
-        // Silently fail polling
+        const page = await pollSessionEvents(sessionId, cursor);
+        if (!current()) return;
+        if (page.gap || (!cursor && page.snapshotMessageId)) {
+          incomplete = true;
+          snapshot = { messageId: page.snapshotMessageId };
+          cursor = page.cursor;
+          await recover?.(snapshot.messageId, current);
+          snapshot = undefined;
+        }
+        for (const event of page.events) {
+          if (!current()) return;
+          if (event.type === 'AgentStart') incomplete = false;
+          // An incomplete prefix cannot safely receive raw deltas or tool
+          // frames. MessageEnd carries the complete saved text.
+          if (incomplete && event.type !== 'MessageEnd' && event.type !== 'AgentEnd' && event.type !== 'Error') continue;
+          this.dispatch(event);
+        }
+        cursor = page.cursor;
+      } catch (error) {
+        // Callers have not sent the turn yet. Without its initial cursor a
+        // short run could finish entirely before a retry observes the tail.
+        if (establishing && !cursor && current()) throw error;
+        if (current()) console.debug('[AgentEventManager] Retrying event read.', error);
+      } finally {
+        pending = false;
       }
-    }, 500);
+    };
+    // Subscribe before callers send their next turn. Historical frames from
+    // earlier runs must never appear in its fresh placeholder.
+    await poll(true);
+    if (current()) this.pollingInterval = window.setInterval(poll, 500);
   }
 
   private stopPolling(): void {
     if (this.pollingInterval) {
       clearInterval(this.pollingInterval);
       this.pollingInterval = null;
-      this.lastEventCount = 0;
     }
   }
 
@@ -408,7 +457,7 @@ class AgentEventManager {
     this.unlistenFns.clear();
     this.handlers.clear();
     this.stopPolling();
-    this.isListening = false;
+    this.listeningSession = null;
   }
 }
 
@@ -447,6 +496,8 @@ export function formatAgentEvent(event: AgentEvent): string {
       return `Agent started (session: ${(event.data as EventData['AgentStart']).session_id})`;
     case 'TurnStart':
       return `Turn started: ${(event.data as EventData['TurnStart']).message.slice(0, 50)}...`;
+    case 'ModelRetry':
+      return 'Reconnecting to the model…';
     case 'MessageDelta':
       return 'Receiving text...';
     case 'MessageEnd':

@@ -1,6 +1,6 @@
 //! Tool definition and schema types
 //!
-//! Issue #42: Tool execution modes (sequential, parallel, conditional)
+//! Issue #42: Tool execution modes (sequential and parallel)
 //! Issue #52: Enhanced tool descriptions with parameter details
 
 use serde::{Deserialize, Serialize};
@@ -17,11 +17,7 @@ use crate::llm::ToolSchema;
 ///
 /// `Sequential` is the default; `Parallel` is set explicitly on a tool via
 /// `Tool::with_execution_mode` to opt into concurrent execution within a
-/// single tool batch. We deliberately do **not** model `Conditional`
-/// (depends_on + predicate) here: that kind of plan-level dependency lives
-/// in `PlanStep.depends_on` (the planner module), and mixing the two
-/// would put the same idea in two places. Keeping the runner's parallel/
-/// sequential split as a flat bool matches §2.1 "no extra graph".
+/// single tool batch.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum ToolExecutionMode {
     /// Sequential execution (default, for MCP tools with state dependencies)
@@ -1017,7 +1013,7 @@ pub mod schemas {
                 },
                 "old_string": {
                     "type": "string",
-                    "description": "The exact text to replace. Must match a contiguous section in the file."
+                    "description": "A non-empty contiguous excerpt that occurs exactly once. LF and CRLF line endings are equivalent."
                 },
                 "new_string": {
                     "type": "string",

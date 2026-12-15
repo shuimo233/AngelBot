@@ -1,5 +1,6 @@
 import {
   forwardRef,
+  useContext,
   useId,
   type ForwardedRef,
   type InputHTMLAttributes,
@@ -8,6 +9,7 @@ import {
   type TextareaHTMLAttributes,
 } from 'react';
 import { Input, Select } from './Input';
+import { TactileControls } from './TactileControls';
 
 interface FieldDetails {
   label: ReactNode;
@@ -145,8 +147,9 @@ export const Switch = forwardRef<HTMLInputElement, SwitchProps>(function Switch(
   ...props
 }, ref) {
   const ids = useFieldIds(id, hint, error, props['aria-describedby']);
+  const tactile = useContext(TactileControls);
   return (
-    <div className={`ui-switch-field ${wrapperClassName}`.trim()} data-disabled={props.disabled || undefined}>
+    <div className={`ui-switch-field ${tactile ? 'ui-switch-field--tactile ' : ''}${wrapperClassName}`.trim()} data-disabled={props.disabled || undefined}>
       <div className="ui-switch-copy">
         <label className="ui-field-label" htmlFor={ids.controlId}>{label}</label>
         <FieldNotes hint={hint} error={error} hintId={ids.hintId} errorId={ids.errorId} />

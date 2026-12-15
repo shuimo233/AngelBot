@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { getMemories, type RustMemory } from '$lib/commands/memory';
 import { MemoryGovernanceSettings } from '../Settings/pages/MemoryGovernanceSettings';
+import { useMemoryScopes } from './memoryScopes';
 import { memoryCategoryLabel, memoryOverviewScopeLabel, memoryOverviewSourceLabel } from './memoryPresentation';
 import './MemoryPage.css';
 
 export function MemoryPage() {
+  const scopes = useMemoryScopes();
   const [memories, setMemories] = useState<RustMemory[]>([]);
   const [showGovernance, setShowGovernance] = useState(false);
   const [focusedMemoryId, setFocusedMemoryId] = useState<string>();
@@ -53,13 +55,14 @@ export function MemoryPage() {
     {!loading && !error && personalMemories.length > 0 && <>
       {activeMemories.length === 0 ? <p className="memory-archived-note">已暂停或归档的内容可在「管理记忆」查看。</p> : <div className="memory-preview-grid">
         {activeMemories.slice(0, 8).map((memory) => {
-          const scope = memoryOverviewScopeLabel(memory.scope);
+          const scope = memory.scope === 'global' ? memoryOverviewScopeLabel(memory.scope) : scopes.label(memory.scope);
           const source = memoryOverviewSourceLabel(memory.source);
           return (
             <article key={memory.id} className="memory-preview-card">
               <div className="memory-preview-meta">
                 <span className="memory-category">{memoryCategoryLabel(memory.category)}</span>
                 <span className="memory-preview-context" title={scope}>{scope}</span>
+                {memory.scope !== 'global' && <span className="memory-preview-context">仅手动查看</span>}
                 <span className="memory-preview-context" title={source}>{source}</span>
                 {memory.is_permanent && <span className="memory-permanent">长期保留</span>}
               </div>

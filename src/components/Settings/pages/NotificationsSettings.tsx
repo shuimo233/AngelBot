@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Button, InlineNotice } from '../../../ui';
+import { SettingsSection } from '../components/SettingsSection';
 import { ToggleField } from '../components/ToggleField';
 import {
   getNotificationSettings,
@@ -11,6 +12,7 @@ const DEFAULT_NOTIFICATION_SETTINGS: NotificationSettings = {
   chat_reply: true,
   reminder: true,
   task_complete: true,
+  task_issues_only: false,
   file_change: true,
   system: true,
 };
@@ -42,7 +44,7 @@ export function NotificationsSettings() {
       })
       .catch(() => {
         if (generation.current !== request) return;
-        setError('无法读取通知设置，请重新读取后再修改。');
+        setError('无法读取通知设置。');
       })
       .finally(() => {
         if (generation.current === request) {
@@ -71,7 +73,7 @@ export function NotificationsSettings() {
     } catch {
       if (generation.current === request) {
         setLoaded(false);
-        setError('未能确认通知设置已保存。当前显示上次读取的设置，请重新读取核对；不会自动重试保存。');
+        setError('未能确认通知设置已保存。请重新读取核对。');
       }
     } finally {
       saving.current = false;
@@ -81,11 +83,11 @@ export function NotificationsSettings() {
   const disabled = !loaded || isLoading || isSaving;
 
   return (
-    <div className="settings-page-content">
+    <SettingsSection title="通知">
       <div className="settings-rows" role="group" aria-label="通知类型" aria-busy={isLoading || isSaving}>
         <ToggleField
           label="后台回复完成"
-          description="离开原对话或桌面窗口失去焦点时，提醒有新回复。"
+          description="切到其他对话或窗口时提醒。"
           checked={settings.chat_reply}
           disabled={disabled}
           onChange={(checked) => updateChannel('chat_reply', checked)}
@@ -98,11 +100,20 @@ export function NotificationsSettings() {
         />
         <ToggleField
           label="任务结果"
-          description="包括任务、脚本或 MAA 的失败与停止。"
+          description="脚本与 MAA 的运行结果。"
           checked={settings.task_complete}
           disabled={disabled}
           onChange={(checked) => updateChannel('task_complete', checked)}
         />
+        {settings.task_complete && (
+          <ToggleField
+            label="只提醒异常"
+            description="失败、超时或需要核对时仍会提醒。"
+            checked={settings.task_issues_only ?? false}
+            disabled={disabled}
+            onChange={(checked) => updateChannel('task_issues_only', checked)}
+          />
+        )}
         <ToggleField
           label="文件变更"
           description="仅限监视中的工作目录。"
@@ -125,6 +136,6 @@ export function NotificationsSettings() {
       {(isLoading || isSaving) && <InlineNotice>
         {isLoading ? '正在读取通知设置…' : '正在保存通知设置…'}
       </InlineNotice>}
-    </div>
+    </SettingsSection>
   );
 }

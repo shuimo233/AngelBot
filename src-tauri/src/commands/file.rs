@@ -477,7 +477,7 @@ pub(crate) fn app_owned_directory(
     Ok(canonical)
 }
 
-fn resolve_work_dir_from_connection(
+pub(super) fn resolve_work_dir_from_connection(
     conn: &rusqlite::Connection,
     session_id: Option<&str>,
 ) -> Result<std::path::PathBuf, String> {
@@ -531,7 +531,7 @@ fn resolve_work_dir_from_connection(
     }
 
     // 3. Fallback to Documents
-    dirs::document_dir()
+    crate::profile_storage::default_workspace_directory()
         .ok_or_else(|| "Work directory not configured and Documents folder not found".to_string())
 }
 
@@ -556,6 +556,9 @@ fn configured_work_dir(dir: &str) -> Result<std::path::PathBuf, String> {
 pub fn read_file_core(work_dir: &Path, path: &str) -> Result<String, String> {
     read_file_snapshot_core(work_dir, path).map(|snapshot| snapshot.content)
 }
+
+pub(crate) const DOCUMENT_READ_ONLY: &str =
+    "DOCX、XLSX、PDF 只能读取文字快照。请将文本结果保存为 Markdown、TXT 或 CSV。";
 
 /// Agent-facing provenance from the same authorized read as the text. The
 /// document itself may contain historical paths; they are not this binding.
@@ -670,9 +673,7 @@ pub fn write_file_core(work_dir: &Path, path: &str, content: &str) -> Result<(),
     if DocumentFormat::from_path(Path::new(trimmed)).is_some()
         || DocumentFormat::from_path(&resolved).is_some()
     {
-        return Err(
-            "DOCX、XLSX、PDF 只能读取文字快照。请将文本结果保存为 Markdown、TXT 或 CSV。".into(),
-        );
+        return Err(DOCUMENT_READ_ONLY.into());
     }
     atomic_save::write(&resolved, content.as_bytes()).map_err(|e| e.to_string())
 }

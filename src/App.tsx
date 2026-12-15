@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent } from 'react';
+import { TactileControls } from './ui/TactileControls';
+import { useAppearanceStore } from '$stores/appearance';
 import { listen } from '@tauri-apps/api/event';
 import { DESKTOP_PET_OPEN_CHAT } from '$lib/commands/desktop-pet';
 import { isTauriRuntime } from '$lib/invoke';
@@ -43,6 +45,11 @@ function visibleCompactMenu() {
   return menu && menu.getBoundingClientRect().width > 0 ? menu : null;
 }
 
+function watchViewportSize(update: () => void) {
+  window.addEventListener('resize', update);
+  return () => window.removeEventListener('resize', update);
+}
+
 export default function App() {
   const apiConfigLoaded = useSettingsStore((s) => s.apiConfigLoaded);
   const loadApiConfig = useSettingsStore((s) => s.loadApiConfig);
@@ -52,9 +59,10 @@ export default function App() {
   const activeSessionId = useSessionsStore((s) => s.activeSessionId);
   const dark = useThemeStore((s) => s.resolvedTheme === 'dark');
   const toggleTheme = useThemeStore((s) => s.toggleTheme);
+  const backgroundImage = useAppearanceStore((s) => s.bgImage);
   const layout = useThemeStore((s) => s.layout);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsPage, setSettingsPage] = useState<SettingsPage>('personality');
+  const [settingsPage, setSettingsPage] = useState<SettingsPage>('notifications');
   const [initialModelConnection, setInitialModelConnection] = useState<'current'>();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [workbenchOpen, setWorkbenchOpen] = useState(false);
@@ -65,17 +73,37 @@ export default function App() {
   const delegationChat = useRef<DelegationChatActions>(null);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [replyTarget, setReplyTarget] = useState<ChatReplyTarget | null>(null);
-  const { targets: unreadReplies, markRead: markChatReplyRead } = useUnreadChatReplies();
-  const unreadByWorkspace = useMemo(() => new Map(unreadReplies.map(target => [target.workspaceId, target])), [unreadReplies]);
-  const unreadWorkspaceIds = useMemo(() => new Set(unreadByWorkspace.keys()), [unreadByWorkspace]);
-  const unreadRef = useRef(unreadByWorkspace);
-  useLayoutEffect(() => { unreadRef.current = unreadByWorkspace; }, [unreadByWorkspace]);
-  const locateUnreadReply = useCallback((workspaceId: string) => {
-    const reply = unreadRef.current.get(workspaceId);
-    if (reply && useSessionsStore.getState().activeSessionId === reply.sessionId) setReplyTarget(reply);
+  const { targets, markRead: markChatReplyRead } = useUnreadChatReplies();
+  const { unread, approvals } = useMemo(() => {
+    const sessions = new Map(workspaces.map(workspace => [workspace.id, workspace.activeSessionId]));
+    const unread = new Map<string, ChatReplyTarget>();
+    const approvals = new Map<string, ChatReplyTarget>();
+    for (const target of targets) {
+      if (sessions.get(target.workspaceId) !== target.sessionId) continue;
+      (target.kind === 'approval' ? approvals : unread).set(target.workspaceId, target);
+    }
+    return { unread, approvals };
+  }, [targets, workspaces]);
+  const unreadWorkspaceIds = useMemo(() => new Set(unread.keys()), [unread]);
+  // The active conversation already has its own approval controls.
+  const pendingWorkspaceIds = useMemo(() => {
+    const background = new Set(approvals.keys());
+    if (currentPage === 'chat' && activeWorkspaceId && approvals.get(activeWorkspaceId)?.sessionId === activeSessionId) {
+      background.delete(activeWorkspaceId);
+    }
+    return background;
+  }, [approvals, activeSessionId, activeWorkspaceId, currentPage]);
+  const targetsRef = useRef({ unread, approvals });
+  useLayoutEffect(() => { targetsRef.current = { unread, approvals }; }, [unread, approvals]);
+  const locateReply = useCallback((workspaceId: string) => {
+    // Resolve the latest target only on a deliberate workspace selection.
+    const { approvals, unread } = targetsRef.current;
+    const reply = approvals.get(workspaceId) ?? unread.get(workspaceId);
+    if (reply && useSessionsStore.getState().activeSessionId === reply.sessionId) setReplyTarget({ ...reply });
   }, []);
   const [fileLocator, setFileLocator] = useState<{
     path: string;
+    origin: HTMLButtonElement | null;
     revision: number;
     workspaceId: string;
     sessionId: string;
@@ -100,20 +128,25 @@ export default function App() {
   const finishReplyNavigation = useCallback((target: ChatReplyTarget) => {
     setReplyTarget(current => current === target ? null : current);
   }, []);
-  const focusWorkbenchToggle = useCallback(() => {
-    const id = workbenchRequest?.target?.id;
+  const returnWorkbenchFocus = useCallback(() => {
     window.requestAnimationFrame(() => {
+      const fileOrigin = scopedFileLocator?.origin;
+      if (fileOrigin?.isConnected) {
+        fileOrigin.focus({ preventScroll: true });
+        return;
+      }
+      const id = !scopedFileLocator && workbenchRequest?.target?.id;
       const origin = id && Array.from(document.querySelectorAll<HTMLButtonElement>('button[data-delegation-id]'))
         .find(button => button.dataset.delegationId === id);
       (origin || document.querySelector<HTMLButtonElement>('button[aria-controls="conversation-workbench"]'))?.focus();
     });
-  }, [workbenchRequest?.target?.id]);
+  }, [scopedFileLocator, workbenchRequest?.target?.id]);
   const toggleWorkbench = useCallback(() => {
     if (workbenchOpen) {
       closeWorkbench();
-      focusWorkbenchToggle();
+      returnWorkbenchFocus();
     } else setWorkbenchOpen(true);
-  }, [closeWorkbench, focusWorkbenchToggle, workbenchOpen]);
+  }, [closeWorkbench, returnWorkbenchFocus, workbenchOpen]);
   const openWorkbenchView = useCallback((view: WorkspaceView) => {
     setFileLocator(null);
     setWorkbenchRequest((current) => ({ view, revision: (current?.revision ?? 0) + 1 }));
@@ -146,23 +179,24 @@ export default function App() {
 
   useEffect(() => initializeTheme(), []);
   useEffect(() => initializeAppearance(), []);
-  const visibleChatSession = currentPage === 'chat' && !settingsOpen && !commandPaletteOpen && !sidebarOpen ? activeSessionId : null;
-  const activeUnread = activeWorkspaceId && visibleChatSession ? unreadByWorkspace.get(activeWorkspaceId) : undefined;
+  // Match the two widths at which the navigation or workbench actually covers the chat.
+  const chatCovered = useSyncExternalStore(watchViewportSize, () =>
+    (layout === 'A' && sidebarOpen && window.innerWidth <= 959)
+    || (workbenchAvailable && workbenchOpen && window.innerWidth <= 1050));
+  const visibleChatSession = currentPage === 'chat' && !settingsOpen && !commandPaletteOpen && !chatCovered ? activeSessionId : null;
+  const activeUnread = activeWorkspaceId && visibleChatSession ? unread.get(activeWorkspaceId) : undefined;
   useLayoutEffect(() => {
     if (!isTauriRuntime()) return;
     const report = () => {
-      const workbenchCoversChat = workbenchOpen && window.innerWidth <= 1050;
-      const sessionId = document.visibilityState === 'hidden' || workbenchCoversChat ? null : visibleChatSession;
+      const sessionId = document.visibilityState === 'hidden' ? null : visibleChatSession;
       void reportVisibleChatSession(sessionId).catch(() => {});
     };
     report();
     document.addEventListener('visibilitychange', report);
-    window.addEventListener('resize', report);
     return () => {
       document.removeEventListener('visibilitychange', report);
-      window.removeEventListener('resize', report);
     };
-  }, [visibleChatSession, workbenchOpen]);
+  }, [visibleChatSession]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -227,6 +261,7 @@ export default function App() {
       if (typeof path !== 'string' || !path.trim()) return;
       setFileLocator((current) => ({
         path: path.trim(), revision: (current?.revision ?? 0) + 1,
+        origin: event.target instanceof HTMLButtonElement ? event.target : null,
         workspaceId: activeWorkspace.id,
         sessionId: activeWorkspace.activeSessionId,
         rootPath: activeWorkspace.rootPath,
@@ -252,10 +287,11 @@ export default function App() {
         if (workbenchOpen && currentPage === 'chat') {
           e.preventDefault();
           closeWorkbench();
-          focusWorkbenchToggle();
+          returnWorkbenchFocus();
           return;
         }
       }
+      if (modalOpen && document.querySelector('.ui-single-field-editor[aria-modal="true"]')) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLocaleLowerCase() === 'k') {
         e.preventDefault();
         setCommandPaletteOpen((open) => !open);
@@ -263,7 +299,7 @@ export default function App() {
       }
       if ((e.metaKey || e.ctrlKey) && e.key === ',') {
         e.preventDefault();
-        setSettingsPage('personality');
+        setSettingsPage('notifications');
         setInitialModelConnection(undefined);
         setSettingsOpen(true);
       }
@@ -288,14 +324,14 @@ export default function App() {
     };
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [workbenchAvailable, workbenchOpen, currentPage, layout, sidebarOpen, closeWorkbench, focusWorkbenchToggle, toggleWorkbench, openWorkbenchView]);
+  }, [workbenchAvailable, workbenchOpen, currentPage, layout, sidebarOpen, closeWorkbench, returnWorkbenchFocus, toggleWorkbench, openWorkbenchView]);
 
   useEffect(() => {
     const handleOpenSettings = (event: Event) => {
       const { detail } = event as OpenSettingsEvent;
       const targetCurrentConnection = typeof detail === 'object' && detail?.page === 'api' && detail.connection === 'current';
       if (typeof detail === 'string' && detail.trim()) {
-        setSettingsPage(detail);
+        setSettingsPage(detail === 'desktop-control' ? 'desktopControl' : detail);
       }
       if (targetCurrentConnection) setSettingsPage('api');
       setInitialModelConnection(targetCurrentConnection ? 'current' : undefined);
@@ -309,6 +345,7 @@ export default function App() {
   return (
     <div className={`app app-shell${currentPage === 'chat' ? ' app-shell--chat' : ''}${workbenchOpen && workbenchAvailable && currentPage === 'chat' ? ' app-shell--workbench' : ''}`}
       data-layout={layout} onDragOver={preventFileNavigation} onDrop={preventFileNavigation}>
+      {backgroundImage && <img className="app-backdrop" src={backgroundImage} alt="" aria-hidden="true" draggable={false} />}
       <header className="layout-context-header" aria-label="当前工作区">
         <span>{activeWorkspace?.name || 'AngelBot'}</span>
       </header>
@@ -318,19 +355,21 @@ export default function App() {
           type="button"
           className="mobile-menu-btn"
           aria-label="打开菜单"
-          aria-description={unreadWorkspaceIds.size ? '有新回复' : undefined}
-          data-unread-reply={unreadWorkspaceIds.size > 0 || undefined}
-          title="展开侧栏"
+          aria-description={pendingWorkspaceIds.size ? '待确认' : unreadWorkspaceIds.size ? '有新回复' : undefined}
+          data-pending-approval={pendingWorkspaceIds.size > 0 || undefined}
+          data-unread-reply={!pendingWorkspaceIds.size && unreadWorkspaceIds.size > 0 || undefined}
+          title={pendingWorkspaceIds.size ? '展开侧栏 · 待确认' : '展开侧栏'}
           onClick={() => setSidebarOpen(true)}
         >
           <SidebarToggleIcon />
+          {pendingWorkspaceIds.size > 0 && <small className="sidebar-approval" aria-hidden="true">待确认</small>}
         </button>
       </div>
       <Sidebar
         dark={dark}
         onToggleTheme={toggleTheme}
         onOpenSettings={() => {
-          setSettingsPage('personality');
+          setSettingsPage('notifications');
           setInitialModelConnection(undefined);
           setSettingsOpen(true);
         }}
@@ -338,7 +377,8 @@ export default function App() {
         open={sidebarOpen}
         onClose={() => setSidebarOpen(false)}
         unreadWorkspaceIds={unreadWorkspaceIds}
-        onWorkspaceOpened={locateUnreadReply}
+        pendingWorkspaceIds={pendingWorkspaceIds}
+        onWorkspaceOpened={locateReply}
       />
       {sidebarOpen && (
         <button type="button" className="sidebar-scrim" aria-label="关闭菜单" onClick={() => setSidebarOpen(false)} />
@@ -347,22 +387,27 @@ export default function App() {
         <ChatArea workbenchOpen={workbenchOpen} onToggleWorkbench={workbenchAvailable ? toggleWorkbench : undefined}
           delegationActions={delegationChat} onOpenDelegation={workbenchAvailable ? openDelegation : undefined}
           onOpenWorkbenchView={workbenchAvailable ? openWorkbenchView : undefined}
-          replyTarget={replyTarget?.workspaceId === activeWorkspaceId && replyTarget.sessionId === activeSessionId ? replyTarget : null}
+          replyTarget={replyTarget?.workspaceId === activeWorkspaceId && replyTarget.sessionId === activeSessionId
+            && (replyTarget.kind !== 'approval' || approvals.get(activeWorkspaceId)?.messageId === replyTarget.messageId)
+            ? replyTarget : null}
           unreadReply={activeUnread?.sessionId === visibleChatSession ? activeUnread : undefined}
           onUnreadReplyVisible={markChatReplyRead}
           onReplyNavigationFinished={finishReplyNavigation} />
       ) : (
         <div className="main-with-nav">
           <RuntimeHealthNotice />
-          {currentPage === 'tasks' && <AutomationPage />}
-          {currentPage === 'knowledge' && <LibraryPage />}
-          {currentPage === 'projects' && <ProjectsPage unreadWorkspaceIds={unreadWorkspaceIds} onWorkspaceOpened={locateUnreadReply} />}
+          <TactileControls.Provider value>
+            {currentPage === 'tasks' && <AutomationPage />}
+            {currentPage === 'knowledge' && <LibraryPage />}
+          </TactileControls.Provider>
+          {currentPage === 'projects' && <ProjectsPage unreadWorkspaceIds={unreadWorkspaceIds}
+            pendingWorkspaceIds={pendingWorkspaceIds} onWorkspaceOpened={locateReply} />}
         </div>
       )}
       {workbenchOpen && workbenchAvailable && currentPage === 'chat' && (
         <RightPanel
           onClose={closeWorkbench}
-          onReturnFocus={focusWorkbenchToggle}
+          onReturnFocus={returnWorkbenchFocus}
           delegationId={delegationId} onOpenDelegation={openDelegation}
           onDelegationList={() => openWorkbenchView('activity')}
           onReviewDelegation={(messageId, callId) => {
@@ -381,6 +426,7 @@ export default function App() {
       <SettingsModal
         isOpen={settingsOpen}
         initialPage={settingsPage}
+        onPageChange={setSettingsPage}
         initialModelConnection={initialModelConnection}
         onClose={() => {
           setSettingsOpen(false);
@@ -389,8 +435,17 @@ export default function App() {
       />
       <CommandPalette
         isOpen={commandPaletteOpen}
-        onClose={() => setCommandPaletteOpen(false)}
-        onWorkspaceOpened={locateUnreadReply}
+        onClose={reason => {
+          setCommandPaletteOpen(false);
+          if (reason !== 'selected' || !sidebarOpen) return;
+          setSidebarOpen(false);
+          requestAnimationFrame(() => {
+            if (document.activeElement?.closest('.sidebar') && !document.querySelector('[aria-modal="true"]')) {
+              visibleCompactMenu()?.focus();
+            }
+          });
+        }}
+        onWorkspaceOpened={locateReply}
       />
     </div>
   );

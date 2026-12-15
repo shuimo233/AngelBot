@@ -1,0 +1,136 @@
+.message-media-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  align-items: start;
+  min-width: 0;
+}
+.message-media-grid[data-arrangement="trio"] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.message-media-grid[data-arrangement="single"] { grid-template-columns: minmax(0, 1fr); }
+.message-picture {
+  display: grid;
+  min-width: 0;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  background: none;
+  border: 0;
+  border-radius: var(--ui-radius-control);
+  gap: 5px;
+  cursor: zoom-in;
+}
+.message-picture-frame {
+  position: relative;
+  display: grid;
+  min-width: 0;
+  aspect-ratio: 3 / 2;
+  overflow: hidden;
+  border-radius: var(--radius-card, 10px);
+  background: var(--ui-subtle);
+  align-items: center;
+}
+.message-picture-frame img { display: block; width: 100%; height: 100%; min-height: 0; object-fit: contain; }
+.message-media-grid[data-arrangement="single"] .message-picture { width: fit-content; max-width: 100%; }
+.message-media-grid[data-arrangement="single"] .message-picture-frame { aspect-ratio: auto; }
+.message-media-grid[data-arrangement="single"] .message-picture-frame img {
+  width: auto;
+  max-width: 100%;
+  height: auto;
+  max-height: min(45dvh, 390px);
+  margin-inline: auto;
+}
+.message-picture-caption {
+  font-size: .85em;
+  line-height: 1.55;
+  color: var(--color-text-secondary);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.message-media-grid svg, .message-image-error svg, .message-media-link svg, .media-dialog svg {
+  fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round;
+}
+.message-picture-zoom {
+  position: absolute;
+  inset-inline-end: 8px;
+  bottom: 8px;
+  width: 28px;
+  height: 28px;
+  padding: 4px;
+  background: var(--ui-elevated);
+  color: var(--ui-text);
+  border-radius: 6px;
+  opacity: 0;
+  transition: opacity var(--ui-duration-fast) var(--ui-ease);
+}
+.message-picture:is(:hover, :focus-visible) .message-picture-zoom { opacity: .96; }
+.message-picture:is(:hover, :focus-visible) .message-picture-caption { color: var(--color-cool-accent); }
+:is(.message-picture,.message-media-link button,.message-media-link a):focus-visible {
+  outline: 2px solid var(--ui-focus); outline-offset: 2px;
+}
+.message-image-error {
+  display: inline-flex;
+  width: fit-content;
+  max-width: 100%;
+  align-items: center;
+  padding: 7px 10px;
+  gap: 7px;
+  color: var(--color-text-secondary);
+  background: var(--ui-subtle);
+  font-size: .86em;
+  line-height: 1.55;
+  border-radius: var(--ui-radius-control);
+  overflow-wrap: anywhere;
+}
+.message-image-error svg, .message-media-link svg, .media-dialog svg { width: 17px; height: 17px; flex: none; }
+.message-media-link {
+  display: flex;
+  max-width: 100%;
+  width: min(320px,100%);
+  background: var(--ui-subtle);
+  border-radius: var(--ui-radius-control);
+  align-items: center;
+}
+.message-prose .message-media-link + .message-media-link { margin-block-start: .45em; }
+.message-media-link button {
+  min-width: 0;
+  padding: 9px 0 9px 10px;
+  flex: 1;
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  color: inherit;
+  background: none;
+  font: inherit;
+  font-weight: 550;
+  text-align: start;
+  line-height: 1.45;
+  border: 0;
+  border-radius: inherit;
+  cursor: pointer;
+}
+.message-media-link button span { min-width: 0; overflow-wrap: anywhere; }
+.message-media-link button svg {
+  width: 32px;
+  height: 32px;
+  padding: 6px;
+  background: var(--ui-elevated);
+  color: var(--ui-accent);
+  fill: currentColor;
+  stroke: none;
+  border-radius: 50%;
+}
+.message-media-link button:hover svg { background: var(--ui-accent); color: var(--ui-elevated); }
+.message-media-link small { display: block; font-size: .8em; font-weight: 400; color: var(--color-text-secondary); }
+.message-media-link a { padding: 8px; margin-inline: 6px; border-radius: 5px; }
+.message-media-link a:hover { background: var(--ui-elevated); }
+.media-dialog .ui-dialog-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+.media-dialog .ui-dialog-title { min-width: 0; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.media-dialog :is(audio,video) { width: 100%; max-height: 72dvh; display: block; }
+.ui-dialog.media-dialog--video { width: min(92vw, 900px); }
+@media (max-width: 640px) {
+  .message-media-grid { gap: 8px; }
+  .message-media-grid[data-arrangement="trio"] { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}
+@media (prefers-reduced-motion: reduce) { .message-picture-zoom { transition: none; } }

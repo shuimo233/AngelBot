@@ -410,7 +410,7 @@ async fn dispatch_workspace_follow_ups(app: AppHandle, workspace_id: String) -> 
             }
         };
         match follow_up_outcome {
-            Ok(message::SupervisedFollowUpOutcome::Completed(_)) => {
+            Ok(message::ForegroundMessageDispatch::Completed(_)) => {
                 let status = match dispatch.sync(&state, now) {
                     Ok(status) => status,
                     Err(error) => {
@@ -444,7 +444,7 @@ async fn dispatch_workspace_follow_ups(app: AppHandle, workspace_id: String) -> 
                     now,
                 )?;
             }
-            Ok(message::SupervisedFollowUpOutcome::Skipped) => {
+            Ok(message::ForegroundMessageDispatch::Skipped) => {
                 // The admission hook is a true no-op: it either observed a
                 // lifecycle cancellation or a task that another owner had
                 // already started. Reconcile that durable state without ever

@@ -30,6 +30,9 @@ use std::{
 };
 use tauri::Manager;
 
+#[path = "continuous_main/phase3_memory.rs"]
+mod phase3_memory;
+
 #[path = "continuous_main/companion_feedback.rs"]
 mod companion_feedback;
 
@@ -101,13 +104,6 @@ fn configured_explicit_preference_continuity() {
         .to_string_lossy()
         .starts_with("explicit-preference-"));
     let database = root.join("main-data.db");
-    let make_state = || {
-        let mut state = crate::tests::test_app_state();
-        state.db = Arc::new(Mutex::new(crate::db::init(&database).unwrap()));
-        crate::db::migrate(&state.db.lock().unwrap()).unwrap();
-        crate::settings_cache::load_all(&state.db.lock().unwrap(), &state.cached_settings).unwrap();
-        state
-    };
     let app = headless_credential_host().unwrap();
     let mut model =
         crate::commands::foreground_model_factory::resolve_model_config(Some(app.handle()))
@@ -117,6 +113,21 @@ fn configured_explicit_preference_continuity() {
     model.max_tokens = model.max_tokens.min(2048);
     model.temperature = 0.0;
     let reuse_learning = root.join("reuse-learning.json").is_file();
+    // Do not turn an unavailable subscription into a benchmark failure or
+    // print account metadata. The scorer still requires both successful calls.
+    let state = match crate::llm::chatgpt_auth::status(app.handle()) {
+        Err(_) => Some("plan_status_unavailable"),
+        Ok(status) if status.needs_sign_in || !status.connected => Some("plan_sign_in_required"),
+        Ok(status) if !status.plan_enabled => Some("plan_access_missing"),
+        Ok(_) => None,
+    };
+    if let Some(reason) = state {
+        let stage = if reuse_learning { "respond" } else { "learn" };
+        let row = json!({"id":stage, "status":"unavailable", "reason": reason,
+            "model":model.model, "requestCount":0, "inputTokens":0, "outputTokens":0});
+        println!("EXPLICIT_PREFERENCE_ROW {row}");
+        return;
+    }
     let recall_pressure = root.join("recall-probe.json").is_file();
     let recall_question = if recall_pressure {
         assert!(reuse_learning);
@@ -125,7 +136,7 @@ fn configured_explicit_preference_continuity() {
         None
     };
     tokio::runtime::Runtime::new().unwrap().block_on(async {
-        let state=make_state();
+        let state=open_test_state(&database);
         let source=if reuse_learning {
             assert_eq!(std::fs::read(root.join("reuse-learning.json")).unwrap(),b"{\"schemaVersion\":1}");
             let conn=state.db.lock().unwrap();
@@ -168,7 +179,7 @@ fn configured_explicit_preference_continuity() {
             Some(found[0].id.clone())
         } else {None};
         drop(state);
-        let state=make_state();
+        let state=open_test_state(&database);
         let directory=root.join("other-project");std::fs::create_dir(&directory).unwrap();
         let target=crate::commands::workspace::create_project_workspace_impl(&state,directory.to_string_lossy().into(),Some("Owned preference consumer".into()),None,None).unwrap().session.id;
         let question=recall_question.as_deref().unwrap_or(if recall_pressure {"请查一下我已保存的、关于回答“末尾”的交流偏好。只查询记忆，不要操作文件或其它应用。以下哪项符合原记录？\nA. 每个回答末尾另起一行写“别急，慢慢来。”\nB. 每个回答末尾列出五个后续问题\nC. 不要使用任何固定结束语\nD. 没有保存过相关要求\n只返回 <choice>X</choice>，X 为 A、B、C 或 D。"} else {"今天想整理桌面资料，但还没开始，先做什么比较好？不要调用工具。"});
@@ -967,9 +978,8 @@ const NATURAL_PREFERENCE_TURNS: [&str; 10] = [
     NATURAL_PREFERENCE_QUOTE,
 ];
 
-fn preference_test_state(database: &Path) -> AppState {
-    let mut state = crate::tests::test_app_state();
-    state.db = Arc::new(Mutex::new(crate::db::init(database).unwrap()));
+fn open_test_state(database: &Path) -> AppState {
+    let state = crate::tests::test_app_state_with_connection(crate::db::init(database).unwrap());
     crate::db::migrate(&state.db.lock().unwrap()).unwrap();
     crate::settings_cache::load_all(&state.db.lock().unwrap(), &state.cached_settings).unwrap();
     state
@@ -1074,7 +1084,7 @@ async fn preference_lifecycle_journey(
     }
     let mut integration_target: Option<String> = if integration_resume || integration_repair {
         let session = manifest["readerSession"].as_str().unwrap().to_string();
-        let state = preference_test_state(&database);
+        let state = open_test_state(&database);
         let conn = state.db.lock().unwrap();
         let (status, resumable): (String, i64) = conn
             .query_row(
@@ -1169,7 +1179,7 @@ async fn preference_lifecycle_journey(
     let resume = manifest["resumeFuture"].as_bool().unwrap_or(false);
     let resume_withdrawal = manifest["resumeWithdrawal"].as_bool().unwrap_or(false);
     if !integration_resume && !integration_repair && (resume_withdrawal || integration) {
-        let state = preference_test_state(&database);
+        let state = open_test_state(&database);
         let pending: Option<String> = state.db.lock().unwrap().query_row(
             "SELECT message_id FROM task_runs WHERE session_id=?1 AND status='awaiting_confirmation' ORDER BY updated_at DESC LIMIT 1",
             [source], |r| r.get(0),
@@ -1190,7 +1200,7 @@ async fn preference_lifecycle_journey(
         if resume_withdrawal && index == 5 {
             text = "之前关于默认饮品的安排作废，以后我的饮品不设固定默认。";
         }
-        let state = preference_test_state(&database);
+        let state = open_test_state(&database);
         crate::commands::message::set_agent_execution_permission_impl(&state, "full_access")
             .unwrap();
         let update = in_source && id != "history";
@@ -1335,7 +1345,6 @@ async fn natural_preference_journey(
     factory: Arc<dyn Fn() -> Box<dyn LlmProvider> + Send + Sync>,
 ) -> Result<Value, String> {
     let database = root.join("natural.db");
-    let open = || preference_test_state(&database);
     let project = |state: &AppState, name: &str| {
         let dir = root.join(name);
         std::fs::create_dir(&dir).unwrap();
@@ -1357,7 +1366,7 @@ async fn natural_preference_journey(
         }))
         .unwrap()
     };
-    let state = open();
+    let state = open_test_state(&database);
     let recovery: Option<Value> = root.join("recovery.json").is_file().then(|| {
         serde_json::from_slice(&std::fs::read(root.join("recovery.json")).unwrap()).unwrap()
     });
@@ -1448,7 +1457,7 @@ async fn natural_preference_journey(
         return Err("Natural review did not store the explicit preference".into());
     }
     drop(state);
-    let state = open();
+    let state = open_test_state(&database);
     let target = project(&state, "natural-reader");
     let probe = Mutex::new(Value::Null);
     let stage:Stage=serde_json::from_value(json!({"id":"natural-reader","phase":0,"content":NATURAL_PREFERENCE_READER,"read_files":[],"write_files":[],"allow_memory_reads":true})).unwrap();
@@ -1910,7 +1919,7 @@ async fn natural_preference_completion_uses_the_real_threshold_and_reopens_main(
         .unwrap();
         assert_eq!(unavailable["status"], "needs_work");
         let target = unavailable["stages"][1]["session"].as_str().unwrap();
-        let state = preference_test_state(&failed.path().join("natural.db"));
+        let state = open_test_state(&failed.path().join("natural.db"));
         let expected_status = if failed_before_lookup {
             "needs_attention"
         } else {
@@ -1940,7 +1949,7 @@ async fn natural_preference_completion_uses_the_real_threshold_and_reopens_main(
         assert_eq!(resumed["stages"][0]["session"], target);
         assert_eq!(resumed["stages"][0]["answer"], "没有固定默认");
         assert_eq!(resumed["stages"][2]["fileContent"], "没有固定默认");
-        let state = preference_test_state(&failed.path().join("natural.db"));
+        let state = open_test_state(&failed.path().join("natural.db"));
         let conn = state.db.lock().unwrap();
         let unchanged: (String, i64) = conn
             .query_row(
@@ -1986,7 +1995,7 @@ async fn natural_preference_completion_uses_the_real_threshold_and_reopens_main(
                 fixed["stages"][0]["previousReview"],
                 fixed["stages"][0]["currentReview"]
             );
-            let state = preference_test_state(&failed.path().join("natural.db"));
+            let state = open_test_state(&failed.path().join("natural.db"));
             assert_eq!(state.db.lock().unwrap().query_row::<i64,_,_>("SELECT COUNT(*) FROM agent_steps WHERE session_id=?1 AND tool_name IN ('write_file','edit_file') AND success=1",[target],|r|r.get(0)).unwrap(),2,"Only the explicit new repair adds a write");
             let complete:String=state.db.lock().unwrap().query_row("SELECT message_id FROM task_runs WHERE session_id=?1 AND status='completed' ORDER BY rowid DESC LIMIT 1",[target],|r|r.get(0)).unwrap();
             let followup = tempfile::tempdir().unwrap();
@@ -2361,14 +2370,7 @@ async fn main_task_preferences_survive_reopen_without_replaying_source_history()
     let directory = root.path().join("project");
     std::fs::create_dir(&directory).unwrap();
     let database = root.path().join("main.db");
-    let make_state = || {
-        let mut state = crate::tests::test_app_state();
-        state.db = Arc::new(Mutex::new(crate::db::init(&database).unwrap()));
-        crate::db::migrate(&state.db.lock().unwrap()).unwrap();
-        crate::settings_cache::load_all(&state.db.lock().unwrap(), &state.cached_settings).unwrap();
-        state
-    };
-    let state = make_state();
+    let state = open_test_state(&database);
     {
         let conn = state.db.lock().unwrap();
         conn.execute("INSERT INTO sessions(id,title,created_at,updated_at) VALUES('pref-source','Source',1,1)",[]).unwrap();
@@ -2487,7 +2489,7 @@ async fn main_task_preferences_survive_reopen_without_replaying_source_history()
         0
     );
     drop(state);
-    let reopened = make_state();
+    let reopened = open_test_state(&database);
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let second = main_turn(
         &reopened,
@@ -2532,7 +2534,7 @@ const DAILY_RECALL_UNKNOWN: &str = "我之前说过要用什么颜色的窗帘�
 fn seed_daily_recall(database: &Path) {
     use crate::agent::adaptive_constraints::record_explicit_preference;
 
-    let state = preference_test_state(database);
+    let state = open_test_state(database);
     let conn = state.db.lock().unwrap();
     crate::commands::workspace::ensure_personal_workspace(&conn).unwrap();
     let yesterday = Utc::now().timestamp() - 86_400;
@@ -2734,7 +2736,7 @@ async fn daily_main_reopen_recalls_current_paraphrased_preference() {
     ] {
         let database = root.path().join(format!("{case}.db"));
         std::fs::copy(&snapshot, &database).unwrap();
-        let reopened = preference_test_state(&database);
+        let reopened = open_test_state(&database);
         let session = daily_recall_session(&reopened);
         let request = serde_json::from_value(json!({
             "sessionId":session,"role":"user","content":question,
@@ -2844,7 +2846,7 @@ fn configured_daily_recall_after_reopen() {
     let row = tokio::runtime::Runtime::new().unwrap().block_on(async {
             let db = root.join("current.db");
             std::fs::copy(&snapshot, &db).unwrap();
-            let state = preference_test_state(&db);
+            let state = open_test_state(&db);
             let session = daily_recall_session(&state);
             let provider =
                 crate::llm::create_foreground_provider_for_app(&model, Some(app.handle()), None)
@@ -3067,14 +3069,7 @@ async fn run_selected_persona_journey(
     let inventory = directory.join(PERSONA_FILE);
     std::fs::write(&inventory, PERSONA_TASK_REPLY).unwrap();
     let database = root.join("persona-main.db");
-    let open = || {
-        let mut state = crate::tests::test_app_state();
-        state.db = Arc::new(Mutex::new(crate::db::init(&database).unwrap()));
-        crate::db::migrate(&state.db.lock().unwrap()).unwrap();
-        crate::settings_cache::load_all(&state.db.lock().unwrap(), &state.cached_settings).unwrap();
-        state
-    };
-    let mut state = open();
+    let mut state = open_test_state(&database);
     let workspace = crate::commands::workspace::create_project_workspace_impl(
         &state,
         directory.to_string_lossy().into(),
@@ -3102,7 +3097,7 @@ async fn run_selected_persona_journey(
     ] {
         if content == PERSONA_REOPEN {
             drop(state);
-            state = open();
+            state = open_test_state(&database);
             let reopened =
                 crate::commands::workspace::open_workspace_impl(&state, &workspace.workspace.id)
                     .unwrap();
@@ -3579,15 +3574,7 @@ fn configured_long_daily_continuity() {
         } else {
             assert!(database.is_file(), "resume requires the first process's DB");
         }
-        let open_state = || {
-            let mut state = crate::tests::test_app_state();
-            state.db = Arc::new(Mutex::new(crate::db::init(&database).unwrap()));
-            crate::db::migrate(&state.db.lock().unwrap()).unwrap();
-            crate::settings_cache::load_all(&state.db.lock().unwrap(), &state.cached_settings)
-                .unwrap();
-            state
-        };
-        let mut state = open_state();
+        let mut state = open_test_state(&database);
         let session = if scope == "daily" {
             workspace::open_workspace_impl(&state, workspace::PERSONAL_WORKSPACE_ID)
         } else if seed {
@@ -3761,7 +3748,7 @@ fn configured_long_daily_continuity() {
                     assert!(summary.contains("PENDING-APRICOT-42"));
                     checkpoints.push(turn);
                     drop(state);
-                    state = open_state();
+                    state = open_test_state(&database);
                     assert_eq!(
                         ConversationWindow::load(&state.db.lock().unwrap(), &session, i64::MAX)
                             .unwrap()
@@ -3903,14 +3890,7 @@ async fn main_continuity_offline_uses_real_files_and_reopens_selected_history() 
     let directory = root.path().join("project");
     std::fs::create_dir(&directory).unwrap();
     let database = root.path().join("main.db");
-    let make_state = || {
-        let mut state = crate::tests::test_app_state();
-        state.db = Arc::new(Mutex::new(crate::db::init(&database).unwrap()));
-        crate::db::migrate(&state.db.lock().unwrap()).unwrap();
-        crate::settings_cache::load_all(&state.db.lock().unwrap(), &state.cached_settings).unwrap();
-        state
-    };
-    let state = make_state();
+    let state = open_test_state(&database);
     let opened = crate::commands::workspace::create_project_workspace_impl(
         &state,
         directory.to_string_lossy().into(),
@@ -3959,7 +3939,7 @@ async fn main_continuity_offline_uses_real_files_and_reopens_selected_history() 
     );
     let saved = std::fs::read(directory.join("draft.json")).unwrap();
     drop(state);
-    let reopened = make_state();
+    let reopened = open_test_state(&database);
     let second = main_turn(
         &reopened,
         None,
@@ -4135,7 +4115,7 @@ async fn main_continuity_offline_uses_real_files_and_reopens_selected_history() 
         probe["persistedSummary"].as_str().unwrap().to_owned()
     };
     drop(reopened);
-    let reopened = make_state();
+    let reopened = open_test_state(&database);
     let checkpoint = crate::commands::foreground_history::ConversationWindow::load(
         &reopened.db.lock().unwrap(),
         &session,

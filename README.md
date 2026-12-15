@@ -1,173 +1,85 @@
-# AngelBot
+<p align="center">
+  <img src="src-tauri/icons/128x128.png" width="92" height="92" alt="">
+</p>
 
-面向个人使用的开源 Windows AI 助手。日常安排、项目资料和电脑上的小任务，都交给同一位主助手来组织；你不需要在多个子代理会话之间切换。
+<h1 align="center">AngelBot</h1>
 
-> **0.2.0 · 开发预览，尚未发布**
->
-> 这是一个持续迭代的个人项目，欢迎从小任务开始试用并反馈问题。当前不是稳定发行版，也不承诺通用电脑接管或无人值守完成所有事务。
+<p align="center">
+  <strong>本地优先的 Windows 个人 AI 助手</strong><br>
+  聊聊今天的想法，整理手边的文件，记住你习惯的做法。
+</p>
 
-[查看发布状态](https://github.com/shuimo233/AngelBot/releases) · [反馈问题](https://github.com/shuimo233/AngelBot/issues)
+<p align="center">
+  <a href="#快速开始">快速开始</a> ·
+  <a href="docs/usage.md">使用指南</a> ·
+  <a href="CONTRIBUTING.md">参与开发</a> ·
+  <a href="https://github.com/shuimo233/AngelBot/issues">反馈问题</a>
+</p>
 
-不需要 AngelBot 云账户。会话和资料保存在本机；模型与工具服务由你自行连接，费用及可用额度取决于所选服务。
+<p align="center">
+  <a href="https://github.com/shuimo233/AngelBot/actions/workflows/verify.yml"><img alt="main 分支验证" src="https://github.com/shuimo233/AngelBot/actions/workflows/verify.yml/badge.svg?branch=main"></a>
+  <a href="LICENSE">MIT License</a>
+</p>
 
-![AngelBot 日常对话界面](docs/images/preview-0.2.0-conversation.jpg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/conversation-dark.png">
+  <img src="docs/images/conversation.png" alt="在日常对话里，和 AngelBot 商量带上相机去哪里走走" width="100%">
+</picture>
 
-*截图来自当前应用真实前端的受控预览，使用合成示例数据，不是真实用户会话或模型任务的验收记录。下方截图同样如此。*
+## 接着改一份周报
 
-## 可以从这些事开始
+和朋友筹备一场露天放映，报名表、试映笔记和周报都在「河岸放映会」文件夹里。把这个文件夹添加为项目，就能在对话里问 AngelBot 还有哪些事没定。
 
-- **日常对话与安排**：理清待办、整理思路、起草文字，需要时再创建提醒。切走后，日常或项目入口会标出新回复，点击可回到对应消息。「设置 → 通知」里的「后台回复完成」还可以打开 Windows 提醒，包括批准操作后继续完成的回复。
-- **阅读资料**：把文本、DOCX、XLSX 或 PDF 文字层的快照交给助手，整理摘要、清单和待核对问题。
-- **持续的项目工作**：一个文件夹对应一个项目主对话。日常聊天需要选择项目时，可直接把消息和附件发到选中的项目。文件任务中途断线，重开原对话说「继续」，可接着核对和完成文件。
-- **受控电脑操作与自动化**：为受信任应用配置能力，或连接可信 MCP 工具；本地提醒、脚本和模型任务按各自方式执行。
+周四试映结束，你用自己的编辑器改了周报开头。保存后，回到原来的对话。
 
-在自动化列表点击「每天 18:00」即可改期。MAA 返回分项结果时，任务卡优先显示失败和待核对的项目，完整回执可在「运行记录」查看。每日脚本或 MAA 晚于计划时间超过 15 分钟会记为「已错过」，并排到下个计划时间。若上次运行状态待核对，确认已结束后可点「恢复后续计划」。
+> 周报开头我自己改过了，保留那段。把周四的试映结果补进去。
 
-复制、移动和重命名不会覆盖已有目标；正文写入或编辑可能替换原内容。需要批准时，请核对操作目标、拟写内容和风险提示，不要只看模型说“完成了”。
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/project-workbench-dark.png">
+  <img src="docs/images/project-workbench.png" alt="河岸放映会项目，左边接着讨论进展，右边在工作台里阅读周报" width="100%">
+</picture>
 
-## 开始使用
+在右侧工作台打开 `周报.md`，边聊边核对正文。每个项目都有自己的对话。中途切去「日常」聊点别的，再回来也能接着做。
 
-### 1. 获取并打开
+*截图来自 AngelBot 0.2.0 的 Windows 桌面界面，使用示例对话和文件。*
 
-目前可按本文的[源码开发步骤](#从源码开发)在 Windows 上运行 AngelBot。安装包发布后可从 [GitHub Releases](https://github.com/shuimo233/AngelBot/releases) 下载。
+## 有些事，只想交代一次
 
-首次启动直接进入“日常”。没有配置模型时仍可浏览界面和项目，不会被配置向导挡住。
+- 「以后周报先写进展，待确认的事放最后。」在 **资料库** 里可以查看、修改或停用这条约定。[管理记忆和性格](docs/usage.md#记忆和性格)
+- 每周五都要汇总报名人数？在 **自动化** 里定时运行统计脚本，让模型把结果整理成简报。[设置自动化](docs/usage.md#自动化)
 
-### 2. 连接模型并保存
+## 快速开始
 
-打开「设置 → 模型与 API」，在「连接方式」选择服务商及接入方式，再选择或填写默认模型。
+**0.2.0 开发预览** · Windows 源码启动 · [发布记录](https://github.com/shuimo233/AngelBot/releases)
 
-- **API Key**：填写相应服务商的密钥和连接地址；密钥保存在系统凭据库。
-  更换服务商或连接地址后，请填写新连接的密钥。如果通过环境变量配置自定义网关，请同时指定 `ANGELBOT_API_BASE_URL` 和该网关的密钥。
-- **ChatGPT 套餐**：选择 OpenAI，在可用时显式登录并授权套餐用量。可用模型与额度以账户为准，不会自动切换到付费 API。
-
-聊天出现连接错误时，点「检查模型连接」可直接查看当前连接。遇到超时或网络中断，等网络恢复后再发；如果页面提示授权已失效，再重新登录。
-
-可以先点「测试连接」，测试可能消耗少量额度。**授权成功或测试通过后，点击「保存」使配置生效。**
-
-需要查网页时，在「设置 → 联网搜索」里选择并保存搜索服务。选「ChatGPT 套餐」会使用已保存的套餐模型和额度，是否可搜索取决于模型及账户策略。[OpenAI 套餐工具说明](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
-
-选「DeepSeek Search」时，填入 DeepSeek API Key 即可搭配当前对话模型使用。搜索由 DeepSeek 按成功请求计费。[DeepSeek 搜索接口与计费](https://api-docs.deepseek.com/guides/search/)
-
-不同模型的工具与图像能力不同，连接测试通过不代表任意电脑任务都能完成。
-
-### 3. 发送第一个小任务
-
-回到“日常”，试一句：
-
-> 帮我把今晚散步、读十页书和准备明天的待办排成一份轻松的清单。只回复文字，不操作文件或应用。
-
-想处理资料时，可以添加一份不含私人信息的小文件：
-
-> 根据这份资料列出三条要点和仍需核对的问题，不修改原文件。
-
-附件发送的是所选时刻的文字快照，不会授予文件夹访问权限，也不会自动同步原文件变化。
-
-## 日常与项目怎么选
-
-一次性的安排、问题和随手资料留在“日常”。需要持续处理一个文件夹时，打开“项目 → 添加项目”，通过 Windows 文件夹选择器选中目录。
-
-每个项目保留独立资料范围和唯一主对话，文件、浏览器和任务在工作台按需展开；返回日常不代表取消项目任务。
-
-![AngelBot 项目入口](docs/images/preview-0.2.0-projects.jpg)
-
-可以先用一个临时项目试：
-
-> 先阅读这个文件夹的关键文件，说明现状、风险和下一步。不要修改任何文件。
-
-确认只读结果符合预期，再提出有明确范围的修改请求。不要把应用已打开、输入已填写或脚本已退出，直接当作业务目标已完成。
-
-## 阅读与外观
-
-“设置 → 外观”支持文字侧栏／图标侧栏两种布局、主题、对话文字大小、减少动态效果和本地背景。布局共用同一份对话与设置；主题可以跟随系统，系统的减少动态效果设置始终优先。
-
-Windows 桌面版的桌宠默认关闭，可从外观设置或托盘打开。拖动可移动桌宠，点击角色可返回当前对话。位置会保留，也可以在外观设置恢复默认位置。
-
-![AngelBot 阅读与动效设置](docs/images/preview-0.2.0-appearance.jpg)
-
-## 人物卡与人设补充
-
-在“设置 → 性格 → 基础人格”给助手起名、写下角色底色并保存。平时想调整相处方式，直接在聊天里说就好。“今天先听我说”只管这次；“以后我吐槽工作时，等我问了再给建议”可以成为长期偏好。在“自主学习”可以查看学到的习惯、停止沿用某一条，或关闭偏好学习。
-
-首次使用可以直接和 AngelBot 聊天。想亲自写相处习惯、对话示例或调整语气，可以打开“人物卡”，也可以点“试写人物卡”和当前模型一起拟稿。已有喜欢的酒馆角色时，点“导入人物卡”选择 V1/V2/V3 JSON、带卡数据的 PNG 或 AngelBot 配置。预览满意后应用到草稿并保存。
-
-人物卡的描述、性格和对话示例会影响助手的表达。AngelBot 导入酒馆卡时跳过固定剧情场景，旧版已保存的人物卡会在加载时清理这个字段。导回酒馆时，格式要求的 `scenario` 留空。想长期保留某段背景，可以写进“人设补充”，也可以从世界书挑选条目，最多 4096 字。保存的补充会随对话提供。助手身份和工具权限由 AngelBot 管理。
-
-“资料库 → 人物卡与世界书”可查看当前人设、已保存的补充和随卡原文，也可以把选中的条目或片段加入人设草稿。确认草稿后在性格设置保存。
-
-## 资料、权限与备份
-
-- 默认资料目录为 `%LOCALAPPDATA%\com.angelbot.desktop`。兼容或迁移回滚模式可能沿用旧目录，不要仅凭默认路径搬动正在使用的资料。
-- 连接外部模型或工具时，完成请求所需的内容会交给对应服务。不要发送不希望该服务接触的私人资料。第三方 MCP 服务应来自你信任的来源，环境隔离不等于操作系统沙箱。
-- 记忆和学习可以关闭。明确表达的稳定偏好可凭原句记录，推测习惯仍需重复证据；临时任务约定不会因此变成全局偏好。
-- 在“设置 → 数据”导出或导入备份。普通导出不加密；密码加密导出可携带 MCP 专用密钥，恢复时写入系统凭据库，不回显原值。
-
-**设置页的普通及密码加密导出，都不包含由模型配置管理的 API Key 或 ChatGPT 登录令牌。** 新环境需要另行配置模型连接或登录。项目文件原件、子代理工作树和自动化执行队列也不包含在这两类导出中，项目原件请另外备份；恢复后需重新确认本机项目目录，不会自动继续旧任务。
-
-以上只描述“设置 → 数据”的导出。复制整个资料目录可能包含受保护的凭据文件，不应把目录冷拷贝视为无凭据备份，也不要直接公开上传原始资料目录。
-
-普通卸载默认保留资料；如果显式选择删除应用数据，资料及其目录内的迁移备份也会删除。备份文件应保存在该目录之外。
-
-[Memory Bridge 独立仓库](https://github.com/shuimo233/angelbot-memory-bridge) 提供源码、安装说明和问题反馈入口。支持 MCP 的客户端可以在本地记录项目决定、回查原话，或在新会话中接着上次的任务。AngelBot 桌面聊天使用自己的记忆系统。
-
-<details>
-<summary>支持的附件与限制</summary>
-
-- 文本：UTF-8，或带 BOM 的 UTF-16 LE/BE；支持 `txt`、`md`、`csv`、`tsv`、`json`、`log`、`yaml`、`yml`。
-- DOCX：提取正文与表格文字，不要求安装 Office；不是完整 Word 版式预览，不读取图片、文本框、页眉页脚、批注、脚注等内容，复杂域和修订会明确拒绝。
-- XLSX：提取保存的单元格原始值和合并范围，不计算公式、不按日期／百分比／货币显示格式换算；公式、隐藏内容和复杂扩展会明确拒绝。最多 4 张工作表、4096 个单元格，较大表格可先导出所需部分为 CSV。
-- PDF：按页提取文字层，最多 40 页。加密件不读取，扫描件需先 OCR。部分字体或表单内容可能缺失，版式、表格及阅读顺序以原件为准。
-- 每次最多 4 个附件；发送的 UTF-8 文字每个最多 16 KiB、合计 32 KiB，DOCX、XLSX 和 PDF 原文件每个最多 4 MiB。不静默截断。
-- 暂不支持图片、旧版 `.doc`／`.xls` 和宏工作簿 `.xlsm`。
-
-点击附件名称可在发送前核对实际文字，发送后可从原消息查看同一快照。默认随消息发送全文。开启长期记忆时，可对单个背景附件勾选「按需读取」，模型需要原文时再读取保存的快照。这里的附件限制不等于项目文件台或受信任应用的图像观察能力。
-
-</details>
-
-## 当前需要知道的限制
-
-- 主分支通过验证后，CI 会在新的 Windows 托管机上安装候选包，用本机模拟模型完成一轮对话，再重开程序核对记录。成功构建的安装包附带 SHA-256 和本次验收结果。普通 Windows 11 账户下的升级、卸载和恢复仍待验收。[查看构建记录](https://github.com/shuimo233/AngelBot/actions/workflows/verify.yml)
-- 本预览包未签名、未启用自动更新；后续版本需从预览发布页手动下载安装。
-- 电脑操作依赖已授权应用及可识别的目标，复杂网页、多窗口或特殊控件可能失败。邮件／日历等服务不会因为存在入口就自动接通。
-- 定时任务仅在 AngelBot 运行时触发，不会唤醒关机或睡眠中的电脑。本地脚本已在隔离环境验证真实执行、落盘及暂停／停止保护；本轮模型自动化仅核实排队与取消，尚未证明真实模型完成任务。脚本退出成功、MAA 队列结束和控件回执不保证业务目标完成；MAA 的真实游戏队列仍属试用范围。
-- 广泛第三方应用、真实模型复杂业务和自然多日稳定性仍在持续改进。结果不明确时先检查实际状态，不要盲目重复可能产生副作用的操作。
-
-这些限制随反馈逐步改进，不把早期测试版包装成稳定版。当前能力和已知问题见 [路线图](docs/current-roadmap.md)。
-
-## 反馈问题
-
-在 [GitHub Issues](https://github.com/shuimo233/AngelBot/issues) 留下：
-
-- AngelBot 版本、Windows 版本、模型名称／服务商。
-- 复现步骤、预期结果和实际表现。
-- 必要的截图或简短日志；提交前去掉私人内容。
-
-不要提交 API Key、登录令牌、完整数据库或原始个人资料目录。
-
-## 从源码开发
-
-需要 Node.js 20+、Rust stable 及 Windows 构建工具链、WebView2 Runtime。
+| 环境 | 需要安装 |
+| --- | --- |
+| 开发工具 | Git、Node.js 22 最新补丁版（含 npm）、Rust stable（MSVC） |
+| Windows 组件 | Visual Studio 的「使用 C++ 的桌面开发」工作负载、Windows SDK、WebView2 Runtime |
 
 ```powershell
 git clone https://github.com/shuimo233/AngelBot.git
-cd AngelBot
+Set-Location AngelBot
 npm ci
 npm run tauri dev
 ```
 
-`npm run dev` 运行前端，`npm run tauri dev` 启动完整桌面应用。在 Windows 上，`npm run release:build` 生成安装候选，构建完成后打开 `dist/windows/` 可找到默认 Release 程序和安装包目录的快捷方式。
+打开 **设置 → 模型与 API**，选好服务商和模型，点击 **保存并使用**。可以接入本机 Ollama，也可以用已有的[模型服务](docs/usage.md#连接模型)。
 
-### 在哪里找文件
+回到 **日常** 开始聊天。想一起处理文件，点 **项目 → 添加项目**，选择你的笔记文件夹。
 
-| 要找什么 | 位置 |
-| --- | --- |
-| 应用源码 | [前端](src/) · [桌面后端](src-tauri/src/) · [Memory Bridge 插件](packages/memory-bridge/) |
-| 构建结果 | `dist/web/` 是编译好的前端，`dist/windows/` 是 Windows 桌面产物入口 |
-| 开发与测试 | [开发脚本](scripts/) · [桌面验收](e2e/)；本机新验收记录按任务放在 `logs/runs/` |
-| 设计与文档 | [美术素材](artwork/) · [工程文档](docs/)；本机交互原型放在 `artwork/local/prototypes/` |
+会话和资料默认保存在本机。使用外部模型或联网工具时，相关内容会发送到你选择的服务。每段对话都能单独设置[执行权限](docs/usage.md#文件与权限)。
 
-代码改动按 [开发约定](AGENTS.md) 和 [验证说明](.codex/skills/angelbot-verify/SKILL.md) 执行，统一入口为 `python scripts/verify.py`。产品边界见 [设计原则](docs/design-philosophy.md)，发布约定见 [发布流程](.github/RELEASING.md)。
+已有日用版？开发版默认和它共用本机资料，请先从托盘退出，或按[隔离试用指南](docs/desktop-trial-windows.md)单独运行。
+
+## 参与开发
+
+AngelBot 用 React 和 TypeScript 构建界面，桌面端基于 Tauri 2、Rust 和 SQLite。第一次贡献可以从[开发指南](CONTRIBUTING.md)开始，或在[功能地图](e2e/feature-map.md)里找到感兴趣的场景。
+
+[前端](src/) · [桌面后端](src-tauri/src/) · [组件库](src/ui/README.md) · [工程文档](docs/README.md) · [路线图](docs/current-roadmap.md)
+
+桌面端内置记忆功能。想在其他 MCP 客户端里使用记忆工具，可以看看独立项目 [Memory Bridge](https://github.com/shuimo233/angelbot-memory-bridge)。
 
 ## 许可
 
-[MIT](LICENSE)。第三方组件保留各自许可，见 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)。
+代码采用 [MIT 许可证](LICENSE)。另见[第三方声明](THIRD_PARTY_NOTICES.txt)和[美术素材说明](artwork/mascot/ASSETS.md)。

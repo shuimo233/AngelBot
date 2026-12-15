@@ -1,11 +1,9 @@
-//! Tests for `PendingMessageQueue` (Issue #097).
+//! Tests for [`PendingMessageQueue`](crate::agent::pending_queue::PendingMessageQueue).
 //!
 //! The queue collects user messages that arrive while an agent turn is
 //! in progress. The runner drains the queue before each LLM call so the
 //! model can see mid-turn corrections instead of carrying them over to
 //! the next turn.
-//!
-//! Reference: issues/097-pending-message-queue.md
 
 #[cfg(test)]
 mod tests {

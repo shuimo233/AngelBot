@@ -108,6 +108,7 @@ fn recall(history: &[Message], question: &str, root: &Path) -> (Vec<MemoryContex
     (
         rows.into_iter()
             .map(|row| MemoryContext {
+                knowledge_id: (row.category == "knowledge").then_some(row.id),
                 category: row.category,
                 content: row.content,
                 importance: row.importance,

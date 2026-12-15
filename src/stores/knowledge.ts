@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import type { RustMemory } from '$lib/commands/memory';
 
 export interface KnowledgeEntry {
   id: string;
@@ -20,7 +21,7 @@ interface KnowledgeState {
   error: string | null;
   query: string;
   setQuery: (q: string) => void;
-  loadKnowledge: () => Promise<void>;
+  loadKnowledge: (readMemories?: () => Promise<RustMemory[]>) => Promise<void>;
 }
 
 let loadVersion = 0;
@@ -33,12 +34,12 @@ export const useKnowledgeStore = create<KnowledgeState>((set) => ({
 
   setQuery: (q) => set({ query: q }),
 
-  loadKnowledge: async () => {
+  loadKnowledge: async (readMemories) => {
     const version = ++loadVersion;
     set({ isLoading: true, error: null });
     try {
-      const { getMemories } = await import('$lib/commands/memory');
-      const all = await getMemories();
+      const read = readMemories ?? (await import('$lib/commands/memory')).getMemories;
+      const all = await read();
       const knowledge = all
         .filter((m) => m.category === 'knowledge' || m.source === 'knowledge')
         .map((m) => ({

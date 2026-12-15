@@ -80,8 +80,11 @@ export const useWorkspacesStore = create<WorkspaceState>((set, get) => ({
         return;
       }
       const current = get().activeWorkspaceId;
-      const activeWorkspaceId = workspaces.some((item) => item.id === current)
-        ? current : workspaces[0]?.id ?? null;
+      // Only a unique interrupted Main can change the cold-start destination.
+      // Never redirect an existing selection on a catalogue refresh.
+      const resumes = current === null ? workspaces.filter(item => item.autoContinueMessageId) : [];
+      const activeWorkspaceId = resumes.length === 1 ? resumes[0].id
+        : workspaces.some(item => item.id === current) ? current : workspaces[0]?.id ?? null;
       set({ workspaces, loading: false });
       if (activeWorkspaceId) {
         const opening = get().openWorkspace(activeWorkspaceId);

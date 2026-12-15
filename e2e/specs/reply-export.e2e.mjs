@@ -38,7 +38,7 @@ describe('native reply export', () => {
     await composer.waitForDisplayed({ timeout: 20_000 });
     await composer.setValue('生成一份用于本机保存回复验收的纯文字清单。');
     await browser.$('button[title="发送"]').click();
-    const save = await browser.$('button[title="保存为 Markdown 或文本新文件，不覆盖已有文件"]');
+    const save = await browser.$('button[aria-label="保存回复…"]');
     await save.waitForDisplayed({ timeout: 20_000 });
     const before = await browser.tauri.execute(({ core }, sessionId) => core.invoke('get_messages', { sessionId }), sessionId);
     assert.deepEqual(before.map(row => row.role), ['user', 'assistant']);

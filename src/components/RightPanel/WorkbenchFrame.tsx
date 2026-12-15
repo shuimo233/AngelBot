@@ -1,9 +1,13 @@
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react';
 import { useThemeStore } from '$stores/theme';
 
 const MIN_WIDTH = 280;
 const MAX_WIDTH = 760;
-const DEFAULT_WIDTH = 336;
+const DEFAULT_WIDTH = 420;
+const FILES_WIDTH = 600;
+// The CSS maximum already reserves 440px for chat. Keep additional
+// reading room unless the user explicitly drags the divider.
+const CHAT_RESERVE = 144;
 const WIDTH_KEY = 'workbenchWidth';
 const COMPACT_QUERY = '(max-width: 1050px)';
 
@@ -22,22 +26,26 @@ export function useCompactWorkbench() {
 
 function loadWidth() {
   try {
-    const width = Number(localStorage.getItem(WIDTH_KEY) ?? DEFAULT_WIDTH);
+    const saved = localStorage.getItem(WIDTH_KEY);
+    if (saved === null) return null;
+    const width = Number(saved);
     if (Number.isFinite(width)) return Math.round(Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, width)));
   } catch { /* The default still works without local storage. */ }
-  return DEFAULT_WIDTH;
+  return null;
 }
 
-export function WorkbenchFrame({ children, compact }: { children: ReactNode; compact: boolean }) {
+export function WorkbenchFrame({ children, compact, panel, files }: {
+  children: ReactNode; compact: boolean; panel: RefObject<HTMLElement>; files: boolean;
+}) {
   const layout = useThemeStore((state) => state.layout);
-  const panel = useRef<HTMLElement>(null);
-  const [preferredWidth, setPreferredWidth] = useState(loadWidth);
+  const [customWidth, setCustomWidth] = useState(loadWidth);
   const [maximum, setMaximum] = useState(MAX_WIDTH);
   const [resizing, setResizing] = useState(false);
-  const drag = useRef<{ id: number; startX: number; startWidth: number; preferred: number; width: number } | null>(null);
-  const width = Math.min(preferredWidth, maximum);
+  const drag = useRef<{ id: number; startX: number; startWidth: number; preferred: number | null; width: number } | null>(null);
+  const defaultWidth = files ? Math.max(DEFAULT_WIDTH, Math.min(FILES_WIDTH, maximum - CHAT_RESERVE)) : DEFAULT_WIDTH;
+  const width = Math.min(customWidth ?? defaultWidth, maximum);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     function measureLimit() {
       if (!panel.current) return;
       const limit = parseFloat(getComputedStyle(panel.current).maxWidth);
@@ -46,12 +54,14 @@ export function WorkbenchFrame({ children, compact }: { children: ReactNode; com
     measureLimit();
     window.addEventListener('resize', measureLimit);
     return () => window.removeEventListener('resize', measureLimit);
-  }, [layout]);
+  }, [layout, panel, compact]);
 
-  function saveWidth(next: number) {
-    setPreferredWidth(next);
-    try { localStorage.setItem(WIDTH_KEY, String(next)); }
-    catch { /* Keep the new size for this open panel. */ }
+  function saveWidth(next: number | null) {
+    setCustomWidth(next);
+    try {
+      if (next === null) localStorage.removeItem(WIDTH_KEY);
+      else localStorage.setItem(WIDTH_KEY, String(next));
+    } catch { /* Keep the new size for this open panel. */ }
   }
 
   function endDrag(pointerId: number) {
@@ -59,14 +69,14 @@ export function WorkbenchFrame({ children, compact }: { children: ReactNode; com
     if (active?.id !== pointerId) return;
     drag.current = null;
     setResizing(false);
-    if (active.width === active.startWidth) setPreferredWidth(active.preferred);
+    if (active.width === active.startWidth) setCustomWidth(active.preferred);
     else saveWidth(active.width);
   }
 
   return (
     <aside ref={panel} id="conversation-workbench" className="right-panel" aria-label="工作侧栏"
       style={{
-        '--right-panel-width': `${preferredWidth}px`,
+        '--right-panel-width': `${customWidth ?? defaultWidth}px`,
         '--workbench-width-floor': `${MIN_WIDTH}px`,
         '--workbench-width-ceiling': `${MAX_WIDTH}px`,
       } as CSSProperties}>
@@ -77,7 +87,7 @@ export function WorkbenchFrame({ children, compact }: { children: ReactNode; com
         onPointerDown={(event) => {
           if (event.button !== 0 || drag.current) return;
           event.currentTarget.setPointerCapture(event.pointerId);
-          drag.current = { id: event.pointerId, startX: event.clientX, startWidth: width, preferred: preferredWidth, width };
+          drag.current = { id: event.pointerId, startX: event.clientX, startWidth: width, preferred: customWidth, width };
           setResizing(true);
         }}
         onPointerMove={(event) => {
@@ -85,12 +95,12 @@ export function WorkbenchFrame({ children, compact }: { children: ReactNode; com
           if (active?.id !== event.pointerId) return;
           const next = Math.round(active.startWidth + active.startX - event.clientX);
           active.width = Math.max(MIN_WIDTH, Math.min(maximum, next));
-          setPreferredWidth(active.width);
+          setCustomWidth(active.width);
         }}
         onPointerUp={(event) => endDrag(event.pointerId)}
         onPointerCancel={(event) => endDrag(event.pointerId)}
         onLostPointerCapture={(event) => endDrag(event.pointerId)}
-        onDoubleClick={() => saveWidth(DEFAULT_WIDTH)}
+        onDoubleClick={() => saveWidth(null)}
         onKeyDown={(event) => {
           const next = event.key === 'ArrowLeft' ? width + 16 : event.key === 'ArrowRight' ? width - 16
             : event.key === 'Home' ? MIN_WIDTH : event.key === 'End' ? maximum : null;

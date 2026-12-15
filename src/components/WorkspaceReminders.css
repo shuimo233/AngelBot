@@ -3,15 +3,30 @@
 .workspace-automation-indicator {
   padding: 6px 8px; border: 0; border-radius: var(--ui-radius-control);
   background: transparent; color: var(--color-text-secondary); font: inherit;
-  font-size: 12px; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer;
+  font-size: var(--ui-size-caption); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer;
 }
 .workspace-automation-indicator:hover { background: var(--ui-hover); color: var(--color-text); }
 .workspace-automation-indicator:focus-visible { outline: 2px solid var(--color-accent-border); outline-offset: 2px; }
 .workspace-automation-notice { display: inline-flex; align-items: center; min-width: 0; }
-.workspace-automation-receipt { display: inline-flex; gap: 3px; align-items: baseline; }
+.workspace-automation-receipt {
+  display: inline-flex; align-items: baseline; gap: var(--ui-space-2);
+  max-width: 16rem; min-height: 30px;
+}
 .workspace-automation-receipt > span { overflow: hidden; text-overflow: ellipsis; }
-.workspace-automation-dismiss { flex: none; font-size: 16px; }
-.chat-header-right:has(.workspace-automation-notice) { max-width: calc(100% - 44px); min-width: 0; }
+.workspace-automation-receipt > strong { flex: none; color: var(--ui-accent-text); font-weight: 600; }
+.workspace-automation-receipt > small { font-size: inherit; font-variant-numeric: tabular-nums; }
+.workspace-automation-dismiss { flex: none; min-width: 30px; font-size: 16px; line-height: 18px; }
+.chat-header-new:has(.workspace-automation-notice) { container: chat-notice / inline-size; }
+.chat-header-right:has(.workspace-automation-notice) { max-width: calc(100% - 64px); min-width: 0; }
+@container chat-notice (max-width: 550px) {
+  .chat-header-right { gap: var(--ui-space-1); }
+  .workspace-automation-receipt { max-width: 11rem; gap: var(--ui-space-1); padding-inline: var(--ui-space-1); }
+  .workspace-automation-receipt > small { display: none; }
+}
+@container chat-notice (max-width: 380px) {
+  .chat-header-action:not(.chat-header-workbench) span { display: none; }
+  .workspace-automation-receipt > span { display: none; }
+}
 
 .workspace-reminders-content { display: grid; gap: var(--ui-space-3); }
 .workspace-reminders-section h4 { margin: 0 0 var(--ui-space-2); font-size: var(--ui-size-sm); font-weight: 600; }

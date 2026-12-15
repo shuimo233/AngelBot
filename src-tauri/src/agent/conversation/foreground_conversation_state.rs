@@ -131,6 +131,26 @@ impl ForegroundConversationState {
         messages
     }
 
+    /// Bare continuations have no topic of their own. Reuse only the preceding
+    /// visible user turn for matching, never tool output, summary or another
+    /// session. Keep the actual request and its clock unchanged.
+    pub(crate) fn opening_preference_query<'a>(
+        current: &'a str,
+        messages: &'a [LlmMessage],
+    ) -> &'a str {
+        let text = current.trim().trim_end_matches(['。', '！', '!', '.']);
+        if matches!(
+            text,
+            "继续" | "接着说" | "继续刚才的问题" | "继续刚才的话题"
+        ) || text.eq_ignore_ascii_case("continue")
+        {
+            if let Some(previous) = messages.iter().rev().filter(|m| m.role == "user").nth(1) {
+                return &previous.content;
+            }
+        }
+        current
+    }
+
     /// Add context to the current user message only for this provider call.
     /// Canonical history and tool results keep their original contents.
     pub(crate) fn model_request<'a>(
@@ -390,6 +410,33 @@ mod tests {
         assert!(ordinary
             .iter()
             .all(|message| TurnClock::from_message(message).is_none()));
+    }
+
+    #[test]
+    fn quiet_memory_only_reuses_the_visible_question_for_a_bare_continuation() {
+        let previous = "现在有固定的默认饮品吗？";
+        for current in [
+            "继续",
+            "接着说。",
+            "继续刚才的问题。",
+            "继续看周报",
+            "聊聊爵士乐",
+        ] {
+            let messages = [
+                AgentMessage::System("旧项目".into()).to_llm_message(),
+                AgentMessage::User(previous.into()).to_llm_message(),
+                AgentMessage::Assistant("咖啡".into()).to_llm_message(),
+                AgentMessage::User(current.into()).to_llm_message(),
+            ];
+            let query = ForegroundConversationState::opening_preference_query;
+            let expected = if matches!(current, "继续看周报" | "聊聊爵士乐") {
+                current
+            } else {
+                previous
+            };
+            assert_eq!(query(current, &messages), expected);
+            assert_eq!(query(current, &messages[2..]), current);
+        }
     }
 
     #[test]

@@ -18,7 +18,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -269,6 +269,10 @@ impl SkillRegistry {
         self.skills.values().collect()
     }
 
+    pub(crate) fn source(&self, id: &str) -> Option<&Path> {
+        self.source_files.get(id).map(PathBuf::as_path)
+    }
+
     /// Get skill IDs
     pub fn ids(&self) -> Vec<String> {
         self.skills.keys().cloned().collect()
@@ -367,6 +371,7 @@ impl SkillRegistry {
     pub fn prompt_instructions(
         &self,
         task: &str,
+        disabled: &HashSet<String>,
     ) -> Vec<crate::agent::config::SkillPromptInstruction> {
         const MAX_SKILLS: usize = 12;
         const MAX_RELEVANT_SKILLS: usize = 3;
@@ -377,6 +382,7 @@ impl SkillRegistry {
         let mut entries = self
             .skills
             .values()
+            .filter(|manifest| !disabled.contains(&manifest.id))
             .filter_map(|manifest| {
                 let source = self.source_files.get(&manifest.id)?;
                 let name = source.file_name()?.to_str()?;
@@ -664,7 +670,8 @@ Author: Test Author
 
         let mut registry = SkillRegistry::new();
         registry.register_from_file(&skill_file).unwrap();
-        let instructions = registry.prompt_instructions("Use /review-skill for this change.");
+        let instructions =
+            registry.prompt_instructions("Use /review-skill for this change.", &HashSet::new());
 
         assert_eq!(instructions.len(), 1);
         assert_eq!(instructions[0].id, "review-skill");
@@ -709,7 +716,7 @@ Author: Test Author
         );
         let ids = |task| {
             registry
-                .prompt_instructions(task)
+                .prompt_instructions(task, &HashSet::new())
                 .into_iter()
                 .map(|skill| skill.id)
                 .collect::<Vec<_>>()
@@ -748,7 +755,8 @@ Author: Test Author
             .unwrap();
             registry.register_from_file(&file).unwrap();
         }
-        let instructions = registry.prompt_instructions("Reconcile invoice totals");
+        let instructions =
+            registry.prompt_instructions("Reconcile invoice totals", &HashSet::new());
         assert_eq!(
             instructions
                 .iter()
@@ -764,8 +772,10 @@ Author: Test Author
         let policy = "# Project Policy\nKeep original source links.";
         fs::write(&policy_path, policy).unwrap();
         registry.register_from_file(&policy_path).unwrap();
-        let instructions =
-            registry.prompt_instructions("Use /workflow-0, /workflow-1 and /workflow-2.");
+        let instructions = registry.prompt_instructions(
+            "Use /workflow-0, /workflow-1 and /workflow-2.",
+            &HashSet::new(),
+        );
         assert_eq!(instructions.len(), 4);
         assert_eq!(instructions[0].instructions, policy);
         assert_eq!(

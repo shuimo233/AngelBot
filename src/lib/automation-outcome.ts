@@ -58,6 +58,9 @@ export function automationOutcome(executorKind: string, run: AutomationRunSummar
   const local = maa || executorKind === 'script';
   const agent = executorKind === 'agent';
   const reminder = executorKind === 'notification';
+  if (maa && run.status === 'update_pending') {
+    return { label: '等待 MAA 更新', state: 'attention' };
+  }
   switch (run.status) {
     case 'queued':
       return { label: '排队中', state: 'pending' };
@@ -80,9 +83,17 @@ export function automationOutcome(executorKind: string, run: AutomationRunSummar
         guidance: reminder ? '请检查 Windows 通知设置。需要时可手动提醒。' : undefined,
       };
     case 'failed':
+      if (maa) {
+        // Older runs can retain the queue's terminal summary without per-task receipts.
+        const hasFailedTask = run.maaTasks?.items.some(task => task.status === 'failed')
+          || run.summary.startsWith('MAA 队列已结束，部分任务失败；');
+        return hasFailedTask
+          ? { label: 'MAA 有任务失败', state: 'attention', guidance: '请到 MAA 查看失败项。' }
+          : { label: 'MAA 执行失败', state: 'attention', guidance: '请查看本次运行记录。' };
+      }
       return {
-        label: maa ? 'MAA 有任务失败' : '执行失败', state: 'attention', workspaceAction: agent ? '继续处理' : undefined,
-        guidance: maa ? '请到 MAA 查看失败项。' : local ? '请查看运行记录并核对实际结果。' : undefined,
+        label: '执行失败', state: 'attention', workspaceAction: agent ? '继续处理' : undefined,
+        guidance: local ? '请查看运行记录并核对实际结果。' : undefined,
       };
     case 'timed_out':
       return { label: '已超时', state: 'attention', guidance: '请核对实际结果后再重试。' };

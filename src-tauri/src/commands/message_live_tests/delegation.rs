@@ -1194,11 +1194,6 @@ async fn main_turn_for_session(
                 fast_mode: None,
                 web_search_setup: None,
             },
-            None,
-            crate::commands::message::ForegroundUserTurn::Append,
-            None,
-            None,
-            None,
         ),
     )
     .await

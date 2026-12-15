@@ -272,10 +272,14 @@ impl ToolHandler for RecallMemoriesHandler {
         let include_preferences = !args.exclude_preferences.unwrap_or(false);
         let include_habits =
             learning_enabled && include_preferences && args.include_learned_habits.unwrap_or(false);
+        // Raw storage errors can include schema and path information. Report
+        // failed searches (including follow-ups) distinctly from empty hits.
+        let unavailable =
+            || ToolResult::error("recall_memories", "记忆查询失败，暂时无法核实相关记录。");
         let (mut rows, partial_habits) =
             match recall_rows(&db, &args.query, limit, include_preferences, include_habits) {
                 Ok(found) => found,
-                Err(e) => return ToolResult::error("recall_memories", e),
+                Err(_) => return unavailable(),
             };
         let mut direct_count = rows.len();
         let mut expanded = false;
@@ -291,7 +295,7 @@ impl ToolHandler for RecallMemoriesHandler {
                     expanded = true;
                 }
                 Ok(None) => {}
-                Err(error) => return ToolResult::error("recall_memories", error),
+                Err(_) => return unavailable(),
             }
         } else if (!facts_only_hit || include_preferences)
             && rows.len() < limit
@@ -315,7 +319,7 @@ impl ToolHandler for RecallMemoriesHandler {
                 };
                 let matches = match matches {
                     Ok(found) => found,
-                    Err(e) => return ToolResult::error("recall_memories", e),
+                    Err(_) => return unavailable(),
                 };
                 // Never promote character-only matches from a generated hint.
                 // Return original records, not the model's reformulation as fact.
@@ -392,8 +396,7 @@ fn recall_rows(
     let mut partial_habits = Vec::new();
     if include_preferences {
         // Character-only candidates are reserved for explicit habit inspection.
-        let habits = find_preferences(db, query, limit, include_habits, include_habits)
-            .map_err(|e| format!("查询偏好失败: {e}"))?;
+        let habits = find_preferences(db, query, limit, include_habits, include_habits)?;
         let formatted = habits
             .records
             .into_iter()
@@ -410,8 +413,7 @@ fn recall_rows(
     } else {
         crate::fts::MemoryRecallMode::ExplicitFacts
     };
-    let saved = recall_explicit_memories(db, query.trim(), limit, mode)
-        .map_err(|e| format!("查询记忆失败: {e}"))?;
+    let saved = recall_explicit_memories(db, query.trim(), limit, mode)?;
     // Inspect both sources before the combined cutoff. Interleave them so one
     // full source cannot silently hide all matches from the other.
     let mut preferences = rows.into_iter();
@@ -565,7 +567,7 @@ pub fn register(registry: &mut ToolRegistry, db: Arc<Mutex<Connection>>) {
     registry.register(
         Tool::new(
             "recall_memories",
-            "查找已保存的记忆与用户明确表达的偏好，可跨会话核对过去的个人约定。返回来源记录 ID；推测习惯单独选择，不代表已确认事实。",
+            "查找已保存的记忆与用户明确表达的偏好，可跨会话核对过去的个人约定。返回来源记录 ID；推测习惯单独选择，不代表已确认事实。答复直接引用参考资料时，在对应语句后保留工具返回的 [memory:ID]。",
             serde_json::json!({"type":"object","additionalProperties":false,"properties":{"query":{"type":"string","description":"搜索关键词，可用空格分隔；查现行偏好时，用用户询问的用途、场景或别称，避免用猜测的答案或开场参考里的候选值来限定检索。空字符串列出近期记录。"},"exclude_preferences":{"type":"boolean","default":false,"description":"仅当用户明确要求不查询偏好时设true，排除显式偏好及推测习惯，覆盖习惯开关。通常省略或false；不要将普通问题分类为仅事实。"},"alternatives":{"type":"array","maxItems":5,"items":{"type":"string","minLength":2,"maxLength":24},"description":"确认现行约定时，提供主题的其他说法或适用场景作为短关键词；只找到旧原话时，可从原句中提取适用时间或场景补查更正。只命中事实也可补查偏好。合计不超limit，按原句核对适用范围。"},"limit":{"type":"integer","minimum":1,"maximum":20,"description":"合计最多返回 1-20 条，默认 5 条"},"include_learned_habits":{"type":"boolean","default":false,"description":"用户明确要求检查推测习惯时才开。检查时可能额外列出标记的部分字面匹配；默认false仍查询用户明确表达的偏好。"}},"required":["query"]}),
         )
         .with_category(ToolCategory::Extension)
@@ -611,6 +613,23 @@ mod tests {
         let mut registry = ToolRegistry::empty();
         register(&mut registry, db.clone());
         (db, registry)
+    }
+
+    #[test]
+    fn quiet_memory_reports_failed_lookup_without_returning_a_storage_error_or_empty_hit() {
+        let (db, registry) = fixture();
+        db.lock()
+            .unwrap()
+            .execute_batch("DROP TABLE adaptive_constraints;")
+            .unwrap();
+        let result = call(
+            &registry,
+            "recall_memories",
+            serde_json::json!({"query":"工作日"}),
+        );
+        assert!(!result.success);
+        assert!(result.content.contains("记忆查询失败"));
+        assert!(!result.content.contains("adaptive_constraints"));
     }
 
     #[test]
@@ -1255,6 +1274,7 @@ mod tests {
             crate::agent::adaptive_constraints::project_for_session(&conn, "source-order").unwrap();
         let opening = crate::agent::adaptive_constraints::render_opening_preference_timeline(
             &projection.records,
+            "饮品",
         );
         let recall_body = rows
             .iter()

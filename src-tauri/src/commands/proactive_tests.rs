@@ -17,6 +17,7 @@ mod tests {
     #[test]
     fn test_notification_settings_default_all_enabled() {
         let settings = NotificationSettings::default();
+        assert!(!settings.task_issues_only);
         assert!(
             settings.chat_reply,
             "chat_reply should be enabled by default"
@@ -60,6 +61,15 @@ mod tests {
 
         assert!(!settings.file_change);
         assert!(settings.system);
+    }
+
+    #[test]
+    fn legacy_notification_settings_keep_existing_delivery_policy() {
+        let old: NotificationSettings = serde_json::from_str(
+            r#"{"chat_reply":false,"reminder":true,"task_complete":true,"file_change":false,"system":true}"#
+        ).unwrap();
+        assert!(old.task_complete && !old.task_issues_only);
+        assert!(old.reminder && !old.chat_reply && !old.file_change);
     }
 
     #[test]

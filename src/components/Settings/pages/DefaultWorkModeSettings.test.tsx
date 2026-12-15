@@ -25,29 +25,49 @@ const preferences = {
 
 describe('DefaultWorkModeSettings', () => {
   beforeEach(() => {
+    vi.clearAllMocks();
     localStorage.clear();
-    usePreferencesStore.setState({ preferences });
+    usePreferencesStore.setState({ preferences, runningEnterAction: 'queue' });
     vi.mocked(initializeMemoryControls).mockImplementation(async (legacy) => legacy);
     vi.mocked(saveMemoryControls).mockResolvedValue({ useLongTermMemory: false, evolutionEnabled: true });
   });
 
-  it('persists response defaults and the memory setting', async () => {
+  it('persists reply defaults without changing long-term memory', async () => {
     const user = userEvent.setup();
     render(<DefaultWorkModeSettings />);
 
     await user.click(screen.getByRole('radio', { name: '简洁' }));
     await user.click(screen.getByRole('radio', { name: 'English' }));
-    await user.click(screen.getByLabelText('使用长期记忆'));
+    expect(screen.queryByLabelText('使用长期记忆')).not.toBeInTheDocument();
 
     await waitFor(() => expect(usePreferencesStore.getState().preferences.habits).toMatchObject({
       responseLength: 'short',
       responseLanguage: 'en-US',
-      useLongTermMemory: false,
+      useLongTermMemory: true,
     }));
-    expect(saveMemoryControls).toHaveBeenCalledWith({ useLongTermMemory: false });
+    expect(saveMemoryControls).not.toHaveBeenCalled();
     expect(JSON.parse(localStorage.getItem('angelbot_preferences') ?? '{}').habits).toMatchObject({
       responseLanguage: 'en-US',
     });
+  });
+
+  it('remembers the running Enter choice on reopen and defaults unknown stored values to queue', async () => {
+    const user = userEvent.setup();
+    render(<DefaultWorkModeSettings />);
+    expect(screen.getByRole('radio', { name: '排队' })).toBeChecked();
+    await user.click(screen.getByRole('radio', { name: '引导' }));
+    expect(screen.getByRole('radio', { name: '引导' })).toBeChecked();
+    expect(usePreferencesStore.getState().preferences).toEqual(preferences);
+    expect(saveMemoryControls).not.toHaveBeenCalled();
+    const reopen = async () => {
+      vi.resetModules();
+      return (await import('$stores/preferences')).usePreferencesStore.getState().runningEnterAction;
+    };
+    expect(await reopen()).toBe('steer');
+    localStorage.setItem('angelbot.composer.runningEnterAction', 'unknown');
+    expect(await reopen()).toBe('queue');
+    localStorage.removeItem('angelbot.composer.runningEnterAction');
+    expect(await reopen()).toBe('queue');
   });
 
 });

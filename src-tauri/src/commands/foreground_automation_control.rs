@@ -629,7 +629,7 @@ mod tests {
             created["maaConfig"],
             serde_json::json!({
                 "appId": "maa-app", "appDisplayName": "Fixture MAA",
-                "launchEmulator": true, "timeoutSeconds": 3600,
+                "launchEmulator": true, "allowAutoUpdate": false, "timeoutSeconds": 3600,
             })
         );
         let overview = super::super::automation::workspace_automation_overview(

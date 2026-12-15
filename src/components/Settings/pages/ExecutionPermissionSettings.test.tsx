@@ -27,7 +27,7 @@ describe('ExecutionPermissionSettings', () => {
     render(<ExecutionPermissionSettings />);
 
     await waitFor(() => expect(getAgentExecutionPermission).toHaveBeenCalledOnce());
-    expect(screen.getByText(/适用于所有工作区/)).toHaveTextContent('各自授权照常生效');
+    expect(screen.getByText(/只用于跟随默认的会话/)).toHaveTextContent('单独设置的会话不受影响');
     expect(await screen.findByText(/普通 MCP 发送或删除可能直接执行/)).toHaveTextContent('仍需单独确认');
 
     await user.click(screen.getByRole('button', { name: /完全访问/ }));

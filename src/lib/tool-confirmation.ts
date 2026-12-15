@@ -77,6 +77,15 @@ export function fileWriteForPreview(rawArguments: unknown) {
   return { path: typeof args.path === 'string' ? args.path : '', content: args.content };
 }
 
+/** Exact replacement proposal. An empty replacement deletes the matched text. */
+export function fileEditForPreview(rawArguments: unknown) {
+  const args = parseArgumentObject(rawArguments);
+  if (typeof args?.path !== 'string' || !args.path.trim()
+    || typeof args.old_string !== 'string' || !args.old_string
+    || typeof args.new_string !== 'string') return null;
+  return { path: args.path, before: args.old_string, after: args.new_string };
+}
+
 export function projectCommandForPreview(rawArguments: unknown): string | null {
   const input = parseArgumentObject(rawArguments);
   if (typeof input?.command !== 'string' || !input.command.trim()) return null;

@@ -1,4 +1,5 @@
 use crate::{
+    agent::shared_db::SharedDb,
     agent::supervision::{SupervisorInputKind, WorkspaceSupervisor},
     child_process_tree::{capture_stream, join_capture, CapturedStream, ProcessTree},
     AppState,
@@ -23,34 +24,36 @@ const MAX_TIMEOUT_SECONDS: u64 = 3600;
 const MAX_CAPTURED_OUTPUT_BYTES: usize = 64 * 1024;
 const AUTOMATION_CLAIM_TTL_SECONDS: i64 = MAX_TIMEOUT_SECONDS as i64 + 60;
 
-#[path = "automation_script_store.rs"]
+mod script_plan;
 mod script_store;
+pub use script_plan::{ScriptOptions, ScriptStep};
 
-// Read surfaces share one effective receipt priority. History is chronological
-// after this bounded selection; old terminal failures do not remain on top.
-const RECEIPT_PRIORITY_SQL: &str =
-    "CASE WHEN run.id=owner.schedule_claim_token AND run.status='attention_required' THEN 0
+// Owned runs have a durable admission order even when the clock moves back.
+// Other executors retain their timestamp order. History presents the selected
+// receipts chronologically.
+const RECEIPT_ORDER_SQL: &str =
+    "CASE WHEN run.id=owner.schedule_claim_token AND run.status IN ('running','attention_required') THEN 0
           WHEN run.status='running' THEN 1
-          WHEN run.status IN ('queued','awaiting_confirmation') THEN 2 ELSE 3 END";
-const EFFECTIVE_RECEIPT_SQL: &str =
-    "(run.status NOT IN ('skipped','missed') OR owner.executor_kind='notification')";
+          WHEN run.status IN ('queued','awaiting_confirmation') THEN 2 ELSE 3 END,
+     CASE WHEN owner.executor_kind IN ('script','maa') THEN run.rowid ELSE run.started_at END DESC,
+     run.rowid DESC";
+const EFFECTIVE_RECEIPT_SQL: &str = "(run.status NOT IN ('skipped','missed')
+    OR owner.executor_kind='notification'
+    OR (owner.executor_kind='maa' AND run.status='missed' AND run.scheduled_at IS NULL))";
 const UNKNOWN_RUN_CHANGED: &str = "运行状态已改变，请核对当前任务后再试。";
 const DAILY_OWNED_GRACE_SECONDS: i64 = 15 * 60;
 const AUTOMATION_COLUMNS_SQL: &str = "a.id,a.title,a.prompt,a.trigger_kind,a.trigger_value,a.enabled,a.permission_summary,a.executor_kind,a.script_path,a.script_args,a.working_dir,a.timeout_seconds,a.next_run_at,a.last_run_at,a.workspace_id";
 
-#[path = "automation_maa.rs"]
 mod maa;
-#[path = "automation_overview.rs"]
 mod overview;
 pub(crate) use overview::{maa_config_for_automation, workspace_automation_overview};
 pub use overview::{
     AutomationDashboard, AutomationRunRequest, WorkspaceAutomationOverview,
     WorkspaceAutomationRunStatus, WorkspaceAutomationStatus, WorkspaceMaaAutomationConfig,
 };
-#[path = "automation_script_admission.rs"]
 mod script_admission;
 pub(crate) use maa::create_maa_automation_definition;
-pub use maa::{create_maa_automation_impl, ExpectedMaaApp};
+pub use maa::{create_maa_automation_impl, set_maa_auto_update_impl, ExpectedMaaApp};
 
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
@@ -61,6 +64,7 @@ pub fn create_maa_automation(
     workspace_id: String,
     app_id: String,
     launch_emulator: bool,
+    allow_auto_update: Option<bool>,
     timeout_seconds: Option<u64>,
     expected_app: ExpectedMaaApp,
 ) -> Result<Automation, String> {
@@ -71,9 +75,19 @@ pub fn create_maa_automation(
         workspace_id,
         app_id,
         launch_emulator,
+        allow_auto_update.unwrap_or(false),
         timeout_seconds,
         expected_app,
     )
+}
+
+#[tauri::command]
+pub fn set_maa_auto_update(
+    state: State<AppState>,
+    id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    set_maa_auto_update_impl(&state, &id, enabled)
 }
 
 fn is_owned_executor(kind: &str) -> bool {
@@ -110,6 +124,7 @@ struct ScheduledAutomationExecution {
 #[derive(Default)]
 struct AutomationBatch {
     count: usize,
+    recovered: usize,
     notifications: Vec<ReminderNotification>,
     failed: bool,
 }
@@ -144,6 +159,8 @@ pub struct Automation {
     pub script_path: Option<String>,
     #[serde(rename = "scriptArgs")]
     pub script_args: Vec<String>,
+    #[serde(flatten)]
+    script_plan: Option<script_plan::Plan>,
     #[serde(rename = "workingDir")]
     pub working_dir: Option<String>,
     #[serde(rename = "timeoutSeconds")]
@@ -161,25 +178,44 @@ pub enum AutomationStopControl {
     Requested,
 }
 
+impl AutomationStopControl {
+    fn for_run(
+        conn: &Connection,
+        automation_id: &str,
+        run_id: &str,
+        status: &str,
+    ) -> Result<Option<Self>, String> {
+        if status != "running" {
+            return Ok(None);
+        }
+        let (owned, requested) = script_admission::stop_state(conn, automation_id, run_id)?;
+        Ok(owned.then_some(if requested {
+            Self::Requested
+        } else {
+            Self::Available
+        }))
+    }
+}
+
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AutomationRun {
     pub id: String,
     pub status: String,
     pub summary: String,
-    #[serde(rename = "exitCode")]
     pub exit_code: Option<i32>,
-    pub output: String,
-    #[serde(rename = "startedAt")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
     pub started_at: i64,
-    #[serde(rename = "scheduledAt", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub scheduled_at: Option<i64>,
-    #[serde(rename = "notificationStatus", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub notification_status: Option<String>,
-    #[serde(rename = "stopControl", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_control: Option<AutomationStopControl>,
-    #[serde(rename = "ownerReviewedAt", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_reviewed_at: Option<i64>,
-    #[serde(rename = "maaTasks", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub maa_tasks: Option<crate::maa_routine::MaaTaskResults>,
 }
 
@@ -511,9 +547,25 @@ fn truncate_output(stdout: CapturedStream, stderr: CapturedStream) -> String {
 /// own subprocess work: its exit ends the owned process tree, but does not prove
 /// that any GUI application or game's daily tasks have completed.
 fn execute_script_command(
-    mut command: Command,
+    command: Command,
     timeout_seconds: u64,
     cancelled: &dyn Fn() -> bool,
+) -> Result<ScriptRunResult, String> {
+    execute_script_until(
+        command,
+        Instant::now() + Duration::from_secs(timeout_seconds),
+        timeout_seconds,
+        cancelled,
+        &mut |_| {},
+    )
+}
+
+fn execute_script_until(
+    mut command: Command,
+    deadline: Instant,
+    timeout_seconds: u64,
+    cancelled: &dyn Fn() -> bool,
+    capture_stdout: &mut dyn FnMut(&CapturedStream),
 ) -> Result<ScriptRunResult, String> {
     if cancelled() {
         return Ok(ScriptRunResult {
@@ -525,6 +577,9 @@ fn execute_script_command(
             maa_tasks: None,
         });
     }
+    if Instant::now() >= deadline {
+        return Ok(script_plan::timeout(timeout_seconds));
+    }
     crate::child_process_env::apply_minimal_child_environment(&mut command);
     let mut child =
         ProcessTree::spawn(&mut command).map_err(|error| format!("无法启动脚本：{error}"))?;
@@ -535,8 +590,6 @@ fn execute_script_command(
     let stderr_reader = child
         .take_stderr()
         .map(|pipe| capture_stream(pipe, MAX_CAPTURED_OUTPUT_BYTES));
-    let started = Instant::now();
-    let timeout = Duration::from_secs(timeout_seconds);
     let outcome = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok((Some(status), false, false)),
@@ -546,7 +599,7 @@ fn execute_script_command(
         if cancelled() {
             break Ok((None, false, true));
         }
-        if started.elapsed() >= timeout {
+        if Instant::now() >= deadline {
             break Ok((None, true, false));
         }
         thread::sleep(Duration::from_millis(100));
@@ -575,7 +628,9 @@ fn execute_script_command(
         });
     }
     cleanup?;
-    let output = truncate_output(stdout?, stderr?);
+    let stdout = stdout?;
+    capture_stdout(&stdout);
+    let output = truncate_output(stdout, stderr?);
     if was_cancelled {
         return Ok(ScriptRunResult {
             status: "cancelled",
@@ -649,7 +704,6 @@ fn execute_script(
 }
 
 #[cfg(test)]
-#[path = "automation_script_tests.rs"]
 mod script_tests;
 
 #[tauri::command]
@@ -708,10 +762,20 @@ fn automation_from_row_with_process_validation(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<(Automation, Option<String>)> {
     let executor_kind: String = row.get(7)?;
+    let mut script_plan = None;
     let script_args = row
         .get::<_, String>(9)
         .map_err(|_| "脚本参数必须是字符串数组".to_string())
-        .and_then(|raw| parse_script_args(&raw));
+        .and_then(|raw| {
+            if executor_kind == "script" && raw.trim_start().starts_with('{') {
+                let plan = script_plan::Plan::parse(&raw)?;
+                let args = plan.first().script_args.clone();
+                script_plan = Some(plan);
+                Ok(args)
+            } else {
+                parse_script_args(&raw)
+            }
+        });
     let timeout_seconds = row
         .get::<_, u64>(11)
         .map_err(|_| "脚本超时必须是非负整数".to_string())
@@ -736,6 +800,7 @@ fn automation_from_row_with_process_validation(
             executor_kind,
             script_path: row.get(8)?,
             script_args: script_args.unwrap_or_default(),
+            script_plan,
             working_dir: row.get(10)?,
             timeout_seconds: timeout_seconds.unwrap_or_default(),
             next_run_at: row.get(12)?,
@@ -761,6 +826,9 @@ pub fn create_automation(
     script_args: Option<Vec<String>>,
     working_dir: Option<String>,
     timeout_seconds: Option<u64>,
+    enabled: Option<bool>,
+    script_steps: Option<Vec<ScriptStep>>,
+    model_instruction: Option<String>,
 ) -> Result<Automation, String> {
     create_automation_impl(
         &state,
@@ -775,6 +843,11 @@ pub fn create_automation(
         script_args,
         working_dir,
         timeout_seconds,
+        ScriptOptions {
+            enabled,
+            script_steps,
+            model_instruction,
+        },
     )
 }
 
@@ -792,6 +865,7 @@ pub fn create_automation_impl(
     script_args: Option<Vec<String>>,
     working_dir: Option<String>,
     timeout_seconds: Option<u64>,
+    options: ScriptOptions,
 ) -> Result<Automation, String> {
     if title.trim().is_empty() {
         return Err("自动化名称不能为空".to_string());
@@ -800,14 +874,20 @@ pub fn create_automation_impl(
     if executor_kind != "agent" && executor_kind != "script" && executor_kind != "notification" {
         return Err("不支持的执行方式".to_string());
     }
-    let script_args = script_args.unwrap_or_default();
+    let mut script_args = script_args.unwrap_or_default();
     if script_args.iter().any(|arg| arg.contains('\0')) {
         return Err("脚本参数不能包含空字符".to_string());
     }
     let timeout_seconds = normalize_timeout(timeout_seconds)?;
     let workspace_id = workspace_id.filter(|id| !id.trim().is_empty());
-    let script_path = script_path.filter(|path| !path.trim().is_empty());
-    let working_dir = working_dir.filter(|path| !path.trim().is_empty());
+    let mut script_path = script_path.filter(|path| !path.trim().is_empty());
+    let mut working_dir = working_dir.filter(|path| !path.trim().is_empty());
+    let enabled = options.enabled.unwrap_or(true);
+    if executor_kind != "script"
+        && (!enabled || options.script_steps.is_some() || options.model_instruction.is_some())
+    {
+        return Err("仅本地脚本任务支持保存为暂停、分步执行和整理输出".into());
+    }
     if executor_kind == "agent" {
         return create_agent_automation_definition(
             state.db.clone(),
@@ -831,45 +911,58 @@ pub fn create_automation_impl(
         &trigger_value,
         now,
     )?;
-    let snapshot = if executor_kind == "script" {
-        Some(script_store::Snapshot::prepare(
-            &*state.db.lock().map_err(|e| e.to_string())?,
-            script_path.as_deref().ok_or("脚本任务需要脚本路径")?,
-        )?)
-    } else {
-        None
-    };
-    let (script_path, working_dir) = if let Some(copy) = &snapshot {
-        let (script, work_dir) =
-            validate_script_path(state, &copy.path.to_string_lossy(), working_dir.as_deref())?;
-        // Constructing Command validates argv but never launches the script.
-        script_command(&script, &script_args, &work_dir)?;
-        (
-            Some(crate::commands::file::display_work_dir(&script)),
-            working_dir.map(|_| crate::commands::file::display_work_dir(&work_dir)),
-        )
-    } else {
-        (script_path, working_dir)
-    };
+    let mut snapshots = Vec::new();
+    let mut script_plan = None;
+    if executor_kind == "script" {
+        if let Some(steps) = options.script_steps {
+            if script_path.is_some() || !script_args.is_empty() || working_dir.is_some() {
+                return Err("脚本步骤不能与单个脚本配置同时使用".into());
+            }
+            let plan = script_plan::Plan::prepare(
+                state,
+                steps,
+                options.model_instruction,
+                &mut snapshots,
+            )?;
+            script_path = Some(plan.first().script_path.clone());
+            script_args = plan.first().script_args.clone();
+            working_dir = plan.first().working_dir.clone();
+            script_plan = Some(plan);
+        } else {
+            if options.model_instruction.is_some() {
+                return Err("请明确选择要交给模型整理输出的脚本步骤".into());
+            }
+            let mut step = ScriptStep {
+                script_path: script_path.ok_or("脚本任务需要脚本路径")?,
+                script_args,
+                working_dir,
+            };
+            snapshots.push(step.import(state)?);
+            script_path = Some(step.script_path);
+            script_args = step.script_args;
+            working_dir = step.working_dir;
+        }
+    }
     let item = Automation {
         id: Uuid::new_v4().to_string(),
         title,
         prompt,
         trigger_kind,
         trigger_value,
-        enabled: true,
+        enabled,
         permission_summary,
         executor_kind,
         workspace_id,
         script_path,
         script_args,
+        script_plan,
         working_dir,
         timeout_seconds,
-        next_run_at,
+        next_run_at: next_run_at.filter(|_| enabled),
         last_run_at: None,
     };
     persist_automation(&state.db, &item, now)?;
-    if let Some(copy) = snapshot {
+    for copy in snapshots {
         copy.commit();
     }
     Ok(item)
@@ -924,6 +1017,7 @@ pub(crate) fn create_agent_automation_definition(
         workspace_id: Some(workspace_id),
         script_path: None,
         script_args: Vec::new(),
+        script_plan: None,
         working_dir: None,
         timeout_seconds,
         next_run_at,
@@ -973,6 +1067,7 @@ pub(crate) fn create_notification_reminder_definition(
         workspace_id: Some(workspace_id),
         script_path: None,
         script_args: Vec::new(),
+        script_plan: None,
         working_dir: None,
         timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
         next_run_at,
@@ -996,9 +1091,16 @@ fn persist_automation_in_conn(
     item: &Automation,
     now: i64,
 ) -> Result<(), String> {
+    // Old readers expect an argv array. An object fails their admission check
+    // instead of silently running only the first step after a downgrade.
+    let arguments = match &item.script_plan {
+        Some(plan) => serde_json::to_string(plan),
+        None => serde_json::to_string(&item.script_args),
+    }
+    .map_err(|error| error.to_string())?;
     conn.execute(
-        "INSERT INTO automations (id,title,prompt,trigger_kind,trigger_value,enabled,permission_summary,executor_kind,workspace_id,script_path,script_args,working_dir,timeout_seconds,next_run_at,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,1,?6,?7,?8,?9,?10,?11,?12,?13,?14,?14)",
-        params![item.id, item.title, item.prompt, item.trigger_kind, item.trigger_value, item.permission_summary, item.executor_kind, item.workspace_id, item.script_path, serde_json::to_string(&item.script_args).map_err(|e| e.to_string())?, item.working_dir, item.timeout_seconds as i64, item.next_run_at, now],
+        "INSERT INTO automations (id,title,prompt,trigger_kind,trigger_value,enabled,permission_summary,executor_kind,workspace_id,script_path,script_args,working_dir,timeout_seconds,next_run_at,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?15,?6,?7,?8,?9,?10,?11,?12,?13,?14,?14)",
+        params![item.id, item.title, item.prompt, item.trigger_kind, item.trigger_value, item.permission_summary, item.executor_kind, item.workspace_id, item.script_path, arguments, item.working_dir, item.timeout_seconds as i64, item.next_run_at, now, item.enabled],
     ).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -1149,15 +1251,14 @@ pub fn delete_automation(state: State<AppState>, id: String) -> Result<(), Strin
 pub fn delete_automation_impl(state: &AppState, id: &str) -> Result<(), String> {
     let now = Utc::now().timestamp();
     let mut conn = state.db.lock().map_err(|e| e.to_string())?;
-    let copied_script: Option<String> = conn
+    let copied_scripts = conn
         .query_row(
-            "SELECT script_path FROM automations WHERE id=?1 AND executor_kind='script'",
+            &format!("SELECT {AUTOMATION_COLUMNS_SQL} FROM automations a WHERE a.id=?1 AND a.executor_kind='script'"),
             [id],
-            |row| row.get(0),
+            automation_from_row,
         )
         .optional()
-        .map_err(|e| e.to_string())?
-        .flatten();
+        .map_err(|e| e.to_string())?;
     let maa_path: Option<String> = conn
         .query_row(
             "SELECT app.executable_path FROM maa_automation_options opts
@@ -1172,8 +1273,12 @@ pub fn delete_automation_impl(state: &AppState, id: &str) -> Result<(), String> 
         crate::maa_routine::cleanup_install(&path)?;
     }
     delete_automation_in_conn(&mut conn, id, now)?;
-    if let Some(script) = copied_script {
-        script_store::remove_unreferenced(&conn, &script)?;
+    if let Some(item) = copied_scripts {
+        if let Some(plan) = item.script_plan {
+            plan.remove_copies(&conn)?;
+        } else if let Some(script) = item.script_path {
+            script_store::remove_unreferenced(&conn, &script)?;
+        }
     }
     Ok(())
 }
@@ -1387,6 +1492,7 @@ pub async fn run_automation_now(
             &id,
             run_id.as_deref(),
             expected_unknown_run_id.as_deref(),
+            Some(&|| script_plan::current_model(&blocking_app)),
             &|| {
                 let _ = blocking_app.emit("angelbot:automations-updated", ());
             },
@@ -1405,14 +1511,13 @@ pub async fn run_automation_now(
         }
         Err(ManualRunError::Unconfirmed(error)) => return Err(error),
     };
-    let _ = app_handle.emit("angelbot:automations-updated", ());
     let state = app_handle.state::<AppState>();
     finish_automation_batch(
         &state,
         AutomationBatch {
             count: 1,
             notifications: notification.into_iter().collect(),
-            failed: false,
+            ..AutomationBatch::default()
         },
         &|notification| {
             crate::commands::settings::send_notification_channel_impl(
@@ -1485,11 +1590,11 @@ fn run_automation_now_with_notification_impl(
     id: &str,
 ) -> Result<Option<ReminderNotification>, String> {
     // Development/test-only execution has no native notification handle.
-    run_automation_now_with_events_impl(state, id, None, None, &|| {}, &|_| {}).map_err(|error| {
-        match error {
+    run_automation_now_with_events_impl(state, id, None, None, None, &|| {}, &|_| {}).map_err(
+        |error| match error {
             ManualRunError::NotStarted(message) | ManualRunError::Unconfirmed(message) => message,
-        }
-    })
+        },
+    )
 }
 
 #[derive(Serialize)]
@@ -1536,6 +1641,7 @@ fn run_automation_now_with_events_impl(
     id: &str,
     manual_run_id: Option<&str>,
     expected_unknown_run_id: Option<&str>,
+    model: Option<&script_plan::ModelFactory<'_>>,
     on_update: &dyn Fn(),
     on_complete: &dyn Fn(script_admission::OwnedRunOutcome),
 ) -> Result<Option<ReminderNotification>, ManualRunError> {
@@ -1569,13 +1675,13 @@ fn run_automation_now_with_events_impl(
             .map_err(ManualRunError::NotStarted)?
         {
             script_admission::Admission::Started(ticket) => {
-                let outcome = script_admission::execute_ticket(
+                script_admission::execute_ticket(
                     state,
                     ticket,
                     on_update,
-                    &execute_owned_automation,
+                    on_complete,
+                    &|state, item, id, stop| execute_with_model(state, item, id, stop, model),
                 )?;
-                on_complete(outcome);
             }
             script_admission::Admission::Consumed | script_admission::Admission::NotDue => {}
         }
@@ -1625,8 +1731,26 @@ fn execute_owned_automation(
     run_id: &str,
     cancelled: &dyn Fn() -> bool,
 ) -> ScriptRunResult {
+    execute_with_model(state, automation, run_id, cancelled, None)
+}
+
+fn execute_with_model(
+    state: &AppState,
+    automation: &Automation,
+    run_id: &str,
+    cancelled: &dyn Fn() -> bool,
+    model: Option<&script_plan::ModelFactory<'_>>,
+) -> ScriptRunResult {
     if automation.executor_kind == "maa" {
         maa::execute(state, automation, run_id, cancelled)
+    } else if let Some(plan) = &automation.script_plan {
+        plan.execute(
+            state,
+            automation.timeout_seconds,
+            cancelled,
+            model,
+            &|receipt| script_plan::save_progress(state, &automation.id, run_id, receipt),
+        )
     } else {
         execute_script(state, automation, cancelled)
     }
@@ -1808,8 +1932,13 @@ fn run_due_automations_with_events_impl(
     on_update: &dyn Fn(),
 ) -> Result<AutomationBatch, String> {
     dispatch_due_automations(state, now, on_update, &|ticket| {
-        script_admission::execute_ticket(state, ticket, on_update, &execute_owned_automation)
-            .map(|_| ())
+        script_admission::execute_ticket(
+            state,
+            ticket,
+            on_update,
+            &|_| {},
+            &execute_owned_automation,
+        )
     })
 }
 
@@ -1819,12 +1948,13 @@ fn dispatch_due_automations(
     on_update: &dyn Fn(),
     dispatch: &dyn Fn(script_admission::Ticket) -> Result<(), String>,
 ) -> Result<AutomationBatch, String> {
-    let claims = {
+    let (claims, recovered) = {
         let mut conn = state.db.lock().map_err(|error| error.to_string())?;
-        claim_due_automations(&mut conn, now)?
+        scan_due_automations(&mut conn, now)?
     };
-    on_update();
-    dispatch_claimed_automations(state, &claims, now, on_update, dispatch)
+    let mut batch = dispatch_claimed_automations(state, &claims, now, on_update, dispatch)?;
+    batch.recovered = recovered;
+    Ok(batch)
 }
 
 fn run_claimed_automations(
@@ -1842,8 +1972,13 @@ fn run_claimed_automations_with_events(
     on_update: &dyn Fn(),
 ) -> Result<AutomationBatch, String> {
     dispatch_claimed_automations(state, claims, now, on_update, &|ticket| {
-        script_admission::execute_ticket(state, ticket, on_update, &execute_owned_automation)
-            .map(|_| ())
+        script_admission::execute_ticket(
+            state,
+            ticket,
+            on_update,
+            &|_| {},
+            &execute_owned_automation,
+        )
     })
 }
 
@@ -1869,9 +2004,8 @@ fn dispatch_claimed_automations(
             Err(_) => {
                 batch.failed = true;
                 // The exact claim owns only an unstarted non-process dispatch.
-                // Owned processes seal their exact running receipt below.
+                // Owned processes settle their own exact running receipt.
                 let _ = record_failed_claim(state, claim, dispatch_now);
-                on_update();
             }
         }
     }
@@ -1911,10 +2045,11 @@ fn record_uncertain_owned_dispatch(
     run_id: &str,
     now: i64,
 ) -> Result<(), String> {
-    let mut conn = state.db.lock().map_err(|error| error.to_string())?;
+    let unwritten = || "无法确认本次结束回执和暂停状态，请先核对实际执行结果".to_string();
+    let mut conn = state.db.lock().map_err(|_| unwritten())?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|error| error.to_string())?;
+        .map_err(|_| unwritten())?;
     let changed = tx
         .execute(
             "UPDATE automation_runs SET status='attention_required',
@@ -1924,32 +2059,57 @@ fn record_uncertain_owned_dispatch(
              AND executor_kind IN ('script','maa') AND schedule_claim_token=?2)",
             params![id, run_id, now],
         )
-        .map_err(|error| error.to_string())?;
-    if changed == 1 {
-        tx.execute(
+        .map_err(|_| unwritten())?;
+    if changed != 1 {
+        return Err(unwritten());
+    }
+    let paused = tx
+        .execute(
             "UPDATE automations SET enabled=0,next_run_at=NULL,updated_at=?3
              WHERE id=?1 AND schedule_claim_token=?2",
             params![id, run_id, now],
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|_| unwritten())?;
+    if paused != 1 {
+        return Err(unwritten());
     }
-    tx.commit().map_err(|error| error.to_string())
+    tx.commit().map_err(|_| unwritten())
 }
 
 fn notify_owned_run_outcome(
     state: &AppState,
     outcome: script_admission::OwnedRunOutcome,
-    emit: &dyn Fn(&str, &str) -> Result<bool, String>,
+    emit: &dyn Fn(&str, &str) -> Result<(), String>,
 ) -> Result<(), String> {
     let (automation_id, run_id) = outcome.into_ids();
-    let (kind, status, title): (String, String, String) = {
+    let (kind, status, title, routine) = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
         conn.query_row(
-            "SELECT a.executor_kind,run.status,a.title FROM automation_runs run
-             JOIN automations a ON a.id=run.automation_id
+            "SELECT a.executor_kind,run.status,a.title,run.exit_code,run.maa_tasks
+             FROM automation_runs run JOIN automations a ON a.id=run.automation_id
              WHERE run.id=?1 AND a.id=?2 AND run.finished_at IS NOT NULL",
             params![run_id, automation_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| {
+                let kind: String = r.get(0)?;
+                let status: String = r.get(1)?;
+                // A terminal queue alone is not proof that every task succeeded.
+                // Missing, legacy or malformed receipts still warrant a notification.
+                let routine = match (kind.as_str(), status.as_str()) {
+                    ("script", "cancelled") => true,
+                    ("script", "completed") => r.get::<_, Option<i64>>(3)? == Some(0),
+                    ("maa", "completed") => {
+                        maa::read_tasks(r, 4).ok().flatten().is_some_and(|tasks| {
+                            !tasks.items.is_empty()
+                                && tasks.omitted == 0
+                                && tasks.items.iter().all(|task| {
+                                    task.status == crate::maa_routine::MaaTaskStatus::Completed
+                                })
+                        })
+                    }
+                    _ => false,
+                };
+                Ok((kind, status, r.get::<_, String>(2)?, routine))
+            },
         )
         .map_err(|_| "无法核对自动化的结束回执".to_string())?
     };
@@ -1963,6 +2123,10 @@ fn notify_owned_run_outcome(
             } else {
                 "脚本已退出，不代表外部业务目标完成"
             }
+        }
+        "missed" | "skipped" => return Ok(()),
+        "update_pending" if kind == "maa" => {
+            "MAA 更新待处理，本次未派发队列。若已开始更新，请等待完成"
         }
         "cancelled" => "本次执行已停止，已发生的操作不会撤回",
         "failed" => "本次执行有失败，请核对实际结果",
@@ -1987,7 +2151,18 @@ fn notify_owned_run_outcome(
         // Already consumed, including after a crash: never resend.
         return Ok(());
     }
-    let notification_status = match emit("AngelBot 自动化结果", &body) {
+    let channel = if routine {
+        "task_routine"
+    } else {
+        "task_complete"
+    };
+    let notification_status = match crate::commands::settings::request_notification_with(
+        state,
+        channel,
+        "AngelBot 自动化结果",
+        &body,
+        emit,
+    ) {
         Ok(true) => "requested", // OS accepted the request, not display/read proof.
         Ok(false) => "muted",
         Err(_) => "unavailable",
@@ -2013,13 +2188,7 @@ fn publish_owned_run_outcome(
     outcome: script_admission::OwnedRunOutcome,
 ) {
     if notify_owned_run_outcome(state, outcome, &|title, body| {
-        crate::commands::settings::send_notification_channel_impl(
-            state,
-            app,
-            "task_complete".into(),
-            title.into(),
-            body.into(),
-        )
+        crate::commands::settings::show_native_notification(app, title, body)
     })
     .is_err()
     {
@@ -2072,15 +2241,33 @@ fn finish_automation_batch(
             batch.failed = true;
         }
     }
-    on_update();
-    wake();
+    if batch.count > 0 || batch.recovered > 0 || batch.failed {
+        on_update();
+    }
+    // A queued follow-up can outlive the tick that created it. Check the
+    // durable queue even after a reminder fails or no schedules are due.
+    let supervisor = WorkspaceSupervisor::new(SharedDb::from_arc(state.db.clone()));
+    if supervisor
+        .has_queued_follow_up()
+        .map_err(|error| error.to_string())?
+    {
+        wake();
+    }
     batch.result()
 }
 
+#[cfg(test)]
 fn claim_due_automations(
     conn: &mut Connection,
     now: i64,
 ) -> Result<Vec<ScheduledAutomationClaim>, String> {
+    scan_due_automations(conn, now).map(|(claims, _)| claims)
+}
+
+fn scan_due_automations(
+    conn: &mut Connection,
+    now: i64,
+) -> Result<(Vec<ScheduledAutomationClaim>, usize), String> {
     let stale_before = now - AUTOMATION_CLAIM_TTL_SECONDS;
     let database = script_admission::database_identity(conn);
     let transaction = conn
@@ -2088,7 +2275,7 @@ fn claim_due_automations(
         .map_err(|error| error.to_string())?;
     // Recovery happens on an explicit heartbeat, never whenever a database
     // connection opens. Expired side effects are uncertain, not replayable.
-    script_admission::recover_expired(&transaction, now, None, &database)?;
+    let recovered = script_admission::recover_expired(&transaction, now, None, &database)?;
     let due_ids = {
         let mut statement = transaction
             .prepare(
@@ -2157,7 +2344,7 @@ fn claim_due_automations(
         }
     }
     transaction.commit().map_err(|error| error.to_string())?;
-    Ok(claims)
+    Ok((claims, recovered))
 }
 
 fn run_claimed_automation_impl(
@@ -2175,8 +2362,13 @@ fn run_claimed_automation_with_events_impl(
     on_update: &dyn Fn(),
 ) -> Result<Option<ScheduledAutomationExecution>, String> {
     dispatch_claimed_automation(state, claim, now, on_update, &|ticket| {
-        script_admission::execute_ticket(state, ticket, on_update, &execute_owned_automation)
-            .map(|_| ())
+        script_admission::execute_ticket(
+            state,
+            ticket,
+            on_update,
+            &|_| {},
+            &execute_owned_automation,
+        )
     })
 }
 
@@ -2212,13 +2404,9 @@ fn dispatch_claimed_automation(
             on_update,
         )? {
             script_admission::Admission::Started(ticket) => {
-                let id = ticket.automation.id.clone();
-                let run_id = ticket.run_id.clone();
-                if let Err(error) = dispatch(ticket) {
-                    let _ = record_uncertain_owned_dispatch(state, &id, &run_id, now);
-                    on_update();
-                    return Err(error);
-                }
+                // The dispatcher either transfers this ticket to its worker or
+                // returns execute_ticket's already-settled result synchronously.
+                dispatch(ticket)?;
                 Ok(Some(ScheduledAutomationExecution { notification: None }))
             }
             script_admission::Admission::Consumed => {
@@ -2304,26 +2492,24 @@ pub async fn run_due_automations(app_handle: AppHandle) -> Result<usize, String>
                 // This worker retrieves managed state; AppState is never cloned.
                 tauri::async_runtime::spawn_blocking(move || {
                     let state = worker_app.state::<AppState>();
-                    let id = ticket.automation.id.clone();
-                    let run_id = ticket.run_id.clone();
-                    match script_admission::execute_ticket(
+                    if let Err(error) = script_admission::execute_ticket(
                         &state,
                         ticket,
                         &|| {
                             let _ = worker_app.emit("angelbot:automations-updated", ());
                         },
-                        &execute_owned_automation,
+                        &|outcome| publish_owned_run_outcome(&state, &worker_app, outcome),
+                        &|state, item, id, stop| {
+                            execute_with_model(
+                                state,
+                                item,
+                                id,
+                                stop,
+                                Some(&|| script_plan::current_model(&worker_app)),
+                            )
+                        },
                     ) {
-                        Ok(outcome) => publish_owned_run_outcome(&state, &worker_app, outcome),
-                        Err(_) => {
-                            let _ = record_uncertain_owned_dispatch(
-                                &state,
-                                &id,
-                                &run_id,
-                                Utc::now().timestamp(),
-                            );
-                            let _ = worker_app.emit("angelbot:automations-updated", ());
-                        }
+                        eprintln!("[Automation] {error}");
                     }
                 });
                 Ok(())
@@ -2337,7 +2523,6 @@ pub async fn run_due_automations(app_handle: AppHandle) -> Result<usize, String>
         failed: true,
         ..AutomationBatch::default()
     });
-    let _ = app_handle.emit("angelbot:automations-updated", ());
     let state = app_handle.state::<AppState>();
     finish_automation_batch(
         &state,
@@ -3018,60 +3203,71 @@ fn agent_automation_outcome(task_status: &str) -> Option<(&'static str, &'static
 pub fn get_automation_runs(
     state: State<AppState>,
     automation_id: String,
+    include_output: Option<bool>,
 ) -> Result<Vec<AutomationRun>, String> {
-    get_automation_runs_impl(&state, &automation_id)
+    recent_automation_runs(&state, &automation_id, include_output.unwrap_or(true))
 }
+#[cfg(test)]
 pub fn get_automation_runs_impl(
     state: &AppState,
     automation_id: &str,
 ) -> Result<Vec<AutomationRun>, String> {
-    query_automation_runs(state, automation_id, None)
+    recent_automation_runs(state, automation_id, true)
+}
+
+pub fn recent_automation_runs(
+    state: &AppState,
+    automation_id: &str,
+    include_output: bool,
+) -> Result<Vec<AutomationRun>, String> {
+    query_automation_runs(state, automation_id, None, include_output)
 }
 
 #[tauri::command]
 pub fn get_automation_run(
     state: State<AppState>,
-    workspace_id: String,
+    workspace_id: Option<String>,
     automation_id: String,
     run_id: String,
 ) -> Result<Option<AutomationRun>, String> {
-    get_automation_run_impl(&state, &workspace_id, &automation_id, &run_id)
+    get_automation_run_impl(&state, workspace_id.as_deref(), &automation_id, &run_id)
 }
 
 pub fn get_automation_run_impl(
     state: &AppState,
-    workspace_id: &str,
+    workspace_id: Option<&str>,
     automation_id: &str,
     run_id: &str,
 ) -> Result<Option<AutomationRun>, String> {
-    Ok(query_automation_runs(state, automation_id, Some((workspace_id, run_id)))?.pop())
+    Ok(query_automation_runs(state, automation_id, Some((workspace_id, run_id)), true)?.pop())
 }
 
 fn query_automation_runs(
     state: &AppState,
     automation_id: &str,
-    exact: Option<(&str, &str)>,
+    exact: Option<(Option<&str>, &str)>,
+    include_output: bool,
 ) -> Result<Vec<AutomationRun>, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     let (filter, bindings): (_, &[&dyn rusqlite::ToSql]) = match &exact {
         Some((workspace_id, run_id)) => (
-            "AND owner.workspace_id=?2 AND run.id=?3",
+            "AND owner.workspace_id IS ?2 AND run.id=?3",
             &[&automation_id, workspace_id, run_id],
         ),
         None => ("", &[&automation_id]),
     };
     // Keep important receipts even if more than 20 later outcomes exist, but
     // preserve the chronological history contract for the selected rows.
+    let output = if include_output { "run.output" } else { "NULL" };
     let sql = format!(
         "SELECT id,status,summary,exit_code,output,started_at,notification_status,owner_reviewed_at,scheduled_at,maa_tasks FROM (
-             SELECT run.id,run.status,run.summary,run.exit_code,run.output,run.started_at,run.notification_status,run.owner_reviewed_at,run.scheduled_at,
+             SELECT run.id,run.status,run.summary,run.exit_code,{output} AS output,run.started_at,run.notification_status,run.owner_reviewed_at,run.scheduled_at,
                     CASE WHEN owner.executor_kind='maa' THEN run.maa_tasks END AS maa_tasks,
                     run.rowid AS insertion_order
              FROM automation_runs run JOIN automations owner ON owner.id=run.automation_id
              WHERE run.automation_id=?1 {filter}
-             ORDER BY {},run.started_at DESC,run.rowid DESC LIMIT 20
-         ) ORDER BY started_at DESC,insertion_order DESC",
-        RECEIPT_PRIORITY_SQL
+             ORDER BY {RECEIPT_ORDER_SQL} LIMIT 20
+         ) ORDER BY started_at DESC,insertion_order DESC"
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
@@ -3101,14 +3297,8 @@ fn query_automation_runs(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
     for run in &mut runs {
-        if run.status == "running" {
-            let (owned, requested) = script_admission::stop_state(&conn, automation_id, &run.id)?;
-            run.stop_control = owned.then_some(if requested {
-                AutomationStopControl::Requested
-            } else {
-                AutomationStopControl::Available
-            });
-        }
+        run.stop_control =
+            AutomationStopControl::for_run(&conn, automation_id, &run.id, &run.status)?;
     }
     Ok(runs)
 }
@@ -3205,6 +3395,61 @@ mod tests {
             .unwrap();
         assert_eq!(time, "每天 09:00");
         assert_eq!(next, next_run_at("schedule", &time, started_at));
+    }
+
+    #[test]
+    fn heartbeat_updates_only_changed_automations_and_wakes_existing_follow_ups() {
+        let state = crate::tests::test_app_state();
+        migrate(&state.db.lock().unwrap()).unwrap();
+        let tick = |now| {
+            let updates = std::cell::Cell::new(0);
+            let wakes = std::cell::Cell::new(0);
+            let on_update = || updates.set(updates.get() + 1);
+            let batch = dispatch_due_automations(&state, now, &on_update, &|_| {
+                panic!("this fixture has no script to start")
+            })
+            .unwrap();
+            let count = finish_automation_batch(&state, batch, &|_| Ok(true), &on_update, &|| {
+                wakes.set(wakes.get() + 1)
+            })
+            .unwrap();
+            (count, updates.get(), wakes.get())
+        };
+        assert_eq!(tick(15), (0, 0, 0));
+
+        state.db.lock().unwrap().execute_batch(
+            "INSERT INTO automations(id,title,prompt,trigger_kind,trigger_value,executor_kind,created_at,updated_at)
+                 VALUES('expired-script','Script','','manual','','script',1,1);
+             INSERT INTO automation_runs(id,automation_id,status,started_at)
+                 VALUES('old-run','expired-script','running',1);",
+        ).unwrap();
+        let now = 2 + AUTOMATION_CLAIM_TTL_SECONDS;
+        assert_eq!(tick(now), (0, 1, 0));
+        assert_eq!(tick(now + 1), (0, 0, 0));
+
+        state.db.lock().unwrap().execute_batch(
+            "INSERT INTO projects(id,name,path,created_at,updated_at,kind)
+                 VALUES('wake-test','Test','C:/wake-fixture',1,1,'project');
+             INSERT INTO workspace_supervisor_inputs(id,workspace_id,kind,content,priority,status,created_at,updated_at)
+                 VALUES('follow-up','wake-test','follow_up','',1,'queued',1,1);",
+        ).unwrap();
+        assert_eq!(
+            tick(now + 2),
+            (0, 0, 0),
+            "no active session can accept this input"
+        );
+        state.db.lock().unwrap().execute_batch(
+            "INSERT INTO sessions(id,title,created_at,updated_at) VALUES('wake-session','Main',1,1);
+             UPDATE projects SET active_session_id='wake-session' WHERE id='wake-test';",
+        ).unwrap();
+        assert_eq!(tick(now + 2), (0, 0, 1));
+        state.db.lock().unwrap().execute_batch(
+            "UPDATE workspace_supervisor_inputs SET status='completed' WHERE id='follow-up';
+             INSERT INTO automations(id,title,prompt,trigger_kind,trigger_value,executor_kind,next_run_at,created_at,updated_at)
+                 VALUES('reminder','Reminder','','once','1970-01-01T00:00:10Z','notification',10,1,1);",
+        ).unwrap();
+        assert_eq!(tick(now + 3), (1, 1, 0));
+        assert_eq!(tick(now + 4), (0, 0, 0));
     }
 
     #[test]
@@ -3672,6 +3917,7 @@ mod tests {
             workspace_id: Some("project-a".into()),
             script_path: None,
             script_args: vec![],
+            script_plan: None,
             working_dir: None,
             timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
             next_run_at: None,
@@ -3716,6 +3962,7 @@ mod tests {
             workspace_id: Some("project-a".into()),
             script_path: None,
             script_args: vec![],
+            script_plan: None,
             working_dir: None,
             timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
             next_run_at: None,
@@ -3829,6 +4076,7 @@ mod tests {
             workspace_id: None,
             script_path: None,
             script_args: vec![],
+            script_plan: None,
             working_dir: None,
             timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
             next_run_at: None,
@@ -4074,6 +4322,8 @@ mod tests {
                  ('muted','Muted','','once','1970-01-01T00:00:12Z',1,'','notification','[]',300,12,1,1);
                  INSERT INTO projects(id,name,path,created_at,kind,updated_at)
                  VALUES('batch-project','Batch project','C:/batch-fixture',1,'project',1);
+                 INSERT INTO sessions(id,title,created_at,updated_at) VALUES('batch-main','Main',1,1);
+                 UPDATE projects SET active_session_id='batch-main' WHERE id='batch-project';
                  INSERT INTO automations(id,title,prompt,trigger_kind,trigger_value,enabled,permission_summary,
                    executor_kind,workspace_id,script_args,timeout_seconds,next_run_at,created_at,updated_at)
                  VALUES('agent','Agent','Fixture task','once','1970-01-01T00:00:13Z',1,'',
@@ -4105,7 +4355,7 @@ mod tests {
         assert_eq!(failed.len(), 1);
         assert_eq!(failed[0].status, "needs_attention");
         assert!(!failed[0].summary.contains("fixture private"));
-        assert!(failed[0].output.is_empty());
+        assert_eq!(failed[0].output.as_deref(), Some(""));
         let agent = get_automation_runs_impl(&state, "agent").unwrap();
         assert_eq!(agent.len(), 1);
         assert_eq!(

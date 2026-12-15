@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ContextDrawerContent } from './ContextDrawerContent';
 import { useMessagesStore } from '$stores/messages';
@@ -48,6 +48,7 @@ describe('ContextDrawerContent', () => {
       liveStatus: '',
       toolProgress: {},
       liveToolSteps: {},
+      liveMessageId: null,
     }));
     useSessionsStore.setState({ sessions: [], activeSessionId: null, activeSession: null });
     useSettingsStore.setState({
@@ -151,6 +152,7 @@ describe('ContextDrawerContent', () => {
     // The drawer must show modified files and any pending confirmation
     // so the user can audit what the agent changed without leaving the
     // chat surface.
+    useSessionsStore.setState({ activeSessionId: 'session-1', activeSession: makeSession('session-1') });
     useMessagesStore.setState(() => ({
       messages: [
         { id: 'user-1', sessionId: 'session-1', role: 'user', content: '整理一下', createdAt: 1 },
@@ -181,8 +183,11 @@ describe('ContextDrawerContent', () => {
   });
 
   it('shows live tool steps that are not yet persisted on the message', () => {
+    useSessionsStore.setState({ activeSessionId: 'session-1', activeSession: makeSession('session-1') });
     useMessagesStore.setState((state) => ({
       ...state,
+      messages: [makeAssistantMessage({ id: 'live-reply' })],
+      liveMessageId: 'live-reply',
       toolExecuting: true,
       executingTool: 'read_file',
       liveStatus: '正在调用 read_file',
@@ -195,5 +200,33 @@ describe('ContextDrawerContent', () => {
     expect(screen.getAllByText('正在调用 read_file').length).toBeGreaterThan(0);
     expect(screen.getByText('读取文件')).toBeInTheDocument();
     expect(screen.getByText('进行中')).toBeInTheDocument();
+  });
+
+  it('does not show another session’s reports or live steps while the new conversation loads', async () => {
+    useSessionsStore.setState({ activeSessionId: 'session-1', activeSession: makeSession('session-1') });
+    useMessagesStore.setState({
+      messages: [makeAssistantMessage({
+        toolCalls: [{ id: 'old-recall', name: 'recall_memories', arguments: '{}' }],
+        toolResults: [{ callId: 'old-recall', toolName: 'recall_memories', success: true, output: '仅旧项目有的记忆' }],
+      })],
+      liveMessageId: 'msg-1', toolExecuting: true, executingTool: 'read_file', liveStatus: '旧项目运行中',
+      liveToolSteps: { 'old-live': { callId: 'old-live', toolName: 'read_file', arguments: {}, status: 'running' } },
+    });
+    vi.mocked(getContextUsage).mockImplementation(id => id === 'session-2' ? new Promise(() => {}) : Promise.resolve({
+      activeMessageCount: 2, totalMessageCount: 2, estimatedTokens: 500, contextLimit: 8192,
+      isCompressed: true, measurementSource: 'local_estimate',
+    }));
+    render(<ContextDrawerContent onClose={vi.fn()} />);
+    expect(await screen.findByText(/0.5k.*8.2k|500.*8.2k/)).toBeVisible();
+    expect(within(screen.getByRole('region', { name: '使用的记忆' })).getByText('仅旧项目有的记忆')).toBeVisible();
+    expect(screen.getAllByText('旧项目运行中').length).toBeGreaterThan(0);
+
+    act(() => useSessionsStore.setState({ activeSessionId: 'session-2', activeSession: makeSession('session-2') }));
+
+    expect(screen.queryByText('仅旧项目有的记忆')).not.toBeInTheDocument();
+    expect(screen.queryByText('旧项目运行中')).not.toBeInTheDocument();
+    expect(screen.queryByText('读取文件')).not.toBeInTheDocument();
+    expect(screen.queryByText(/0.5k.*8.2k|500.*8.2k/)).not.toBeInTheDocument();
+    expect(screen.getByText('正在读取…')).toBeInTheDocument();
   });
 });

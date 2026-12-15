@@ -1,0 +1,23 @@
+{
+  "productName": "AngelBot Trial",
+  "identifier": "com.angelbot.desktop.trial",
+  "build": {
+    "frontendDist": "../dist/trial",
+    "beforeBuildCommand": "npm run build -- --mode desktop-trial --outDir dist/trial"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "AngelBot · 桌面试用",
+        "width": 1200,
+        "height": 800,
+        "resizable": true,
+        "dragDropEnabled": false,
+        "fullscreen": false
+      }
+    ]
+  },
+  "bundle": {
+    "active": false
+  }
+}

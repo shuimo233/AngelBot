@@ -32,63 +32,25 @@ export interface ProviderMeta {
   endpointMode: 'editable' | 'required';
   /** 模型列表 */
   models: { value: string; label: string }[];
-  /** Logo SVG */
-  logo: string;
-  /** 费用等级描述 */
-  costTier: '$' | '$$' | '$$$';
+  /** 旧预设的费用分级。新服务的价格随模型、地区及账号而异。 */
+  costTier?: '$' | '$$' | '$$$';
   /** 官方文档链接 */
   docsUrl: string;
 }
 
-const providerLogos: Record<string, string> = {
-  // Anthropic - Official stylized starburst (#C15F3C)
-  anthropic: `<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">
-    <circle cx="50" cy="50" r="48" fill="#C15F3C"/>
-    <path d="M50 12 L56 40 L85 40 L62 58 L72 88 L50 70 L28 88 L38 58 L15 40 L44 40 Z" fill="#fff"/>
-  </svg>`,
-
-  // OpenAI - Official petal/flower symbol
-  openai: `<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">
-    <rect width="100" height="100" rx="12" fill="#000"/>
-    <g transform="translate(50,50)" fill="#fff">
-      <ellipse cx="0" cy="-16" rx="6" ry="16"/>
-      <ellipse cx="15" cy="-8" rx="6" ry="16" transform="rotate(72)"/>
-      <ellipse cx="15" cy="8" rx="6" ry="16" transform="rotate(144)"/>
-      <ellipse cx="-15" cy="8" rx="6" ry="16" transform="rotate(-144)"/>
-      <ellipse cx="-15" cy="-8" rx="6" ry="16" transform="rotate(-72)"/>
-      <circle cx="0" cy="0" r="5"/>
-    </g>
-  </svg>`,
-
-  // Google Gemini - no verified logo, use text badge
-  google: '',
-
-  // DeepSeek - no verified SVG, use text badge
-  deepseek: '',
-
-  // Groq - stylized lowercase g letterform
-  groq: `<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">
-    <rect width="100" height="100" rx="12" fill="#4A1D96"/>
-    <path d="M65 22 C38 22, 20 42, 20 60 C20 80, 40 92, 60 92 C72 92, 82 86, 88 78 L76 72 C72 78, 64 82, 58 82 C44 82, 36 72, 36 60 C36 48, 44 38, 58 38 C66 38, 74 42, 78 50 L86 42 C78 32, 68 22, 65 22" fill="#fff"/>
-    <path d="M68 22 L68 35" stroke="#fff" stroke-width="5"/>
-  </svg>`,
-
-  // Azure - no verified SVG, use text badge
-  azure: '',
-
-  // Ollama - stylized circle with dot
-  ollama: `<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">
-    <rect width="100" height="100" rx="12" fill="#1a1a1a"/>
-    <circle cx="50" cy="50" r="28" fill="none" stroke="#fff" stroke-width="5"/>
-    <circle cx="50" cy="50" r="10" fill="#fff"/>
-  </svg>`,
-
-  // Custom - simple plus icon
-  custom: `<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">
-    <rect width="100" height="100" rx="12" fill="#6366f1"/>
-    <path d="M50 28v44M28 50h44" stroke="#fff" stroke-width="8" stroke-linecap="round"/>
-  </svg>`,
-};
+// Each preset has its own credential scope. Model IDs are suggestions, never
+// an allowlist or a claim about the account's tool or reasoning capabilities.
+function compatibleProvider(
+  preset: Pick<ProviderMeta, 'id' | 'name' | 'envKey' | 'defaultBaseUrl' | 'models' | 'docsUrl'>,
+): ProviderMeta {
+  return {
+    ...preset,
+    requiresKey: true,
+    isLocal: false,
+    protocol: 'openai-chat-completions',
+    endpointMode: 'editable',
+  };
+}
 
 export const PROVIDER_REGISTRY: Record<ApiProvider, ProviderMeta> = {
   anthropic: {
@@ -101,11 +63,10 @@ export const PROVIDER_REGISTRY: Record<ApiProvider, ProviderMeta> = {
     protocol: 'anthropic-messages',
     endpointMode: 'editable',
     models: [
-      { value: 'claude-opus-4-1-20250805', label: 'Claude Opus 4.1' },
-      { value: 'claude-sonnet-4-20250514', label: 'Claude Sonnet 4' },
-      { value: 'claude-haiku-3-5-20241022', label: 'Claude Haiku 3.5' },
+      { value: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6' },
+      { value: 'claude-opus-4-6', label: 'Claude Opus 4.6' },
+      { value: 'claude-haiku-4-5-20251001', label: 'Claude Haiku 4.5' },
     ],
-    logo: providerLogos.anthropic,
     costTier: '$$$',
     docsUrl: 'https://docs.anthropic.com/',
   },
@@ -127,7 +88,6 @@ export const PROVIDER_REGISTRY: Record<ApiProvider, ProviderMeta> = {
       { value: 'o3', label: 'o3' },
       { value: 'o4-mini', label: 'o4-mini' },
     ],
-    logo: providerLogos.openai,
     costTier: '$$$',
     docsUrl: 'https://platform.openai.com/docs',
   },
@@ -141,11 +101,10 @@ export const PROVIDER_REGISTRY: Record<ApiProvider, ProviderMeta> = {
     protocol: 'openai-chat-completions',
     endpointMode: 'editable',
     models: [
-      { value: 'gemini-3.5-flash', label: 'Gemini 3.5 Flash' },
-      { value: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
-      { value: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash' },
+      { value: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash' },
+      { value: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash' },
+      { value: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite' },
     ],
-    logo: providerLogos.google,
     costTier: '$$',
     docsUrl: 'https://ai.google.dev/',
   },
@@ -160,13 +119,120 @@ export const PROVIDER_REGISTRY: Record<ApiProvider, ProviderMeta> = {
     endpointMode: 'editable',
     models: [
       { value: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro' },
-      { value: 'deepseek-v4-flash', label: 'DeepSeek V4 Flash' },
-      { value: 'deepseek-chat', label: 'DeepSeek Chat（兼容 · 已废弃）' },
+      { value: 'deepseek-flash', label: 'DeepSeek Flash' },
     ],
-    logo: providerLogos.deepseek,
     costTier: '$',
     docsUrl: 'https://platform.deepseek.com/',
   },
+  qwen: compatibleProvider({
+    id: 'qwen',
+    name: '阿里云百炼 (Qwen)',
+    envKey: 'DASHSCOPE_API_KEY',
+    defaultBaseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    models: [
+      { value: 'qwen-plus', label: 'Qwen Plus' },
+      { value: 'qwen3.7-plus', label: 'Qwen 3.7 Plus' },
+      { value: 'qwen3.8-flash', label: 'Qwen 3.8 Flash' },
+    ],
+    docsUrl: 'https://help.aliyun.com/zh/model-studio/qwen-api-via-openai-chat-completions/',
+  }),
+  moonshot: compatibleProvider({
+    id: 'moonshot',
+    name: '月之暗面 (Kimi)',
+    envKey: 'MOONSHOT_API_KEY',
+    defaultBaseUrl: 'https://api.moonshot.cn/v1',
+    models: [
+      { value: 'kimi-k3.1-pro', label: 'Kimi K3.1 Pro' },
+      { value: 'kimi-k3.1-pro-highspeed', label: 'Kimi K3.1 Pro 高速版' },
+    ],
+    docsUrl: 'https://platform.kimi.com/docs/get-api-key',
+  }),
+  zhipu: compatibleProvider({
+    id: 'zhipu',
+    name: '智谱 (GLM)',
+    envKey: 'ZHIPUAI_API_KEY',
+    defaultBaseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+    models: [
+      { value: 'glm-5.4', label: 'GLM-5.4' },
+      { value: 'glm-5.3-flash', label: 'GLM-5.3 Flash' },
+    ],
+    docsUrl: 'https://docs.bigmodel.cn/cn/guide/start/quick-start',
+  }),
+  minimax: compatibleProvider({
+    id: 'minimax',
+    name: 'MiniMax',
+    envKey: 'MINIMAX_API_KEY',
+    defaultBaseUrl: 'https://api.minimax.cn/v1',
+    models: [
+      { value: 'MiniMax-M4', label: 'MiniMax M4' },
+      { value: 'MiniMax-M3.1-Flash', label: 'MiniMax M3.1 Flash' },
+      { value: 'MiniMax-M3', label: 'MiniMax M3' },
+    ],
+    docsUrl: 'https://platform.minimaxi.com/docs/api-reference/text-openai-api',
+  }),
+  doubao: compatibleProvider({
+    id: 'doubao',
+    name: '火山方舟 (豆包)',
+    envKey: 'ARK_API_KEY',
+    defaultBaseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+    models: [
+      { value: 'doubao-seed-2-1-pro-260915', label: '豆包 Seed 2.1 Pro' },
+      { value: 'doubao-seed-2-0-lite-260428', label: '豆包 Seed 2.0 Lite' },
+    ],
+    docsUrl: 'https://console.volcengine.com/ark/region%3Acn-beijing/docs/compatible-with-openai-sdk',
+  }),
+  siliconflow: compatibleProvider({
+    id: 'siliconflow',
+    name: '硅基流动 (SiliconFlow)',
+    envKey: 'SILICONFLOW_API_KEY',
+    defaultBaseUrl: 'https://api.siliconflow.cn/v1',
+    models: [
+      { value: 'deepseek-ai/DeepSeek-V4-Flash', label: 'DeepSeek V4 Flash' },
+      { value: 'Pro/zai-org/GLM-5.2', label: 'GLM-5.2 Pro' },
+    ],
+    docsUrl: 'https://docs.siliconflow.cn/docs/api/chat-completions-post',
+  }),
+  xai: compatibleProvider({
+    id: 'xai',
+    name: 'xAI (Grok)',
+    envKey: 'XAI_API_KEY',
+    defaultBaseUrl: 'https://api.x.ai/v1',
+    models: [{ value: 'grok-4.7', label: 'Grok 4.7' }],
+    docsUrl: 'https://docs.x.ai/developers/rest-api-reference/inference/chat-completions',
+  }),
+  mistral: compatibleProvider({
+    id: 'mistral',
+    name: 'Mistral AI',
+    envKey: 'MISTRAL_API_KEY',
+    defaultBaseUrl: 'https://api.mistral.ai/openai/v1',
+    models: [
+      { value: 'mistral-small-latest', label: 'Mistral Small' },
+      { value: 'mistral-large-latest', label: 'Mistral Large' },
+    ],
+    docsUrl: 'https://docs.mistral.ai/inference/conversations/chat-completion',
+  }),
+  openrouter: compatibleProvider({
+    id: 'openrouter',
+    name: 'OpenRouter',
+    envKey: 'OPENROUTER_API_KEY',
+    defaultBaseUrl: 'https://openrouter.ai/api/v1',
+    models: [
+      { value: 'openai/gpt-4.1-mini', label: 'GPT-4.1 mini' },
+      { value: 'openai/gpt-5.2', label: 'GPT-5.2' },
+    ],
+    docsUrl: 'https://openrouter.ai/docs/api/reference/overview',
+  }),
+  together: compatibleProvider({
+    id: 'together',
+    name: 'Together AI',
+    envKey: 'TOGETHER_API_KEY',
+    defaultBaseUrl: 'https://api.together.ai/v1',
+    models: [
+      { value: 'Qwen/Qwen3.5-9B', label: 'Qwen 3.5 9B' },
+      { value: 'Qwen/Qwen3.8-Flash', label: 'Qwen 3.8 Flash' },
+    ],
+    docsUrl: 'https://docs.together.ai/docs/openai-api-compatibility',
+  }),
   groq: {
     id: 'groq',
     name: 'Groq',
@@ -179,11 +245,7 @@ export const PROVIDER_REGISTRY: Record<ApiProvider, ProviderMeta> = {
     models: [
       { value: 'openai/gpt-oss-120b', label: 'GPT-OSS 120B' },
       { value: 'openai/gpt-oss-20b', label: 'GPT-OSS 20B' },
-      { value: 'llama-3.3-70b-versatile', label: 'Llama 3.3 70B' },
-      { value: 'llama-3.1-8b-instant', label: 'Llama 3.1 8B Instant' },
-      { value: 'groq/compound', label: 'Groq Compound' },
     ],
-    logo: providerLogos.groq,
     costTier: '$',
     docsUrl: 'https://console.groq.com/docs',
   },
@@ -198,7 +260,6 @@ export const PROVIDER_REGISTRY: Record<ApiProvider, ProviderMeta> = {
     endpointMode: 'required',
     // Azure OpenAI routes requests by deployment name, which is account-specific.
     models: [],
-    logo: providerLogos.azure,
     costTier: '$$$',
     docsUrl: 'https://learn.microsoft.com/azure/ai-services/openai/',
   },
@@ -219,7 +280,6 @@ export const PROVIDER_REGISTRY: Record<ApiProvider, ProviderMeta> = {
       { value: 'qwen2', label: 'Qwen 2' },
       { value: 'phi3', label: 'Phi-3' },
     ],
-    logo: providerLogos.ollama,
     costTier: '$',
     docsUrl: 'https://ollama.com/',
   },
@@ -233,7 +293,6 @@ export const PROVIDER_REGISTRY: Record<ApiProvider, ProviderMeta> = {
     protocol: 'openai-chat-completions',
     endpointMode: 'required',
     models: [],
-    logo: providerLogos.custom,
     costTier: '$$',
     docsUrl: '',
   },
@@ -256,6 +315,38 @@ export function getProviderMeta(provider: ApiProvider): ProviderMeta {
 
 export function getModelsForProvider(provider: ApiProvider): { value: string; label: string }[] {
   return PROVIDER_REGISTRY[provider]?.models || [];
+}
+
+// Keep existing connection labels readable without recommending retired IDs.
+// This lookup has no effect on the model ID sent to a provider.
+const legacyLabels: Partial<Record<ApiProvider, ReadonlyMap<string, string>>> = {
+  anthropic: new Map([
+    ['claude-opus-4-1-20250805', 'Claude Opus 4.1'],
+    ['claude-sonnet-4-20250514', 'Claude Sonnet 4'],
+    ['claude-haiku-3-5-20241022', 'Claude Haiku 3.5'],
+    ['claude-3-5-haiku-20241022', 'Claude Haiku 3.5'],
+  ]),
+  google: new Map([
+    ['gemini-3.5-flash', 'Gemini 3.5 Flash'],
+    ['gemini-2.5-pro', 'Gemini 2.5 Pro'],
+    ['gemini-2.5-flash', 'Gemini 2.5 Flash'],
+  ]),
+  deepseek: new Map([
+    ['deepseek-v4-flash', 'DeepSeek V4 Flash'],
+    ['deepseek-chat', 'DeepSeek Chat'],
+    ['deepseek-reasoner', 'DeepSeek Reasoner'],
+  ]),
+  groq: new Map([
+    ['llama-3.3-70b-versatile', 'Llama 3.3 70B'],
+    ['llama-3.1-8b-instant', 'Llama 3.1 8B Instant'],
+    ['groq/compound', 'Groq Compound'],
+  ]),
+};
+
+export function getModelDisplayName(provider: ApiProvider, modelId: string): string {
+  return getModelsForProvider(provider).find(model => model.value === modelId)?.label
+    ?? legacyLabels[provider]?.get(modelId)
+    ?? modelId;
 }
 
 export function providerProtocolLabel(provider: ApiProvider, protocol?: ApiConfig['protocol']): string {

@@ -25,7 +25,7 @@ describe('native conversation presentation contracts', () => {
       const settings = await settingsDialog();
       await settings.$('.personality-current-card').waitForDisplayed({ timeout: 5_000 });
       const tabs = await settings.$$('.personality-tabs [role="tab"]');
-      assert.deepEqual(await tabs.map(tab => tab.getText()), ['基础人格', '人物卡', '自主学习']);
+      assert.deepEqual(await tabs.map(tab => tab.getText()), ['基础人格', '人物卡']);
       assert.equal(await tabs[0].getAttribute('aria-selected'), 'true');
       assert.equal(await settings.$('.settings-save-btn').isEnabled(), false);
       const originalProfile = await browser.execute(() => localStorage.getItem('angelbot_profile'));
@@ -59,8 +59,14 @@ describe('native conversation presentation contracts', () => {
       await preview.waitForDisplayed({ reverse: true });
       await selectTab(settings, '基础人格');
       assert.equal(await (await cardField(settings, '角色底色')).getValue(), expected.角色底色);
-      await settings.$('aria/管理学习偏好').click();
-      await settings.$('.personality-learning-toggle input[type="checkbox"]').waitForDisplayed({ timeout: 5_000 });
+      await settings.$('.persona-learning-row').click();
+      // The accessible checkbox overlays the visible switch track at opacity zero.
+      const memory = await settings.$('[aria-label="记忆开关"]');
+      await memory.$('input[type="checkbox"] + .ui-switch-track').waitForDisplayed({ timeout: 5_000 });
+      assert.ok(await memory.$('input[type="checkbox"]').isEnabled());
+      await settings.$('button=对话').click();
+      await settings.$('button=编辑设定').click();
+      await settings.$('.personality-current-card').waitForDisplayed({ timeout: 5_000 });
       await selectTab(settings, '人物卡');
       await settings.$('aria/试写人物卡').waitForDisplayed({ timeout: 5_000 });
       for (const name of ['相处习惯', '对话示例']) await (await cardField(settings, name)).setValue(expected[name]);
@@ -104,6 +110,7 @@ describe('native conversation presentation contracts', () => {
         const modelButton = document.querySelector('.model-config-notice__actions .is-primary')?.getBoundingClientRect();
         const footer = [...document.querySelectorAll('.message-row.user .message-footer')].at(-1);
         const time = footer.querySelector('.message-time').getBoundingClientRect();
+        const bubble = footer.closest('.message-row').querySelector('.message-bubble').getBoundingClientRect();
         const edit = footer.querySelector('.action-btn').getBoundingClientRect();
         return {
           viewport: innerWidth,
@@ -111,6 +118,7 @@ describe('native conversation presentation contracts', () => {
           oneSurface: bar.top <= input.top && input.bottom <= toolbar.top && toolbar.bottom <= bar.bottom,
           fullWidthInput: bar.width - input.width <= 28,
           actionsFit: actions.right <= bar.right && bar.bottom <= innerHeight,
+          timeAtBubbleEdge: Math.abs(time.right - bubble.right) <= 1 && edit.right <= time.left,
           metadataOnOneLine: Math.abs((time.top + time.bottom) - (edit.top + edit.bottom)) <= 2,
           configurationFits: !popup || (popup.left >= bar.left && popup.right <= bar.right),
           modelNoticeFits: !modelButton || modelButton.bottom <= modelNotice.bottom,
@@ -187,7 +195,7 @@ describe('native conversation presentation contracts', () => {
       assertComposerLayout(compactRunning);
       await browser.saveScreenshot(join(evidence, 'active-run-compact.png'));
       await browser.setWindowSize(normalSize.width, normalSize.height);
-      await browser.$('button[title="停止运行"]').click();
+      await browser.$('button[aria-label="停止运行"]').click();
       await browser.$('textarea[placeholder="给 AngelBot 发消息…"]').waitForEnabled({ timeout: 10_000 });
     }
     const typography = () => browser.execute(() => {
@@ -199,8 +207,8 @@ describe('native conversation presentation contracts', () => {
     });
     if (phase === 'first') {
       const defaults = await typography();
-      assert.equal(defaults.input.size, '14px');
-      assert.equal(defaults.reply.size, '14px');
+      assert.equal(defaults.input.size, '15px');
+      assert.equal(defaults.reply.size, '15px');
       await browser.execute(() => window.dispatchEvent(new CustomEvent('open-settings', { detail: 'appearance' })));
       const settingsDialog = await browser.$('[role="dialog"][aria-modal="true"]');
       const fontField = await settingsDialog.$('input[list]');

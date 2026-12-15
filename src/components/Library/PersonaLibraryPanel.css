@@ -1,0 +1,54 @@
+.loadout-persona-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+  align-items: start;
+  gap: var(--ui-space-3);
+}
+.loadout-persona-card {
+  display: grid;
+  gap: var(--ui-space-3);
+  min-width: 0;
+  padding: var(--ui-space-4);
+  border: 1px solid var(--color-border-muted);
+  border-radius: var(--radius-control);
+  overflow-wrap: anywhere;
+}
+.loadout-persona-card:only-child { max-width: 38rem; }
+.loadout-persona-card[data-equipped='true'] {
+  background: color-mix(in srgb, var(--color-accent-subtle) 48%, var(--color-bg));
+  border-color: color-mix(in srgb, var(--color-accent-border) 38%, var(--color-border-muted));
+}
+.loadout-persona-card header, .loadout-persona-tools, .loadout-persona-card footer,
+.loadout-persona-dialog footer, .loadout-personas .library-section-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--ui-space-2);
+}
+.loadout-personas .library-section-heading { margin-bottom: var(--ui-space-4); }
+.loadout-persona-card h3 { flex: 1; margin: 0; font-size: var(--ui-size-reading); }
+.loadout-persona-state, .loadout-persona-origin { color: var(--color-text-secondary); font-size: var(--ui-size-sm); }
+.loadout-persona-trial {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: var(--ui-space-2) var(--ui-space-4);
+  margin-block-end: var(--ui-space-4);
+}
+.loadout-persona-question { flex: 1 1 24rem; max-width: 38rem; min-width: 0; }
+.loadout-persona-question textarea { min-height: 3.25rem; }
+.loadout-persona-scenarios { display: flex; flex-wrap: wrap; gap: var(--ui-space-1); }
+.loadout-persona-scenarios button[aria-pressed='true'] {
+  color: var(--color-accent);
+  background: var(--color-accent-subtle);
+}
+.loadout-persona-card footer { justify-content: flex-end; }
+.loadout-persona-card blockquote { margin: 0; padding-block-start: var(--ui-space-3); border-top: 1px solid var(--color-border-muted); white-space: pre-wrap; line-height: 1.65; }
+.loadout-persona-card [role='alert'] { margin: 0; }
+.loadout-persona-dialog { width: min(600px, 100%); max-height: 82vh; overflow: auto; overflow-wrap: anywhere; }
+.loadout-persona-dialog footer { justify-content: flex-end; margin-top: 14px; }
+.loadout-persona-dialog .library-persona-facts { margin-block: 12px; }
+.loadout-persona-form { display: grid; gap: 12px; }
+.loadout-persona-form label { display: grid; gap: 5px; }
+.loadout-persona-form input, .loadout-persona-form textarea { padding: 7px 10px; font: inherit; width: 100%; box-sizing: border-box; }
+.loadout-persona-form textarea { resize: vertical; }

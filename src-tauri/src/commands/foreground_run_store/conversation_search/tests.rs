@@ -195,6 +195,60 @@ fn file_database_searches_old_turns_and_pages_without_duplicate_groups() {
     );
 }
 
+#[test]
+fn search_keeps_only_visible_text_after_model_retries() {
+    use crate::agent::event::{AgentEvent, AgentRunJournal, ContentBlockData};
+    let conn = Connection::open_in_memory().unwrap();
+    crate::db::migrate(&conn).unwrap();
+    conn.execute_batch(
+        "INSERT INTO sessions(id,title,created_at,updated_at) VALUES ('s','Main',1,1);
+         INSERT INTO messages(id,session_id,role,content,parent_id,created_at) VALUES
+            ('q','s','user','写一份周报',NULL,1),
+            ('reply','s','assistant','已完成','q',2);
+         UPDATE sessions SET leaf_message_id='reply' WHERE id='s';",
+    )
+    .unwrap();
+    let db = std::sync::Arc::new(Mutex::new(conn));
+    let text = |index, iteration_id, content: &str| AgentEvent::ContentBlock {
+        turn_id: "q".into(),
+        message_id: "reply".into(),
+        index,
+        iteration_id,
+        block: ContentBlockData::Text {
+            content: content.into(),
+        },
+    };
+    let retry = |attempt, message_id: &str| AgentEvent::ModelRetry {
+        turn_id: "q".into(),
+        message_id: message_id.into(),
+        iteration_id: 1,
+        attempt,
+        retry_after_ms: 1000,
+    };
+    AgentRunJournal::new(db.clone(), "reply".into())
+        .append_batch(
+            "s",
+            &[
+                text(0, 0, "首次核对"),
+                text(1, 1, "第一段中断 [草稿](angelbot-file:partial.md)"),
+                retry(1, "reply"),
+                text(2, 1, "第二段中断"),
+                retry(2, "reply"),
+                text(3, 1, "最终已交付 [原件](angelbot-file:report.md)"),
+                retry(3, "other"),
+            ],
+        )
+        .unwrap();
+    let hits =
+        |q: &str| search(&db, json!({"sessionId":"s","query":q})).unwrap()["results"].clone();
+    for hidden in ["第一段中断", "第二段中断", "partial.md"] {
+        assert_eq!(hits(hidden), json!([]), "{hidden}");
+    }
+    for visible in ["首次核对", "最终已交付", "report.md"] {
+        assert_eq!(hits(visible)[0]["id"], "reply", "{visible}");
+    }
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn dev_http_search_uses_only_public_text_and_file_evidence() {

@@ -6,10 +6,9 @@
 mod anthropic;
 pub mod embedding;
 mod openai_compat;
+pub(crate) mod provider_presets;
 pub(crate) use openai_compat::openai_compatible_request_headers;
 mod metering;
-mod provider;
-pub mod router;
 pub(crate) mod tracked;
 mod transport;
 pub mod usage;
@@ -26,11 +25,13 @@ pub use anthropic::AnthropicProvider;
 pub use embedding::create_embedding_provider;
 pub mod auth;
 mod catalog;
+pub use catalog::create_provider_for_app;
+#[cfg(test)]
+use catalog::create_provider_with_credentials;
 pub(crate) use catalog::{
     create_foreground_provider_for_app, create_session_foreground_provider_for_app,
     invalidate_foreground_websocket_for_app,
 };
-pub use catalog::{create_provider_for_app, create_provider_with_credentials};
 pub mod chatgpt_auth;
 mod openai_responses;
 pub(crate) use openai_responses::chatgpt_web_search;
@@ -43,8 +44,6 @@ pub(crate) use openai_responses::native_context_shape;
 pub(crate) use openai_responses::plan_history_can_replay;
 pub use openai_responses::OpenAiResponsesProvider;
 pub use protocol::{ModelAuthMode, ModelProtocol, ProtocolContinuation};
-#[allow(unused_imports)]
-pub use provider::{create_deepseek_provider, create_provider_from_env, DeepSeekProvider};
 pub use usage::{CostSummary, UsageStats, UsageTracker};
 
 /// Persisted notice only; image bytes never enter the historical replay.
@@ -273,7 +272,7 @@ mod thinking_tests {
 
     #[test]
     fn context_window_comes_from_the_selected_model_not_a_user_setting() {
-        for model in ["gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol"] {
+        for model in ["gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol"] {
             assert_eq!(
                 context_window_tokens(&config("openai", model, 4096)),
                 1_050_000
@@ -300,6 +299,7 @@ mod thinking_tests {
             ("openai", "gpt-6-luna-unverified"),
             ("openai", "gpt-6.1-sol-unverified"),
             ("custom", "gpt-6.1-sol"),
+            ("custom", "gpt-6.2-sol"),
         ] {
             assert_eq!(
                 context_window_tokens(&config(provider, model, 4096)),
@@ -616,6 +616,12 @@ fn default_reasoning_effort(
             return Some(default);
         }
     }
+    if provider_presets::reasoning_model(&config.provider, &config.base_url, &config.model)
+        .is_some()
+        && options.contains(&ThinkingEffort::Max)
+    {
+        return Some(ThinkingEffort::Max);
+    }
     [ThinkingEffort::Medium, ThinkingEffort::High]
         .into_iter()
         .find(|effort| options.contains(effort))
@@ -781,6 +787,14 @@ fn reasoning_protocol(
                 OpenAiChatTools::ResponsesRequired | OpenAiChatTools::ResponsesOnly => return None,
             };
             Some((ThinkingProtocol::OpenAiChatCompletions, options))
+        }
+        ModelProtocol::OpenaiChatCompletions
+            if matches!(config.provider.as_str(), "moonshot" | "minimax") =>
+        {
+            let model =
+                provider_presets::reasoning_model(&config.provider, &config.base_url, &model)?;
+            let efforts = model.efforts()?;
+            Some((ThinkingProtocol::OpenAiChatCompletions, efforts))
         }
         ModelProtocol::OpenaiChatCompletions
             if config.provider == "deepseek"
@@ -1227,20 +1241,30 @@ pub fn context_window_tokens(config: &ProviderConfig) -> usize {
     let provider = config.provider.trim().to_ascii_lowercase();
     let model = config.model.trim().to_ascii_lowercase();
 
+    if config.effective_protocol() == ModelProtocol::OpenaiChatCompletions
+        && provider_presets::reasoning_model(&provider, &config.base_url, &model).is_some()
+    {
+        return 1_000_000;
+    }
+
     match (provider.as_str(), model.as_str()) {
         // https://developers.openai.com/api/docs/models/gpt-6-luna
         // https://developers.openai.com/api/docs/models/gpt-6-sol
         // https://developers.openai.com/api/docs/models/gpt-6.1-sol
+        // https://developers.openai.com/api/docs/models/gpt-6.2-sol
         // Public API window, not the smaller default used by Codex/ChatGPT.
         // Unverified aliases and custom providers retain the safe fallback.
-        ("openai", "gpt-6-luna" | "gpt-6-sol" | "gpt-6.1-sol") => 1_050_000,
+        ("openai", "gpt-6-luna" | "gpt-6-sol" | "gpt-6.1-sol" | "gpt-6.2-sol") => 1_050_000,
         // DeepSeek V4 Pro/Flash expose a 1M-token context window. The legacy
         // `deepseek-chat` / `deepseek-reasoner` names are kept here only so
         // users still on pre-V4 config keep correct context sizing — the API
         // itself rejects these names (Issue #103). Use V4 names for new work.
         ("deepseek", model)
             if model.starts_with("deepseek-v4-")
-                || matches!(model, "deepseek-chat" | "deepseek-reasoner") =>
+                || matches!(
+                    model,
+                    "deepseek-chat" | "deepseek-reasoner" | "deepseek-flash"
+                ) =>
         {
             1_000_000
         }
@@ -1266,28 +1290,10 @@ pub fn context_window_tokens(config: &ProviderConfig) -> usize {
 
 /// Get the default base URL for a provider
 pub fn get_default_base_url(provider: &str) -> String {
-    match provider {
-        "deepseek" => "https://api.deepseek.com".to_string(),
-        "openai" => "https://api.openai.com/v1".to_string(),
-        "anthropic" => "https://api.anthropic.com".to_string(),
-        "ollama" => "http://localhost:11434/v1".to_string(),
-        "groq" => "https://api.groq.com/openai/v1".to_string(),
-        "google" => "https://generativelanguage.googleapis.com/v1beta/openai".to_string(),
-        _ => "".to_string(),
+    if provider == "ollama" {
+        return "http://localhost:11434/v1".to_string();
     }
-}
-
-/// Compatibility entry point for API-key providers. OAuth is resolved by the app factory.
-pub fn create_provider_from_config(
-    config: &ProviderConfig,
-) -> Result<Box<dyn LlmProvider>, String> {
-    let mut config = config.clone();
-    if config.requires_api_key() && config.api_key.is_empty() {
-        config.api_key = crate::commands::api_config::configured_environment_key(
-            &config.provider,
-            &config.base_url,
-        )?
-        .unwrap_or_default();
-    }
-    create_provider_with_credentials(&config, None)
+    provider_presets::remote(provider)
+        .map(|entry| entry.url.to_owned())
+        .unwrap_or_default()
 }

@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 
 pub(crate) mod conversation_search;
 pub(crate) mod message_page;
+pub(crate) mod restart;
 
 #[derive(Clone)]
 pub(crate) struct ForegroundRunStore {
@@ -102,6 +103,55 @@ impl ForegroundRunStore {
     pub(crate) fn track_chat_reply(mut self, cancellation: crate::agent::ToolCancellation) -> Self {
         self.chat_reply_cancellation = Some(cancellation);
         self
+    }
+
+    /// Only foreground chat owns a linked reply cancellation token. Never
+    /// redrive automation or supervised work through the chat retry policy.
+    /// Collect argument identities only for the exact admitted assistant
+    /// chain (including an approved tool before a confirmation follow-up).
+    pub(super) fn chat_recovery_effects(
+        &self,
+        run: &ForegroundRun,
+    ) -> Result<Option<Vec<(String, serde_json::Value)>>, String> {
+        if self.chat_reply_cancellation.is_none() {
+            return Ok(None);
+        }
+        let mut effects = Vec::new();
+        let Some(parent) = &run.parent_message_id else {
+            return Ok(Some(effects));
+        };
+        let conn = self.db.lock().map_err(|e| e.to_string())?;
+        let mut statement = conn.prepare(
+            "WITH RECURSIVE chain(id, created_at, parent) AS (
+                SELECT id, created_at, json_extract(CASE WHEN json_valid(metadata) THEN metadata END,
+                    '$.angelbotContinuation.parentMessageId')
+                FROM messages WHERE id=?1 AND session_id=?2 AND role='assistant'
+                UNION
+                SELECT m.id, m.created_at, json_extract(CASE WHEN json_valid(m.metadata) THEN m.metadata END,
+                    '$.angelbotContinuation.parentMessageId')
+                FROM chain JOIN messages child ON child.id=chain.id AND child.parent_id=chain.parent
+                JOIN messages m ON m.id=chain.parent AND m.session_id=?2 AND m.role='assistant'
+             )
+             SELECT s.tool_name, s.tool_input FROM chain
+             JOIN agent_steps s ON s.session_id=?2 AND s.created_at=chain.created_at
+             WHERE s.success=1 AND s.tool_input IS NOT NULL"
+        ).map_err(|e|e.to_string())?;
+        let mut rows = statement
+            .query(params![parent, run.session_id])
+            .map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let name: String = row.get(0).map_err(|e| e.to_string())?;
+            if !crate::agent::is_side_effect_tool(&name)
+                && !crate::agent::requires_immediate_confirmation(&name)
+            {
+                continue;
+            }
+            let raw: String = row.get(1).map_err(|e| e.to_string())?;
+            if let Ok(args) = serde_json::from_str(&raw) {
+                effects.push((name, args));
+            }
+        }
+        Ok(Some(effects))
     }
 
     /// Atomically reserve the hidden assistant parent/run before any internal
@@ -218,6 +268,11 @@ impl ForegroundRunStore {
                 return Ok(ForegroundRunBeginResult::Skipped);
             }
         };
+
+        // Returning to an older branch must never re-arm a discarded automatic start.
+        if let Some(parent) = previous_leaf_id.as_deref() {
+            restart::disarm(&tx, &input.session_id, parent)?;
+        }
 
         // A normal user turn replaces the future of the current conversation
         // leaf. Internal continuations can leave approvals on older ancestors,
@@ -355,6 +410,7 @@ impl ForegroundRunStore {
             run,
             outcome,
             &crate::agent::handlers::McpToolRevisionCatalog::new(),
+            &[],
         )
     }
 
@@ -365,8 +421,9 @@ impl ForegroundRunStore {
         run: &ForegroundRun,
         outcome: PersistedTurnOutcome,
         mcp_tool_revisions: &crate::agent::handlers::McpToolRevisionCatalog,
+        knowledge_ids: &[String],
     ) -> Result<Message, String> {
-        self.complete_turn(run, outcome, mcp_tool_revisions, false)
+        self.complete_turn(run, outcome, mcp_tool_revisions, false, knowledge_ids)
     }
 
     /// Model preparation failed before a tool surface existed. Promote the
@@ -391,6 +448,7 @@ impl ForegroundRunStore {
             },
             &crate::agent::handlers::McpToolRevisionCatalog::new(),
             true,
+            &[],
         )
     }
 
@@ -400,6 +458,7 @@ impl ForegroundRunStore {
         outcome: PersistedTurnOutcome,
         mcp_tool_revisions: &crate::agent::handlers::McpToolRevisionCatalog,
         model_unavailable: bool,
+        knowledge_ids: &[String],
     ) -> Result<Message, String> {
         let mut protocol_metadata = outcome
             .protocol_transcript
@@ -413,6 +472,14 @@ impl ForegroundRunStore {
             role: "assistant".to_string(),
             content: outcome.content.clone(),
             text_attachments: Vec::new(),
+            cited_knowledge_ids: knowledge_ids
+                .iter()
+                .filter(|id| {
+                    outcome.private_diagnostic.is_none()
+                        && outcome.content.contains(&format!("[memory:{id}]"))
+                })
+                .cloned()
+                .collect(),
             created_at: run.now + 1,
             parent_id: run.parent_message_id.clone(),
             is_deleted: None,
@@ -465,10 +532,19 @@ impl ForegroundRunStore {
             "SELECT metadata FROM messages WHERE id=?1 AND session_id=?2 AND role='assistant' AND is_provisional=1",
             params![&run.reply_id, &run.session_id], |row| row.get(0),
         ).optional().map_err(|error| error.to_string())?.flatten();
-        if let Some(stored_metadata) = stored_metadata {
-            let stored: serde_json::Value = serde_json::from_str(&stored_metadata)
-                .map_err(|_| "Invalid foreground metadata")?;
-            if let Some(continuation) = stored.get("angelbotContinuation") {
+        let stored = stored_metadata
+            .as_deref()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .transpose()
+            .map_err(|_| "Invalid foreground metadata")?;
+        let continuation = stored
+            .as_ref()
+            .and_then(|value| value.get("angelbotContinuation"));
+        if continuation.is_some() || !reply.cited_knowledge_ids.is_empty() {
+            let mut metadata: serde_json::Value =
+                serde_json::from_str(protocol_metadata.as_deref().unwrap_or("{}"))
+                    .map_err(|_| "Invalid foreground protocol metadata")?;
+            if let Some(continuation) = continuation {
                 let parent = continuation
                     .get("parentMessageId")
                     .and_then(serde_json::Value::as_str);
@@ -477,16 +553,16 @@ impl ForegroundRunStore {
                 }
                 // Model-private protocol output replaces its own ledger, never
                 // the runtime provenance committed by admission.
-                let mut metadata: serde_json::Value =
-                    serde_json::from_str(protocol_metadata.as_deref().unwrap_or("{}"))
-                        .map_err(|_| "Invalid foreground protocol metadata")?;
                 metadata["angelbotContinuation"] = continuation.clone();
-                let encoded = metadata.to_string();
-                if encoded.len() > 16 * 1024 * 1024 {
-                    return Err("Private protocol transcript exceeded storage limit".into());
-                }
-                protocol_metadata = Some(encoded);
             }
+            if !reply.cited_knowledge_ids.is_empty() {
+                metadata["citedKnowledgeIds"] = serde_json::json!(&reply.cited_knowledge_ids);
+            }
+            let encoded = metadata.to_string();
+            if encoded.len() > 16 * 1024 * 1024 {
+                return Err("Private protocol transcript exceeded storage limit".into());
+            }
+            protocol_metadata = Some(encoded);
         }
         let finalized = tx.execute(
             "UPDATE messages SET content=?1, parent_id=?2, tool_calls=?3, is_provisional=0, created_at=?4, metadata=?7
@@ -995,7 +1071,11 @@ pub(crate) fn recover_interrupted_runs_in_conn(
     };
 
     for (run_id, session_id, parent_id) in &interrupted {
-        promote_interrupted_run(&tx, run_id, session_id, parent_id.as_deref(), now)?;
+        // Only startup can offer an automatic continuation. The error path
+        // during a live run must never turn a provider error into a new send.
+        if !restart::promote_checkpoint(&tx, session_id, run_id, now)? {
+            promote_interrupted_run(&tx, run_id, session_id, parent_id.as_deref(), now)?;
+        }
     }
     tx.commit().map_err(|e| e.to_string())?;
     Ok(interrupted.len())
@@ -1142,7 +1222,9 @@ fn promote_interrupted_run(
     let promoted = tx
         .execute(
             "UPDATE messages
-             SET content = ?1, is_provisional = 0, created_at = created_at + 1
+             SET content = ?1, is_provisional = 0, created_at = created_at + 1,
+                 metadata = CASE WHEN json_valid(metadata)
+                     THEN json_remove(metadata, '$.inferenceWait', '$.interruptedControl') ELSE metadata END
              WHERE id = ?2 AND session_id = ?3 AND role = 'assistant' AND is_provisional = 1",
             params![content, run_id, session_id],
         )
@@ -1226,17 +1308,26 @@ fn session_leaf_id(conn: &Connection, session_id: &str) -> Result<Option<String>
 }
 
 fn read_projected_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
+    let metadata = row
+        .get::<_, Option<String>>(7)?
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    let invalid_metadata = |message: String| {
+        rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, message.into())
+    };
     Ok(Message {
         id: row.get(0)?,
         session_id: row.get(1)?,
         role: row.get(2)?,
         content: row.get(3)?,
-        text_attachments: foreground_text_attachments::from_metadata(
-            row.get::<_, Option<String>>(7)?.as_deref(),
-        )
-        .map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, error.into())
-        })?,
+        text_attachments: foreground_text_attachments::from_metadata_value(metadata.as_ref())
+            .map_err(invalid_metadata)?,
+        cited_knowledge_ids: metadata
+            .as_ref()
+            .and_then(|value| value.get("citedKnowledgeIds"))
+            .map(|ids| serde_json::from_value(ids.clone()))
+            .transpose()
+            .map_err(|error| invalid_metadata(error.to_string()))?
+            .unwrap_or_default(),
         created_at: row.get(4)?,
         parent_id: row.get(5)?,
         is_deleted: None,
@@ -1326,10 +1417,10 @@ mod tests {
             })
             .unwrap();
         let reply = store
-            .complete(
+            .complete_with_mcp_revisions(
                 &run,
                 PersistedTurnOutcome {
-                    content: "done".into(),
+                    content: "done [memory:read] [memory:ungrounded]".into(),
                     private_diagnostic: None,
                     goal: "inspect".into(),
                     // UI is a lossy projection deliberately unrelated to native calls.
@@ -1338,14 +1429,25 @@ mod tests {
                     task_facts: None,
                     protocol_transcript: Some(private_messages()),
                 },
+                &Default::default(),
+                &["read".into(), "unused".into()],
             )
             .unwrap();
+        assert_eq!(reply.cited_knowledge_ids, ["read"]);
         let projected = serde_json::to_string(&reply).unwrap();
         assert!(!projected.contains("encrypted-marker"));
         assert!(!projected.contains("protocol_state"));
         drop(store);
 
         let conn = Connection::open(&path).unwrap();
+        assert_eq!(
+            project_session_from_conn(&conn, "s")
+                .unwrap()
+                .last()
+                .unwrap()
+                .cited_knowledge_ids,
+            ["read"]
+        );
         let restored =
             crate::commands::foreground_history::hydrate_llm_history(&conn, "s", 20).unwrap();
         assert_eq!(restored.len(), 4);
@@ -1517,6 +1619,51 @@ mod tests {
             CREATE TABLE agent_run_events (id TEXT PRIMARY KEY, run_id TEXT, session_id TEXT, sequence INTEGER, event_type TEXT, payload TEXT, created_at INTEGER);
             INSERT INTO sessions (id, updated_at) VALUES ('s', 0);").unwrap();
         ForegroundRunStore::new(Arc::new(Mutex::new(conn)))
+    }
+
+    #[test]
+    fn chat_recovery_effects_follow_only_successful_receipts_on_the_admitted_chain() {
+        let store = store();
+        store
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch(
+                r#"
+            INSERT INTO messages(id,session_id,role,parent_id,created_at,metadata) VALUES
+                ('user','s','user',NULL,1,NULL),
+                ('a','s','assistant','user',2,NULL),
+                ('b','s','assistant','a',3,'{"angelbotContinuation":{"parentMessageId":"a"}}'),
+                ('other','s','assistant','user',4,NULL);
+            INSERT INTO agent_steps(id,session_id,tool_name,tool_input,success,created_at) VALUES
+                ('approved','s','write_file','{"path":"first.md"}',1,2),
+                ('read','s','read_file','{}',1,3),
+                ('failed','s','write_file','{}',0,3),
+                ('foreign','another','write_file','{}',1,2),
+                ('sibling','s','write_file','{}',1,4);
+        "#,
+            )
+            .unwrap();
+        let mut run = ForegroundRun {
+            session_id: "s".into(),
+            parent_message_id: Some("b".into()),
+            reply_id: "c".into(),
+            now: 5,
+            history_before_created_at: 5,
+            text_attachments: vec![],
+        };
+        assert!(store.chat_recovery_effects(&run).unwrap().is_none());
+        let store = store.track_chat_reply(crate::agent::ToolCancellation::new());
+        assert_eq!(
+            store.chat_recovery_effects(&run).unwrap().unwrap(),
+            vec![("write_file".into(), serde_json::json!({"path":"first.md"}))]
+        );
+        run.parent_message_id = Some("user".into());
+        assert!(store
+            .chat_recovery_effects(&run)
+            .unwrap()
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

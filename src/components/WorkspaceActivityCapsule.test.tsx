@@ -10,7 +10,7 @@ import type { Message, ToolCall, ToolResult } from '$types';
 
 describe('WorkspaceActivityCapsule', () => {
   beforeEach(() => {
-    useMessagesStore.setState({ messages: [] });
+    useMessagesStore.setState({ messages: [], liveTurn: null });
     useWorkspacesStore.setState({
       workspaces: [{ id: 'workspace-1', name: 'Demo', kind: 'project', rootPath: 'D:\\Demo', createdAt: 1, updatedAt: 1, activeSessionId: 'internal-1' }],
       activeWorkspaceId: 'workspace-1',
@@ -79,6 +79,8 @@ describe('WorkspaceActivityCapsule', () => {
     expect(open).toHaveBeenLastCalledWith('delegation-1');
     view.rerender(<WorkspaceActivityCapsule mode="panel" onOpenDelegation={open} />);
     expect(screen.getAllByText(decision.goal)).toHaveLength(1);
+    expect(within(screen.getByRole('list', { name: '委派进展' })).getAllByRole('button')[0]).toHaveTextContent(decision.goal);
+    expect(within(screen.getByRole('list', { name: '委派记录' })).getAllByRole('button')).toHaveLength(1);
     fireEvent.click(screen.getByRole('button', { name: /较早委派.*已完成/ }));
     expect(open).toHaveBeenLastCalledWith('finished');
     expect(screen.queryByText('任务已完成')).not.toBeInTheDocument();
@@ -110,14 +112,14 @@ describe('WorkspaceActivityCapsule', () => {
     useWorkspaceActivityStore.setState({ projection: { ...projection, work: [unknown] } });
     const view = render(<WorkspaceActivityCapsule />);
 
-    expect(screen.getByText('AngelBot 有 1 项工作状态未确认')).toBeInTheDocument();
+    expect(screen.getByText('1 项任务状态待核对')).toBeInTheDocument();
     expect(screen.getByText('核对资料归档')).toBeInTheDocument();
     expect(screen.getByText('状态未确认')).toBeInTheDocument();
     expect(screen.queryByText(/正在处理|正在整理结果|独立审校已通过/)).not.toBeInTheDocument();
 
     act(() => useWorkspaceActivityStore.setState({ projection: { ...projection, work: [running, unknown] } }));
-    expect(screen.getByText('AngelBot 正在处理 1 项工作')).toBeInTheDocument();
-    expect(screen.getByText('另有 1 项工作状态未确认')).toBeInTheDocument();
+    expect(screen.getByText('正在处理 1 项任务')).toBeInTheDocument();
+    expect(screen.getByText('另有 1 项状态待核对')).toBeInTheDocument();
 
     view.rerender(<WorkspaceActivityCapsule mode="panel" />);
     expect(screen.getByText('状态未确认')).toBeInTheDocument();
@@ -234,9 +236,9 @@ describe('WorkspaceActivityCapsule', () => {
     const onReturnToConversation = vi.fn();
     const view = render(<WorkspaceActivityCapsule reviewInConversation onOpenTasks={onOpenTasks} />);
 
-    expect(screen.getByText('AngelBot 有 1 项工作需要继续处理')).toBeInTheDocument();
+    expect(screen.getByText('1 项待处理')).toBeInTheDocument();
     expect(screen.getByText('需要处理')).toBeInTheDocument();
-    expect(screen.queryByText(/需要和你确认|正在处理|正在整理结果|独立审校已通过/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/待你确认|正在处理|正在整理结果|独立审校已通过/)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '查看任务状态（1 项）' }));
     expect(onOpenTasks).toHaveBeenCalledOnce();
 
@@ -294,10 +296,69 @@ describe('WorkspaceActivityCapsule', () => {
       projection: { workspaceId: 'workspace-1', cursor: 0, work: [], pendingDecisions: [], attention: null },
     });
 
-    render(<WorkspaceActivityCapsule mode="panel" />);
+    const openFiles = vi.fn();
+    render(<WorkspaceActivityCapsule mode="panel" onOpenFiles={openFiles} />);
 
-    expect(screen.getByText('当前没有进行中的工作')).toBeInTheDocument();
+    expect(screen.getByText('暂无进行中的任务')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '浏览项目文件' }));
+    expect(openFiles).toHaveBeenCalledOnce();
     expect(screen.getByRole('button', { name: '刷新' })).toBeEnabled();
+  });
+
+  it('returns to the last completed project reply without copying its body or presenting a lookup as a delivery', () => {
+    useWorkspaceActivityStore.setState({
+      projection: { workspaceId: 'workspace-1', cursor: 0, work: [], pendingDecisions: [], attention: null },
+    });
+    const reply: Message = {
+      id: 'plan', role: 'assistant', sessionId: 'internal-1', createdAt: 1, content: 'PRIVATE_BODY',
+      taskRun: { id: 'plan', goal: '核对排期', status: 'completed', plan: [], confirmationState: 'none',
+        resumable: false, stepCount: 0, completedStepCount: 0 },
+    };
+    useMessagesStore.setState({ messages: [reply] });
+    const openReply = vi.fn();
+    render(<WorkspaceActivityCapsule mode="panel" onReturnToResultReview={openReply} />);
+    expect(screen.getByText('上次任务')).toBeVisible();
+    expect(screen.getByText('核对排期')).toBeVisible();
+    expect(screen.queryByText(/PRIVATE_BODY|最近成果/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '回看回复' }));
+    expect(openReply).toHaveBeenCalledWith('plan');
+  });
+
+  it('follows the current Main turn through approval and failure without publishing live state in the composer', () => {
+    useWorkspaceActivityStore.setState({
+      projection: { workspaceId: 'workspace-1', cursor: 0, work: [], pendingDecisions: [], attention: null },
+    });
+    const turn: Message = { id: 'live', sessionId: 'internal-1', role: 'assistant', content: '', createdAt: 1 };
+    const liveTurn = { messageId: turn.id, sessionId: turn.sessionId, pending: false, label: '正在运行项目命令' };
+    useMessagesStore.setState({ messages: [turn], liveTurn });
+    const openReply = vi.fn();
+    const view = render(<WorkspaceActivityCapsule />);
+    expect(view.container).toBeEmptyDOMElement();
+    view.rerender(<WorkspaceActivityCapsule mode="panel" onReturnToResultReview={openReply} />);
+    expect(screen.getByText('正在运行项目命令')).toBeVisible();
+    expect(screen.queryByText('暂无进行中的任务')).not.toBeInTheDocument();
+
+    const taskRun = { id: 'saved', status: 'awaiting_confirmation', goal: '准备报告',
+      plan: [], confirmationState: 'pending', resumable: true, stepCount: 1, completedStepCount: 0 };
+    const saved: Message = { ...turn, id: taskRun.id, taskRun,
+      toolResults: [{ callId: 'cmd', toolName: 'run_project_command', output: 'PRIVATE', success: false,
+        confirmationRequired: true, confirmationStatus: 'pending' }] };
+    act(() => useMessagesStore.setState({ messages: [saved] }));
+    expect(screen.queryByText('正在运行项目命令')).not.toBeInTheDocument();
+    expect(screen.getByText('待确认 · 运行项目命令')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: '回对话确认' }));
+    expect(openReply).toHaveBeenCalledWith(saved.id);
+    act(() => useMessagesStore.setState({ messages: [{ ...saved, toolResults: [],
+      taskRun: { ...taskRun, status: 'failed', confirmationState: 'approved' } }] }));
+    expect(screen.getByText('任务失败')).toBeVisible();
+    expect(screen.queryByText(/PRIVATE|回对话确认/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '查看原回复' }));
+    expect(openReply).toHaveBeenLastCalledWith(saved.id);
+
+    act(() => useWorkspacesStore.setState(state => ({
+      workspaces: [{ ...state.workspaces[0], activeSessionId: 'internal-2' }],
+    })));
+    expect(screen.queryByText(/准备报告|任务失败|正在运行项目命令/)).not.toBeInTheDocument();
   });
 
   it('shows a scoped unresolved result from a durable task receipt without changing aggregate attention', () => {
@@ -367,17 +428,27 @@ describe('WorkspaceActivityCapsule', () => {
       turn('first', undefined, 'continue_suggested', [readSource, readRules, writeJson], [receipt(readSource), receipt(readRules), receipt(writeJson, 'approved'), receipt(writeJson, 'pending')]),
       turn('second', 'first', 'continue_suggested', [writeReport], [receipt(writeReport, 'approved')]),
       turn('final', 'second', 'completed', [readReport, readJson], [receipt(readReport), receipt(readJson)]),
+      turn('lookup', undefined, 'completed', [readSource], [receipt(readSource)]),
       { ...turn('other-project', undefined, 'completed', [unrelated], [receipt(unrelated)]), sessionId: 'another-session' },
     ] });
     render(<WorkspaceActivityCapsule mode="panel" />);
     const user = userEvent.setup();
-    const summary = screen.getByRole('region', { name: '最近完成的文件任务' });
+    const summary = screen.getByRole('region', { name: '最近成果' });
     expect(within(summary).getByText('核算订单')).toBeVisible();
-    expect(within(summary).getByText('6 个文件步骤')).toBeVisible();
+    const files = within(summary).getByRole('list', { name: '最近交付文件' });
+    expect(within(files).getAllByRole('button')).toHaveLength(2);
+    const report = within(files).getByRole('button', { name: '在工作台中定位 summary.md' });
+    expect(report).toHaveAccessibleDescription('已写入并读回');
+    const locate = vi.fn();
+    window.addEventListener('angelbot:locate-file', locate, { once: true });
+    await user.click(report);
+    expect(locate).toHaveBeenCalledWith(expect.objectContaining({ detail: { path: 'summary.md' } }));
+    expect(screen.queryByText(/orders.csv|rules.md/)).not.toBeInTheDocument();
     expect(screen.queryByRole('list', { name: '已记录的文件步骤' })).not.toBeInTheDocument();
     const trigger = within(summary).getByRole('button', { name: '查看步骤' });
     await user.click(trigger);
     const dialog = screen.getByRole('dialog', { name: '文件步骤' });
+    expect(within(dialog).getByText('6 个文件步骤')).toBeVisible();
     const rows = within(dialog).getAllByRole('listitem');
     expect(rows).toHaveLength(6);
     for (const [index, label] of ['读取 orders.csv', '读取 rules.md', '写入 summary.json', '写入 summary.md', '读回 summary.md', '读回 summary.json'].entries()) {
@@ -386,10 +457,37 @@ describe('WorkspaceActivityCapsule', () => {
     expect(rows[2]).toHaveTextContent('批准后完成');
     expect(rows[3]).toHaveTextContent('批准后完成');
     expect(screen.queryByText(/PRIVATE_|another-project/)).not.toBeInTheDocument();
-    expect(screen.queryByText('当前没有进行中的工作')).not.toBeInTheDocument();
+    expect(screen.queryByText('暂无进行中的任务')).not.toBeInTheDocument();
     await user.click(within(dialog).getByRole('button', { name: '关闭' }));
     expect(screen.queryByRole('dialog', { name: '文件步骤' })).not.toBeInTheDocument();
     expect(trigger).toHaveFocus();
+    act(() => useWorkspacesStore.setState(state => ({
+      workspaces: [{ ...state.workspaces[0], activeSessionId: 'another-session' }],
+    })));
+    expect(screen.queryByText('summary.md')).not.toBeInTheDocument();
+    expect(screen.getByText('another-project.md')).toBeVisible();
+  });
+
+  it('shows a command report only with a read-back and a matching reply link', () => {
+    const report: Message = {
+      id: 'reply', role: 'assistant', sessionId: 'internal-1', createdAt: 1,
+      content: '请查看[报告](angelbot-file:docs%2Fweekly.md)。',
+      taskRun: { id: 'reply', goal: '整理周报', status: 'completed', plan: [], confirmationState: 'approved',
+        resumable: false, stepCount: 2, completedStepCount: 2 },
+      toolCalls: [
+        { id: 'run', name: 'run_project_command', arguments: '{}' },
+        { id: 'read', name: 'read_file', arguments: '{"path":"docs/weekly.md"}' },
+      ],
+      toolResults: [
+        { callId: 'run', toolName: 'run_project_command', success: true, output: '{"code":"COMMAND_EXITED","exit_code":0}' },
+        { callId: 'read', toolName: 'read_file', success: true, output: 'PRIVATE' },
+      ],
+    };
+    useMessagesStore.setState({ messages: [report] });
+    render(<WorkspaceActivityCapsule mode="panel" />);
+    expect(screen.getByRole('button', { name: '在工作台中定位 docs/weekly.md' })).toHaveAccessibleDescription('已读回');
+    act(() => useMessagesStore.setState({ messages: [{ ...report, content: '完成。' }] }));
+    expect(screen.queryByRole('region', { name: '最近成果' })).not.toBeInTheDocument();
   });
 
   it('keeps known work visible during a background refresh and labels stale results on failure', () => {
@@ -400,9 +498,10 @@ describe('WorkspaceActivityCapsule', () => {
     act(() => { useWorkspaceActivityStore.setState({ isLoading: false, error: '临时不可用' }); });
     view.rerender(<WorkspaceActivityCapsule mode="panel" />);
     expect(screen.getByText('检查委派运行时')).toBeInTheDocument();
-    expect(screen.getByRole('alert')).toHaveTextContent('上次记录，不代表任务仍在执行');
+    expect(screen.getByRole('alert')).toHaveTextContent('仅显示上次记录');
     view.rerender(<WorkspaceActivityCapsule />);
-    expect(screen.getByText(/上次记录：AngelBot/)).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent('以下为上次记录');
+    expect(screen.getByText('检查委派运行时')).toBeVisible();
   });
 
   it('keeps historical Main work in the workbench rather than a permanent composer card', () => {
@@ -443,8 +542,11 @@ describe('WorkspaceActivityCapsule', () => {
           openCount: 1, message: '旧记录', retryReminderIds: ['attn_previous'],
         } },
       });
-      render(<WorkspaceActivityCapsule mode="panel" />);
+      const onReturnToConversation = vi.fn();
+      render(<WorkspaceActivityCapsule mode="panel" onReturnToConversation={onReturnToConversation} />);
       expect(screen.getByRole('heading', { name: '执行失败提醒（1）' })).toBeVisible();
+      fireEvent.click(screen.getByRole('button', { name: '回对话看记录' }));
+      expect(onReturnToConversation).toHaveBeenCalledOnce();
       fireEvent.click(screen.getByRole('button', { name: '不再提醒' }));
       expect(dismiss).toHaveBeenCalledWith('workspace-1', 'internal-1', ['attn_previous']);
       await waitFor(() => expect(refresh).toHaveBeenCalledWith('workspace-1'));

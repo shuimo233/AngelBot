@@ -1,25 +1,25 @@
-/* Angel UI: a quiet work surface, warm accents and legible Windows typography.
+/* Angel UI: a quiet work surface, restrained functional accents and legible Windows typography.
    This is the sole owner of light/dark design tokens. Legacy names below are
    aliases, so existing application modules share the same visual foundation. */
 :root {
   color-scheme: light;
-  --ui-canvas: #f7f6f2;
-  --ui-surface: #fffdf9;
+  --ui-canvas: #f7f7f6;
+  --ui-surface: #fdfdfc;
   --ui-elevated: #ffffff;
-  --ui-subtle: #efede6;
-  --ui-hover: #e9e6dd;
-  --ui-border: #dedad1;
-  --ui-border-strong: #938c80;
-  --ui-text: #262722;
-  --ui-text-secondary: #53564d;
-  --ui-muted: #6d7066;
-  --ui-accent: #f0bc58;
-  --ui-accent-hover: #e6ac38;
-  --ui-accent-ink: #3f2c0d;
-  --ui-accent-text: #8a530d;
-  --ui-accent-text-hover: #683b06;
-  --ui-accent-soft: #fbedcf;
-  --ui-focus: #a66312;
+  --ui-subtle: #eef0f2;
+  --ui-hover: #e3e7eb;
+  --ui-border: #d1d5da;
+  --ui-border-strong: #808994;
+  --ui-text: #303944;
+  --ui-text-secondary: #505d6b;
+  --ui-muted: #606d7a;
+  --ui-accent: #526b88;
+  --ui-accent-hover: #435a75;
+  --ui-accent-ink: #ffffff;
+  --ui-accent-text: #465f7d;
+  --ui-accent-text-hover: #354b64;
+  --ui-accent-soft: #e2e8ef;
+  --ui-focus: #526b88;
   --ui-danger: #b34734;
   --ui-danger-soft: #faede7;
   --ui-success: #367258;
@@ -28,19 +28,37 @@
   --ui-warning-soft: #fcf4df;
   --ui-info: #496a82;
   --ui-info-soft: #edf2f5;
-  --ui-code-bg: #f1efea;
+  --ui-code-bg: #eff0f1;
+  --ui-code-keyword: #634887;
+  --ui-code-string: #326147;
+  --ui-code-function: #305a82;
+  --ui-code-number: #875125;
   --ui-overlay: rgba(27, 29, 25, .38);
   --ui-shadow-panel: 0 4px 20px rgba(32, 32, 25, .07);
   --ui-shadow-dialog: 0 20px 64px rgba(32, 32, 25, .18), 0 2px 8px rgba(32, 32, 25, .06);
   --ui-shadow-color: rgba(32, 32, 25, .1);
 
+  --ui-edge-light: rgb(255 255 255 / 40%);
+  --ui-edge-shadow: rgb(29 43 60 / 20%);
+  --ui-key-face: #fbf9f6;
+  --ui-key-base: #b4b1b6;
+  --ui-key-outline: rgb(91 101 124 / 36%);
+  --ui-key-highlight: #ffffff;
+  --ui-key-track: #e9ebef;
+  --ui-key-knob: #fdfbf9;
+  --ui-key-sink: #222536;
+  --ui-navigation-plane: #eef0f3;
+  --ui-navigation-line: #d3d8de;
+  --ui-size-page-heading: 28px;
+
   --ui-font-sans: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  --ui-font-editorial: Georgia, "Songti SC", SimSun, "Noto Serif CJK SC", serif;
   --ui-font-mono: "Cascadia Code", "Consolas", "Microsoft YaHei UI", monospace;
   --ui-size-caption: 12px;
   --ui-size-sm: 13px;
   --ui-size-base: 14px;
   --ui-size-reading: 16px;
-  --ui-chat-font-size: var(--ui-size-base);
+  --ui-chat-font-size: 15px;
   --ui-chat-font-family: var(--ui-font-sans);
   --ui-size-title: 20px;
   --ui-size-display: 32px;
@@ -64,9 +82,74 @@
   --ui-duration-fast: 100ms;
   --ui-duration-base: 160ms;
   --ui-duration-enter: 220ms;
+  --ui-key-depth: 3px;
+  --ui-key-press: 78ms;
+  --ui-key-release: 185ms;
+  --ui-key-spring: cubic-bezier(.21, .84, .36, 1.04);
+  --ui-key-inset-ease: cubic-bezier(.4, 0, .65, 1);
   --ui-layer-dialog: 2400;
   --ui-ease: cubic-bezier(.2, 0, 0, 1);
 
+  --ui-brand-gold: #c3a46c;
+
+}
+
+.dark {
+  color-scheme: dark;
+  --ui-canvas: #202329;
+  --ui-surface: #282c32;
+  --ui-elevated: #30353d;
+  --ui-subtle: #2c3037;
+  --ui-hover: #363c43;
+  --ui-border: #49515a;
+  --ui-border-strong: #838d99;
+  --ui-text: #e0e4e9;
+  --ui-text-secondary: #bbc4ce;
+  --ui-muted: #a5afbb;
+  --ui-accent: #a3b9d1;
+  --ui-accent-hover: #bfd1e4;
+  --ui-accent-ink: #19242e;
+  --ui-accent-text: #abc2db;
+  --ui-accent-text-hover: #ccdbec;
+  --ui-accent-soft: #333f4c;
+  --ui-focus: #a3b9d1;
+  --ui-danger: #e49989;
+  --ui-danger-soft: #3b2a27;
+  --ui-success: #9cc5ab;
+  --ui-success-soft: #263a30;
+  --ui-warning: #e7c17f;
+  --ui-warning-soft: #393224;
+  --ui-info: #a2bbc9;
+  --ui-info-soft: #27343e;
+  --ui-code-bg: #272b31;
+  --ui-code-keyword: #c4b0eb;
+  --ui-code-string: #a2d8b5;
+  --ui-code-function: #a4c9ee;
+  --ui-code-number: #e6b986;
+  --ui-overlay: rgba(8, 10, 12, .58);
+  --ui-shadow-panel: 0 4px 20px rgba(0, 0, 0, .18);
+  --ui-shadow-dialog: 0 20px 64px rgba(0, 0, 0, .35), 0 2px 8px rgba(0, 0, 0, .18);
+  --ui-shadow-color: rgba(0, 0, 0, .28);
+
+  --ui-edge-light: rgb(255 255 255 / 12%);
+  --ui-edge-shadow: rgb(0 0 0 / 38%);
+  --ui-key-face: #3e4353;
+  --ui-key-base: #171b26;
+  --ui-key-outline: rgb(169 178 200 / 36%);
+  --ui-key-highlight: rgb(255 255 255 / 15%);
+  --ui-key-track: #1d212b;
+  --ui-navigation-plane: #272b32;
+  --ui-navigation-line: #434a53;
+}
+
+:root, .dark {
+  --ui-key-well: inset 0 1px 3px var(--ui-edge-shadow);
+  --ui-key-selected: color-mix(in srgb, var(--ui-accent) 23%, var(--ui-key-face));
+  --ui-key-selected-edge: color-mix(in srgb, var(--ui-accent) 38%, var(--ui-key-base));
+  --ui-key-primary-edge: color-mix(in srgb, var(--ui-accent) 55%, var(--ui-key-sink));
+  --ui-shadow-control: inset 0 1px var(--ui-edge-light), 0 1px var(--ui-edge-shadow);
+  --ui-shadow-primary: inset 0 1px var(--ui-edge-light), 0 2px var(--ui-edge-shadow);
+  --ui-shadow-inset: inset 0 1px 2px var(--ui-edge-shadow);
   /* Compatibility names are intentionally not redefined in component CSS. */
   --color-bg: var(--ui-canvas);
   --color-surface: var(--ui-surface);
@@ -101,7 +184,7 @@
   --color-overlay: var(--ui-overlay);
   --color-warm-highlight: var(--ui-accent);
   --color-warm-highlight-subtle: var(--ui-accent-soft);
-  --color-cool-accent: var(--ui-info);
+  --color-cool-accent: var(--ui-accent-text);
   --shadow-soft: var(--ui-shadow-color);
   --shadow: var(--ui-shadow-color);
   --shadow-strong: var(--ui-shadow-color);
@@ -120,38 +203,14 @@
   --conversation-content-width: 760px;
   --conversation-gutter: clamp(20px, 3vw, 40px);
   --bg-opacity: .15;
-}
-
-.dark {
-  color-scheme: dark;
-  --ui-canvas: #1d1f21;
-  --ui-surface: #26282b;
-  --ui-elevated: #2e3033;
-  --ui-subtle: #242629;
-  --ui-hover: #343638;
-  --ui-border: #424540;
-  --ui-border-strong: #83877d;
-  --ui-text: #e8e6df;
-  --ui-text-secondary: #c6c8be;
-  --ui-muted: #a8ada4;
-  --ui-accent: #e9b44b;
-  --ui-accent-hover: #f4c56b;
-  --ui-accent-ink: #302208;
-  --ui-accent-text: #f0bc58;
-  --ui-accent-text-hover: #f7d58a;
-  --ui-accent-soft: #3c3323;
-  --ui-focus: #e9b44b;
-  --ui-danger: #e49989;
-  --ui-danger-soft: #3b2a27;
-  --ui-success: #9cc5ab;
-  --ui-success-soft: #263a30;
-  --ui-warning: #e7c17f;
-  --ui-warning-soft: #393224;
-  --ui-info: #a2bbc9;
-  --ui-info-soft: #27343e;
-  --ui-code-bg: #202225;
-  --ui-overlay: rgba(8, 10, 12, .58);
-  --ui-shadow-panel: 0 4px 20px rgba(0, 0, 0, .18);
-  --ui-shadow-dialog: 0 20px 64px rgba(0, 0, 0, .35), 0 2px 8px rgba(0, 0, 0, .18);
-  --ui-shadow-color: rgba(0, 0, 0, .28);
+  --ui-morning-ink: var(--ui-text);
+  --ui-morning-secondary: var(--ui-text-secondary);
+  --ui-morning-action: var(--ui-accent);
+  --ui-morning-action-hover: var(--ui-accent-hover);
+  --ui-morning-action-ink: var(--ui-accent-ink);
+  --ui-morning-focus: var(--ui-focus);
+  --ui-morning-selected: var(--ui-accent-soft);
+  --ui-morning-ornament: var(--ui-brand-gold);
+  --ui-morning-marker: var(--ui-accent-text);
+  --ui-morning-selection-paper: var(--ui-accent-soft);
 }

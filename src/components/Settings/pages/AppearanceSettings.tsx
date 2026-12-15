@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { SettingsRow, SettingsSection } from '../components/SettingsSection';
+import { SliderField } from '../components/SliderField';
 import { ToggleField } from '../components/ToggleField';
 import { useThemeStore } from '$stores/theme';
 import { CHAT_TYPOGRAPHY, useAppearanceStore } from '$stores/appearance';
@@ -104,8 +105,8 @@ export function AppearanceSettings() {
           <div className="slider-field">
             <label htmlFor="chat-font-size">对话文字大小</label>
             <div className="slider-row">
-              <input id="chat-font-size" type="range" min={CHAT_TYPOGRAPHY.minSize} max={CHAT_TYPOGRAPHY.maxSize} value={fontSize}
-                onChange={(event) => update({ chatFontSize: Number(event.target.value) })} />
+              <SliderField id="chat-font-size" min={CHAT_TYPOGRAPHY.minSize} max={CHAT_TYPOGRAPHY.maxSize} value={fontSize}
+                aria-valuetext={`${fontSize}px`} onChange={chatFontSize => update({ chatFontSize })} />
               <output className="slider-value" htmlFor="chat-font-size">{fontSize}px</output>
             </div>
           </div>
@@ -129,8 +130,8 @@ export function AppearanceSettings() {
             <div className="slider-field">
               <label htmlFor="bg-opacity">背景不透明度</label>
               <div className="slider-row">
-                <input id="bg-opacity" type="range" min="0" max="100" value={bgOpacity}
-                  onChange={(event) => update({ bgOpacity: Number(event.target.value) })} />
+                <SliderField id="bg-opacity" min={0} max={100} value={bgOpacity}
+                  aria-valuetext={`${bgOpacity}%`} onChange={bgOpacity => update({ bgOpacity })} />
                 <output className="slider-value" htmlFor="bg-opacity">{bgOpacity}%</output>
               </div>
             </div>

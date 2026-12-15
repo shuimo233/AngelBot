@@ -1663,6 +1663,11 @@ async fn authorization_preserves_actionable_failures_without_exposing_credential
         assert_eq!(error.kind, kind);
         assert!(error.diagnostic.contains("未发送"));
         assert!(!error.diagnostic.contains("secret-token"));
+        if kind == LlmFailureKind::Authentication {
+            assert!(error.diagnostic.contains("ChatGPT 套餐"));
+            assert!(error.diagnostic.contains("模型与 API"));
+            assert!(!error.diagnostic.contains("API Key"));
+        }
     }
 }
 

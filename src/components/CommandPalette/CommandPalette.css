@@ -92,13 +92,26 @@
   cursor: pointer;
 }
 
-.command-item:hover,
 .command-item.selected {
   background: var(--color-warm-highlight-subtle);
   border-color: color-mix(in srgb, var(--color-warm-highlight) 42%, var(--color-border-muted));
 }
 
-.command-item:disabled { cursor: wait; opacity: .68; }
+.command-item[aria-disabled="true"] { cursor: wait; opacity: .68; }
+
+.command-palette-group[data-category="settings"] .command-item {
+  display: flex;
+  align-items: center;
+  gap: var(--ui-space-2);
+  min-height: 36px;
+}
+
+.command-item-icon {
+  display: flex;
+  color: var(--color-muted);
+}
+
+.command-item.selected .command-item-icon { color: var(--color-accent); }
 
 .command-item-label {
   overflow: hidden;

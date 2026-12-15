@@ -4,9 +4,11 @@
  */
 "use client";
 
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useLayoutEffect } from 'react';
 import type { Message } from '$types';
 import { saveMessageReply } from '$lib/commands/message';
+import { Button, IconButton } from '../ui';
+import './MessageActions.css';
 
 export interface MessageActionsProps {
   message: Message;
@@ -56,33 +58,6 @@ const SaveIcon = () => (
   </svg>
 );
 
-// ── ActionButton ────────────────────────────────────────────────────────────────
-
-interface ActionButtonProps {
-  onClick: () => void;
-  disabled?: boolean;
-  title: string;
-  children: React.ReactNode;
-  variant?: 'default' | 'danger';
-  active?: boolean;
-  activeLabel?: string;
-}
-
-function ActionButton({ onClick, disabled, title, children, variant = 'default', active, activeLabel }: ActionButtonProps) {
-  return (
-    <button
-      type="button"
-      disabled={disabled}
-      title={title}
-      onClick={onClick}
-      className={`action-btn ${variant}`}
-      data-active={active || undefined}
-    >
-      {activeLabel && active ? <><CheckIcon /><span>{activeLabel}</span></> : children}
-    </button>
-  );
-}
-
 // ── InlineEdit ─────────────────────────────────────────────────────────────────
 
 interface InlineEditProps {
@@ -94,7 +69,6 @@ interface InlineEditProps {
 
 function InlineEdit({ initialContent, onConfirm, onCancel, disabled }: InlineEditProps) {
   const [value, setValue] = useState(initialContent);
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const handleConfirm = () => {
     const trimmed = value.trim();
@@ -105,33 +79,27 @@ function InlineEdit({ initialContent, onConfirm, onCancel, disabled }: InlineEdi
   return (
     <div className="message-inline-editor" aria-label="编辑消息">
       <textarea
-        ref={textareaRef}
         className="message-inline-editor-input"
         value={value}
         disabled={disabled}
         onChange={(e) => setValue(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); handleConfirm(); }
-          if (e.key === 'Escape') { onCancel(); }
+        onKeyDown={event => {
+          if (event.nativeEvent.isComposing) return;
+          if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); handleConfirm(); }
+          if (event.key === 'Escape') { event.preventDefault(); onCancel(); }
         }}
         autoFocus
         rows={3}
         aria-label="编辑后的消息内容"
       />
       <div className="message-inline-editor-footer">
-        <span className="message-inline-editor-hint">{disabled ? '当前操作处理中，暂不能重新发送' : 'Ctrl / ⌘ + Enter 重新发送'}</span>
+        {disabled && <span className="message-inline-editor-hint" role="status">当前操作处理中，暂不能重新发送</span>}
         <div className="message-inline-editor-actions">
-          <button type="button" className="message-inline-editor-cancel" onClick={onCancel}>
-            取消
-          </button>
-          <button
-            type="button"
-            className="message-inline-editor-submit"
-            onClick={handleConfirm}
-            disabled={disabled || !value.trim()}
-          >
+          <Button size="small" variant="ghost" onClick={onCancel}>取消</Button>
+          <Button size="small" variant="primary" onClick={handleConfirm}
+            aria-keyshortcuts="Control+Enter Meta+Enter" disabled={disabled || !value.trim()}>
             重新发送
-          </button>
+          </Button>
         </div>
       </div>
     </div>
@@ -141,6 +109,8 @@ function InlineEdit({ initialContent, onConfirm, onCancel, disabled }: InlineEdi
 // ── Main Component ─────────────────────────────────────────────────────────────
 
 export function MessageActions({ message, onEdit, onDelete, onCopy, disabled, isStreaming, recoveredEditContent }: MessageActionsProps) {
+  const editTrigger = useRef<HTMLButtonElement>(null);
+  const restoreEditFocus = useRef(false);
   const [editing, setEditing] = useState<{ source: Message; content: string } | null>(null);
   const [copyState, setCopyState] = useState<{
     source: Message; status: 'pending' | 'copied' | 'error';
@@ -164,6 +134,13 @@ export function MessageActions({ message, onEdit, onDelete, onCopy, disabled, is
   }, [message.id, message.sessionId, message.content, recoveredEditContent]);
   const isCurrent = (source?: Message | null) => source?.id === message.id
     && source.sessionId === message.sessionId && source.content === message.content;
+  const isEditing = isCurrent(editing?.source);
+  useLayoutEffect(() => {
+    if (isEditing || !restoreEditFocus.current) return;
+    restoreEditFocus.current = false;
+    editTrigger.current?.focus({ preventScroll: true });
+  }, [isEditing]);
+
   const activeExport = isCurrent(exportState?.source) ? exportState : null;
   const activeCopy = isCurrent(copyState?.source) ? copyState : null;
   const copied = activeCopy?.status === 'copied';
@@ -214,12 +191,12 @@ export function MessageActions({ message, onEdit, onDelete, onCopy, disabled, is
     setEditing(null);
   };
 
-  if (editing && isCurrent(editing.source)) {
+  if (editing && isEditing) {
     return (
       <InlineEdit
         initialContent={editing.content}
         onConfirm={handleEditConfirm}
-        onCancel={() => setEditing(null)}
+        onCancel={() => { restoreEditFocus.current = true; setEditing(null); }}
         disabled={disabled}
       />
     );
@@ -236,30 +213,35 @@ export function MessageActions({ message, onEdit, onDelete, onCopy, disabled, is
     <div className="message-actions">
       {isUser && (
         <>
-          <ActionButton onClick={() => setEditing({ source: message, content: message.content })} disabled={disabled} title={disabled ? '请先等待当前操作结束后编辑消息' : '编辑消息'}>
+          <IconButton ref={editTrigger} tooltip size="small" label="编辑" className="action-btn"
+            onClick={() => setEditing({ source: message, content: message.content })} disabled={disabled}
+            title={disabled ? '请先等待当前操作结束后编辑消息' : '编辑消息'}>
             <EditIcon />
-            <span>编辑</span>
-          </ActionButton>
-          <ActionButton onClick={() => onDelete?.(message.id)} disabled={disabled} title={disabled ? '请先等待当前操作结束后删除消息' : '删除消息'} variant="danger">
+          </IconButton>
+          <IconButton tooltip size="small" label="删除" className="action-btn message-action-delete"
+            onClick={() => onDelete?.(message.id)} disabled={disabled}
+            title={disabled ? '请先等待当前操作结束后删除消息' : '删除消息'}>
             <TrashIcon />
-            <span>删除</span>
-          </ActionButton>
+          </IconButton>
         </>
       )}
       {isAssistant && (
         <>
-          <ActionButton onClick={() => { void handleCopy(); }} disabled={disabled || activeCopy?.status === 'pending' || !message.content.trim()} title="复制回复" active={copied} activeLabel="已复制">
+          <IconButton tooltip size="small" className="action-btn"
+            label={copied ? '已复制' : activeCopy?.status === 'pending' ? '正在复制…' : '复制'}
+            title={activeCopy?.status === 'pending' || copied ? undefined : '复制回复'}
+            busy={activeCopy?.status === 'pending'} disabled={disabled} onClick={() => void handleCopy()}>
             {copied ? <CheckIcon /> : <CopyIcon />}
-            <span>{activeCopy?.status === 'pending' ? '正在复制…' : '复制'}</span>
-          </ActionButton>
+          </IconButton>
           {activeCopy?.status === 'error' && <span role="alert"
             style={{ fontSize: 12, overflowWrap: 'anywhere', color: 'var(--color-danger)' }}>
             无法复制到剪贴板，请手动选择正文复制；原回复未改变。
           </span>}
-          {!isStreaming && message.content.trim() && <ActionButton onClick={() => { void handleSave(); }}
-            disabled={disabled || activeExport?.pending} title="保存为 Markdown 或文本新文件，不覆盖已有文件">
-            <SaveIcon /><span>{activeExport?.pending ? '正在保存…' : '保存回复…'}</span>
-          </ActionButton>}
+          <IconButton tooltip size="small" className="action-btn" label={activeExport?.pending ? '正在保存…' : '保存回复…'}
+            title={activeExport?.pending ? undefined : '将回复另存为 Markdown 或文本文件'}
+            onClick={() => void handleSave()} busy={activeExport?.pending} disabled={disabled}>
+            <SaveIcon />
+          </IconButton>
           {(activeExport?.notice || activeExport?.error) && <span role={activeExport.error ? 'alert' : 'status'}
             style={{ fontSize: 12, overflowWrap: 'anywhere', color: activeExport.error ? 'var(--color-danger)' : 'var(--color-muted)' }}>
             {activeExport.error ?? activeExport.notice}

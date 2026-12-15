@@ -74,6 +74,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Network
 
 [features]
 desktop-e2e = ["dep:tauri-plugin-wdio", "dep:tauri-plugin-wdio-webdriver"]
+desktop-trial = []
 production-updater = ["dep:tauri-plugin-updater"]
 
 [profile.dev]

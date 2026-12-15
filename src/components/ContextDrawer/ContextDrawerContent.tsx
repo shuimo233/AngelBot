@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
 import { getContextUsage, type ContextUsage } from '$lib/commands/session';
 import { PROVIDER_REGISTRY } from '$lib/providers';
-import { getToolDisplayName } from '$lib/tool-display';
-import { useMessagesStore } from '$stores/messages';
+import { getToolDisplayName, isMemoryDiagnosticTool } from '$lib/tool-display';
+import { useMessagesStore, type LiveToolStep } from '$stores/messages';
 import { useSessionsStore } from '$stores/sessions';
 import { useSettingsStore } from '$stores/settings';
-import type { Message, ToolResult } from '$types';
+import type { ToolResult } from '$types';
 import './ContextDrawerContent.css';
 
 interface ContextDrawerContentProps {
@@ -118,6 +118,7 @@ const TOOL_STATUS_LABELS: Record<ToolStatus, string> = {
   failed: '失败',
   running: '进行中',
 };
+const EMPTY_LIVE_STEPS: Record<string, LiveToolStep> = {};
 
 function resolveToolStatus(result: ToolResult | undefined, liveStatus: string | undefined): ToolStatus {
   if (result?.confirmationRequired && result.confirmationStatus === 'pending') return 'awaiting';
@@ -129,39 +130,42 @@ function resolveToolStatus(result: ToolResult | undefined, liveStatus: string | 
 
 export function ContextDrawerContent({ onClose }: ContextDrawerContentProps) {
   const messages = useMessagesStore((state) => state.messages);
-  const toolExecuting = useMessagesStore((state) => state.toolExecuting);
+  const liveMessageId = useMessagesStore((state) => state.liveMessageId);
+  const storeToolExecuting = useMessagesStore((state) => state.toolExecuting);
   const executingTool = useMessagesStore((state) => state.executingTool);
   const liveStatus = useMessagesStore((state) => state.liveStatus);
-  const liveToolSteps = useMessagesStore((state) => state.liveToolSteps);
+  const storeLiveToolSteps = useMessagesStore((state) => state.liveToolSteps);
   const activeSession = useSessionsStore((state) => state.activeSession);
   const apiConfig = useSettingsStore((state) => state.activeApiConfig);
 
-  const [usage, setUsage] = useState<ContextUsage | null>(null);
+  const [usageReport, setUsageReport] = useState<{ sessionId: string; usage: ContextUsage } | null>(null);
   const sessionId = activeSession?.id;
+  const usage = usageReport?.sessionId === sessionId ? usageReport?.usage : undefined;
+  const sessionMessages = useMemo(() => sessionId ? messages.filter((message) => message.sessionId === sessionId) : [],
+    [messages, sessionId]);
+  const ownsLiveRound = Boolean(liveMessageId && sessionMessages.some((message) => message.id === liveMessageId));
+  const liveToolSteps = ownsLiveRound ? storeLiveToolSteps : EMPTY_LIVE_STEPS;
+  const toolExecuting = ownsLiveRound && storeToolExecuting;
 
   useEffect(() => {
-    if (!sessionId) {
-      setUsage(null);
-      return;
-    }
+    if (!sessionId) return;
     let cancelled = false;
     getContextUsage(sessionId)
-      .then((result) => { if (!cancelled) setUsage(result); })
-      .catch(() => { if (!cancelled) setUsage(null); });
+      .then((result) => { if (!cancelled) setUsageReport({ sessionId, usage: result }); })
+      .catch(() => { if (!cancelled) setUsageReport(null); });
     return () => { cancelled = true; };
-  }, [sessionId, messages.length]);
+  }, [sessionId, sessionMessages.length]);
 
   /** “本轮”：最近一条 assistant 消息及其同轮工具调用 */
   const round = useMemo(() => {
-    const lastAssistant = [...messages].reverse().find((message) => message.role === 'assistant');
+    const lastAssistant = [...sessionMessages].reverse().find((message) => message.role === 'assistant');
     return {
-      message: lastAssistant as Message | undefined,
       toolCalls: lastAssistant?.toolCalls ?? [],
       toolResults: lastAssistant?.toolResults ?? [],
       taskRun: lastAssistant?.taskRun,
       taskFacts: lastAssistant?.taskFacts,
     };
-  }, [messages]);
+  }, [sessionMessages]);
 
   /** 本轮工具（消息内调用 + 仍在进行中的实时步骤），按状态汇总 */
   const toolEntries = useMemo(() => {
@@ -172,6 +176,7 @@ export function ContextDrawerContent({ onClose }: ContextDrawerContentProps) {
         id: call.id,
         name: call.name,
         status: resolveToolStatus(result, live?.status),
+        output: isMemoryDiagnosticTool(call.name) ? result?.error || result?.output : undefined,
       };
     });
     const known = new Set(entries.map((entry) => entry.id));
@@ -181,6 +186,7 @@ export function ContextDrawerContent({ onClose }: ContextDrawerContentProps) {
         id: step.callId,
         name: step.toolName,
         status: step.status === 'completed' ? 'done' : step.status === 'failed' ? 'failed' : 'running',
+        output: undefined,
       });
     }
     return entries;
@@ -323,6 +329,10 @@ export function ContextDrawerContent({ onClose }: ContextDrawerContentProps) {
                       {TOOL_STATUS_LABELS[entry.status]}
                     </span>
                   </div>
+                  {entry.output && <details>
+                    <summary>查看结果</summary>
+                    <pre className="drawer-diagnostic-output">{entry.output.slice(0, 8_000)}{entry.output.length > 8_000 ? '\n… 输出已截断' : ''}</pre>
+                  </details>}
                 </li>
               ))}
             </ul>

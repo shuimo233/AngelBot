@@ -1,3 +1,4 @@
+import { createPortal } from 'react-dom';
 import { useDialogFocus } from '$lib/useDialogFocus';
 import { ContextDrawerContent } from './ContextDrawerContent';
 import './ContextDrawer.css';
@@ -17,7 +18,7 @@ export function ContextDrawer({ isOpen, onClose }: ContextDrawerProps) {
 
   if (!isOpen) return null;
 
-  return (
+  return createPortal(
     <div className="context-drawer-layer" role="presentation">
       <button className="context-drawer-scrim" aria-label="关闭上下文面板" onClick={onClose} />
       <div
@@ -30,6 +31,6 @@ export function ContextDrawer({ isOpen, onClose }: ContextDrawerProps) {
       >
         <ContextDrawerContent onClose={onClose} />
       </div>
-    </div>
+    </div>, document.body,
   );
 }

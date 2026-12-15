@@ -140,6 +140,36 @@ pub(super) async fn send_model_request(
     result
 }
 
+pub(super) async fn send_checked_request(
+    request: RequestBuilder,
+    protocol: &str,
+) -> Result<Response, LlmFailure> {
+    let response = send_model_request(request)
+        .await
+        .map_err(|error| request_failure(error, protocol))?;
+    if response.status().is_success() {
+        Ok(response)
+    } else {
+        Err(api_response_failure(response, protocol).await)
+    }
+}
+
+pub(super) async fn read_model_json(
+    response: Response,
+    protocol: &str,
+) -> Result<Value, LlmFailure> {
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| response_read_failure(error, protocol))?;
+    let value =
+        serde_json::from_slice(&bytes).map_err(|_| format!("{protocol} 响应 JSON 格式无效。"))?;
+    match json_response_failure(&value, protocol) {
+        Some(failure) => Err(failure),
+        None => Ok(value),
+    }
+}
+
 pub(super) fn reconnectable_failure(error: &reqwest::Error) -> bool {
     // A request/stream timeout may follow delivery. Never infer safe replay from
     // an EOF/reset alone: reqwest must identify the connection-establishment phase.

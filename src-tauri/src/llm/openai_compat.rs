@@ -3,13 +3,15 @@
 //! Covers: OpenAI, DeepSeek, Ollama, Groq, xAI, OpenRouter, Azure, Mistral, Custom
 //! All share the same /chat/completions endpoint format.
 
+use super::provider_presets::{reasoning_model, ReasoningModel};
 use super::{
     transport, LlmFailure, LlmFailureKind, LlmProvider, LlmResponse, Message, OpenAiChatTools,
     ProviderUsage, StopReason, ThinkingEffort, ThinkingProtocol, ThinkingSettings, ToolCall,
     ToolSchema,
 };
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 pub(crate) fn openai_compatible_request_headers(
@@ -36,6 +38,31 @@ pub(crate) fn openai_compatible_request_headers(
     headers
 }
 
+#[derive(Default)]
+struct ToolContinuation {
+    reasoning: String,
+    signatures: BTreeMap<usize, String>,
+}
+
+impl ToolContinuation {
+    fn bytes(&self) -> usize {
+        self.reasoning.len() + self.signatures.values().map(String::len).sum::<usize>()
+    }
+
+    fn restore(&self, message: &Message, body: &mut Value) {
+        if !self.reasoning.is_empty() {
+            body["reasoning_content"] = Value::from(self.reasoning.as_str());
+            if !message.content.is_empty() {
+                body["content"] = Value::from(message.content.as_str());
+            }
+        }
+        for (index, signature) in &self.signatures {
+            body["tool_calls"][*index]["extra_content"] =
+                serde_json::json!({"google": {"thought_signature": signature}});
+        }
+    }
+}
+
 /// A generic provider for any OpenAI-compatible API endpoint
 pub struct OpenAiCompatibleProvider {
     client: Result<reqwest::Client, &'static str>,
@@ -49,6 +76,9 @@ pub struct OpenAiCompatibleProvider {
     /// Provider label for logging
     label: String,
     last_usage: Arc<Mutex<Option<ProviderUsage>>>,
+    // Private, bounded to this provider instance. No model reasoning in
+    // Message, debug output, UI deltas or persisted session transcripts.
+    tool_state: Mutex<VecDeque<([u8; 32], ToolContinuation)>>,
 }
 
 impl OpenAiCompatibleProvider {
@@ -71,6 +101,7 @@ impl OpenAiCompatibleProvider {
             service_tier: None,
             label,
             last_usage: Arc::new(Mutex::new(None)),
+            tool_state: Mutex::default(),
         }
     }
 
@@ -95,6 +126,15 @@ impl OpenAiCompatibleProvider {
             request = request.header(name, value);
         }
         request
+    }
+
+    fn reasoning_preset(&self) -> Option<ReasoningModel> {
+        reasoning_model(&self.label, &self.base_url, &self.model.lock().unwrap())
+    }
+
+    fn google_signatures(&self) -> bool {
+        self.label == "google"
+            && self.base_url.trim_end_matches('/') == super::get_default_base_url("google")
     }
 
     fn request_body(
@@ -153,6 +193,23 @@ impl OpenAiCompatibleProvider {
                 body["reasoning_effort"] = serde_json::json!(effort.as_str());
             }
         }
+        if let Some(preset) = reasoning_model(&self.label, &self.base_url, &model) {
+            // K3 and MiniMax have fixed sampling. Never send these extensions
+            // based on an unverified model name or a third-party endpoint.
+            body.as_object_mut().unwrap().remove("temperature");
+            if preset != ReasoningModel::KimiK3 {
+                body["reasoning_split"] = Value::Bool(true);
+            }
+            if let Some(settings) = thinking.filter(|settings| {
+                settings.protocol == ThinkingProtocol::OpenAiChatCompletions
+                    && preset
+                        .efforts()
+                        .is_some_and(|choices| choices.contains(&settings.effort))
+            }) {
+                body["reasoning_effort"] = Value::from(settings.effort.as_str());
+            }
+        }
+
         if let Some(t) = thinking {
             if t.protocol == ThinkingProtocol::DeepSeek && self.label == "deepseek" {
                 let enabled = t.effort != ThinkingEffort::None;
@@ -178,12 +235,29 @@ impl OpenAiCompatibleProvider {
         Ok(body)
     }
 
-    fn http_client(&self) -> Result<&reqwest::Client, &str> {
-        self.client.as_ref().map_err(|error| *error)
+    async fn send_completion(
+        &self,
+        messages: &[Message],
+        tools: Option<&[ToolSchema]>,
+        thinking: Option<&ThinkingSettings>,
+        stream: bool,
+    ) -> Result<reqwest::Response, LlmFailure> {
+        *self.last_usage.lock().unwrap() = None;
+        let body = self.request_body(messages, tools, thinking, stream)?;
+        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+        let request = self
+            .client
+            .as_ref()
+            .map_err(|error| *error)?
+            .post(url)
+            .header("Content-Type", "application/json; charset=utf-8")
+            .json(&body);
+        transport::send_checked_request(self.apply_request_headers(request), "Chat Completions")
+            .await
     }
 
-    /// Create from a ProviderConfig
-    pub fn from_config(
+    #[cfg(test)]
+    fn from_config(
         api_key: &str,
         model: &str,
         base_url: &str,
@@ -228,34 +302,30 @@ impl LlmProvider for OpenAiCompatibleProvider {
         tools: Option<&[ToolSchema]>,
         thinking: Option<&ThinkingSettings>,
     ) -> Result<LlmResponse, LlmFailure> {
-        *self.last_usage.lock().unwrap() = None;
-        let body = self.request_body(messages, tools, thinking, false)?;
-        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let client = self.http_client()?;
-
-        let req_builder = client
-            .post(&url)
-            .header("Content-Type", "application/json; charset=utf-8")
-            .json(&body);
-
-        let req_builder = self.apply_request_headers(req_builder);
-
-        let resp = transport::send_model_request(req_builder)
-            .await
-            .map_err(|error| transport::request_failure(error, "Chat Completions"))?;
-        if !resp.status().is_success() {
-            return Err(transport::api_response_failure(resp, "Chat Completions").await);
+        let response = self
+            .send_completion(messages, tools, thinking, false)
+            .await?;
+        let value = transport::read_model_json(response, "Chat Completions").await?;
+        let message = &value["choices"][0]["message"];
+        let mut state = ToolContinuation::default();
+        if self.reasoning_preset().is_some() {
+            state.reasoning = message["reasoning_content"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|error| transport::response_read_failure(error, "Chat Completions"))?;
-        let resp_json: Value = serde_json::from_slice(&bytes)
-            .map_err(|_| "Chat Completions response JSON is invalid")?;
-        if let Some(failure) = transport::json_response_failure(&resp_json, "Chat Completions") {
-            return Err(failure);
+        if self.google_signatures() {
+            if let Some(calls) = message["tool_calls"].as_array() {
+                for (i, call) in calls.iter().enumerate() {
+                    if let Some(s) = call["extra_content"]["google"]["thought_signature"].as_str() {
+                        state.signatures.insert(i, s.to_owned());
+                    }
+                }
+            }
         }
-        self.parse_response(resp_json).map_err(Into::into)
+        let result = self.parse_response(value)?;
+        self.remember_tool_state(messages, &result, state);
+        Ok(result)
     }
 
     async fn chat_stream(
@@ -277,22 +347,9 @@ impl LlmProvider for OpenAiCompatibleProvider {
         thinking: Option<&ThinkingSettings>,
         delta_sender: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     ) -> Result<LlmResponse, LlmFailure> {
-        *self.last_usage.lock().unwrap() = None;
-        let body = self.request_body(messages, tools, thinking, true)?;
-
-        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let client = self.http_client()?;
-        let request = client
-            .post(&url)
-            .header("Content-Type", "application/json; charset=utf-8")
-            .json(&body);
-        let request = self.apply_request_headers(request);
-        let mut response = transport::send_model_request(request)
-            .await
-            .map_err(|error| transport::request_failure(error, "Chat Completions"))?;
-        if !response.status().is_success() {
-            return Err(transport::api_response_failure(response, "Chat Completions").await);
-        }
+        let mut response = self
+            .send_completion(messages, tools, thinking, true)
+            .await?;
         let returned_json = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -321,6 +378,9 @@ impl LlmProvider for OpenAiCompatibleProvider {
         let mut buffer = Vec::new();
         let mut raw_content = String::new();
         let mut sent_visible = String::new();
+        let mut state = ToolContinuation::default();
+        let google_signatures = self.google_signatures();
+        let preserve_tool_reasoning = self.reasoning_preset().is_some();
         let mut tool_calls: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
         // Output arriving after a finish reason must receive its own terminal
         // choice; an earlier marker cannot authorize a later partial call.
@@ -388,6 +448,17 @@ impl LlmProvider for OpenAiCompatibleProvider {
                     continue;
                 };
 
+                if preserve_tool_reasoning {
+                    if let Some(part) = delta.get("reasoning_content").and_then(Value::as_str) {
+                        if state.reasoning.len() + part.len()
+                            > super::protocol::MAX_CONTINUATION_BYTES
+                        {
+                            return Err("Private tool continuation exceeded size limit".into());
+                        }
+                        state.reasoning.push_str(part);
+                    }
+                }
+
                 if let Some(content) = delta.get("content").and_then(Value::as_str) {
                     raw_content.push_str(content);
                     // Never expose provider reasoning blocks. Recompute the visible
@@ -410,6 +481,19 @@ impl LlmProvider for OpenAiCompatibleProvider {
                             .and_then(Value::as_u64)
                             .map(|value| value as usize)
                             .unwrap_or(position);
+                        if google_signatures {
+                            if let Some(s) =
+                                call["extra_content"]["google"]["thought_signature"].as_str()
+                            {
+                                if state.bytes() + s.len() > super::protocol::MAX_CONTINUATION_BYTES
+                                {
+                                    return Err(
+                                        "Private tool continuation exceeded size limit".into()
+                                    );
+                                }
+                                state.signatures.entry(index).or_default().push_str(s);
+                            }
+                        }
                         let entry = tool_calls.entry(index).or_default();
                         if let Some(id) = call.get("id").and_then(Value::as_str) {
                             entry.0 = id.to_string();
@@ -443,6 +527,17 @@ impl LlmProvider for OpenAiCompatibleProvider {
             });
         }
 
+        // Stream indexes need not start at zero. Remap signatures to the
+        // same dense positions as the normalized calls.
+        if !state.signatures.is_empty() {
+            state.signatures = tool_calls
+                .keys()
+                .enumerate()
+                .filter_map(|(position, index)| {
+                    state.signatures.remove(index).map(|sig| (position, sig))
+                })
+                .collect();
+        }
         let calls: Vec<Value> = tool_calls
             .into_values()
             .map(|(id, name, arguments)| {
@@ -470,6 +565,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
             obj.extend(field.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
         let response = self.parse_response(serde_json::json!({ "choices": [choice] }))?;
+        self.remember_tool_state(messages, &response, state);
         if !matches!(response, LlmResponse::ProtocolViolation { .. }) {
             *self.last_usage.lock().unwrap() = reported_usage;
         }
@@ -901,13 +997,69 @@ fn textual_tool_protocol_violation(content: &str) -> Option<&'static str> {
 }
 
 impl OpenAiCompatibleProvider {
+    // An ID alone is not a binding: different providers and histories can
+    // legitimately reuse it. Match the active request prefix and exact calls.
+    fn tool_binding(messages: &[Message], calls: &[ToolCall]) -> Option<[u8; 32]> {
+        let mut digest = Sha256::new();
+        serde_json::to_writer(&mut digest, &(messages, calls)).ok()?;
+        Some(digest.finalize().into())
+    }
+
+    fn remember_tool_state(
+        &self,
+        messages: &[Message],
+        result: &LlmResponse,
+        state: ToolContinuation,
+    ) {
+        use super::protocol::MAX_CONTINUATION_BYTES;
+        let size = state.bytes();
+        if size == 0 || size > MAX_CONTINUATION_BYTES {
+            return;
+        }
+        let LlmResponse::ToolCalls {
+            calls,
+            stop_reason: StopReason::ToolUse,
+            ..
+        } = result
+        else {
+            return;
+        };
+        if let Some(binding) = Self::tool_binding(messages, calls) {
+            let mut pending = self.tool_state.lock().unwrap();
+            while pending.len() >= 16
+                || pending
+                    .iter()
+                    .map(|(_, state)| state.bytes())
+                    .sum::<usize>()
+                    + size
+                    > MAX_CONTINUATION_BYTES
+            {
+                pending.pop_front();
+            }
+            pending.push_back((binding, state));
+        }
+    }
+
     /// Build messages for the API request, with validation to ensure
     /// DeepSeek (and other providers) receive properly formatted messages.
     fn build_messages(&self, messages: &[Message]) -> Vec<Value> {
         let mut result = Vec::with_capacity(messages.len());
 
+        let pending = self.tool_state.lock().unwrap();
         for (i, msg) in messages.iter().enumerate() {
-            let validated = self.validate_message_for_api(msg, i);
+            let mut validated = self.validate_message_for_api(msg, i);
+            if !pending.is_empty() && msg.role == "assistant" {
+                if let Some(binding) = msg
+                    .tool_calls
+                    .as_deref()
+                    .and_then(|calls| Self::tool_binding(&messages[..i], calls))
+                {
+                    if let Some((_, state)) = pending.iter().rev().find(|(key, _)| *key == binding)
+                    {
+                        state.restore(msg, &mut validated);
+                    }
+                }
+            }
             result.push(validated);
         }
 
@@ -1228,13 +1380,7 @@ impl OpenAiCompatibleProvider {
         let choice = resp["choices"]
             .as_array()
             .and_then(|arr| arr.first())
-            .ok_or_else(|| {
-                format!(
-                    "[{}] No choices in response: {}",
-                    self.label,
-                    serde_json::to_string(&resp).unwrap_or_default()
-                )
-            })?;
+            .ok_or_else(|| format!("[{}] No choices in response", self.label))?;
 
         // Issue #078: capture the finish_reason so every Text/ToolCalls
         // construction below can carry a StopReason. Default to EndTurn
@@ -1313,9 +1459,9 @@ impl OpenAiCompatibleProvider {
         }
 
         // No tool calls — try structured compatibility formats, then return text.
-        let mut xml_calls = parse_xml_tool_calls(&raw_content);
-        xml_calls.extend(parse_function_calls_xml_tool_calls(&raw_content));
-        xml_calls.extend(parse_named_xml_tool_calls(&raw_content));
+        let mut xml_calls = parse_xml_tool_calls(&content);
+        xml_calls.extend(parse_function_calls_xml_tool_calls(&content));
+        xml_calls.extend(parse_named_xml_tool_calls(&content));
         if !xml_calls.is_empty() {
             return Ok(LlmResponse::ToolCalls {
                 calls: xml_calls,
@@ -1370,12 +1516,14 @@ impl OpenAiCompatibleProvider {
 
     fn refresh_api_key(&self, api_key: &str) -> bool {
         let mut key = self.api_key.lock().unwrap();
+        self.tool_state.lock().unwrap().clear();
         *key = api_key.to_string();
         true
     }
 
     fn set_model(&self, model: &str) -> bool {
         let mut m = self.model.lock().unwrap();
+        self.tool_state.lock().unwrap().clear();
         *m = model.to_string();
         true
     }
@@ -1396,6 +1544,127 @@ mod tests {
             0.0,
             "test".to_string(),
         )
+    }
+
+    #[test]
+    fn provider_preset_efforts_match_the_wire_only_on_official_model_routes() {
+        use crate::llm::{
+            self,
+            ThinkingEffort::{High, Low, Max, Medium, XHigh},
+        };
+        for (provider, model, efforts) in [
+            ("moonshot", "kimi-k3.1-pro", vec![Low, High, Max]),
+            ("moonshot", "kimi-k3.1-pro-highspeed", vec![Low, High, Max]),
+            ("minimax", "MiniMax-M4", vec![Low, Medium, High, XHigh, Max]),
+            (
+                "minimax",
+                "MiniMax-M3.1-Flash",
+                vec![Low, Medium, High, XHigh, Max],
+            ),
+            ("minimax", "MiniMax-M3", vec![]),
+        ] {
+            let config = llm::ProviderConfig {
+                provider: provider.to_owned(),
+                model: model.to_owned(),
+                base_url: format!("{}/", llm::get_default_base_url(provider)),
+                ..llm::ProviderConfig::default()
+            };
+            let caps = llm::thinking_capability(&config);
+            assert_eq!(caps.options, efforts);
+            assert_eq!(caps.default_effort, efforts.last().copied());
+            assert_eq!(llm::context_window_tokens(&config), 1_000_000);
+            let effort = llm::resolve_thinking_settings(&config, Some("low")).unwrap();
+            let request = |base: &str| {
+                OpenAiCompatibleProvider::from_config("fixture", model, base, 4096, 0.7, provider)
+                    .request_body(&[], None, effort.as_ref(), false)
+                    .unwrap()
+            };
+            let body = request(&config.base_url);
+            assert_eq!(
+                body.get("reasoning_effort")
+                    .and_then(|value| value.as_str()),
+                effort.as_ref().map(|_| "low")
+            );
+            assert!(body.get("temperature").is_none());
+            assert_eq!(body.get("reasoning_split").is_some(), provider == "minimax");
+
+            let relay = llm::ProviderConfig {
+                base_url: "https://relay.invalid/v1".to_string(),
+                ..config
+            };
+            assert!(llm::thinking_capability(&relay).options.is_empty());
+            assert_eq!(
+                llm::context_window_tokens(&relay),
+                llm::FALLBACK_CONTEXT_WINDOW_TOKENS
+            );
+            let other = request(&relay.base_url);
+            assert_eq!(other["temperature"], 0.7);
+            assert!(other.get("reasoning_effort").is_none());
+            assert!(other.get("reasoning_split").is_none());
+        }
+    }
+
+    #[test]
+    fn provider_preset_tool_private_fields_do_not_cross_histories_or_credentials() {
+        use crate::llm::{Message, StopReason, ToolCall};
+        let model = provider();
+        let msg = |role: &str, content: &str| Message {
+            role: role.into(),
+            content: content.into(),
+            tool_calls: None,
+            tool_call_id: None,
+            tool_images: vec![],
+            protocol_state: None,
+        };
+        let call = ToolCall {
+            id: "same".into(),
+            name: "echo".into(),
+            arguments: json!({"value":"a"}),
+        };
+        let mut input = vec![msg("user", "task")];
+        let response = LlmResponse::ToolCalls {
+            calls: vec![call.clone()],
+            text: None,
+            stop_reason: StopReason::ToolUse,
+        };
+        model.remember_tool_state(
+            &input,
+            &response,
+            super::ToolContinuation {
+                reasoning: "private-text".to_string(),
+                signatures: [(0, "private-signature".to_owned())].into(),
+            },
+        );
+        input.push(Message {
+            tool_calls: Some(vec![call]),
+            ..msg("assistant", "")
+        });
+        input.push(Message {
+            tool_call_id: Some("same".into()),
+            ..msg("tool", "result")
+        });
+        let wire = model.build_messages(&input);
+        assert_eq!(wire[1]["reasoning_content"], "private-text");
+        assert_eq!(
+            wire[1]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            "private-signature"
+        );
+        assert!(!serde_json::to_string(&input).unwrap().contains("private-"));
+        assert!(!format!("{response:?}").contains("private-"));
+        let check_redacted = |model: &OpenAiCompatibleProvider, msgs: &[Message]| {
+            assert!(!serde_json::to_string(&model.build_messages(msgs))
+                .unwrap()
+                .contains("private-"));
+        };
+        check_redacted(&provider(), &input);
+        let mut altered = input.clone();
+        altered[0].content = "different".to_owned();
+        check_redacted(&model, &altered);
+        let mut altered = input.clone();
+        altered[1].tool_calls.as_mut().unwrap()[0].arguments = json!({"value":"b"});
+        check_redacted(&model, &altered);
+        model.refresh_api_key("new");
+        check_redacted(&model, &input);
     }
 
     #[test]

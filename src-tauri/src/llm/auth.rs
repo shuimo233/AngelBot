@@ -38,11 +38,13 @@ impl ModelCredentialSource for StaticCredentialSource {
 
 /// Only the closed recovery category crosses out of credential acquisition.
 /// Credential sources can include private details in their diagnostic text.
-pub(crate) fn credential_notice(failure: LlmFailure) -> LlmFailure {
+pub(crate) fn credential_notice(failure: LlmFailure, mode: super::ModelAuthMode) -> LlmFailure {
     let kind = failure
         .at_protocol_stage(LlmProtocolStage::LoadCredentials, None)
         .kind;
     let diagnostic = match kind {
+        super::LlmFailureKind::Authentication if mode == super::ModelAuthMode::ChatgptPlan =>
+            "ChatGPT 套餐授权不可用。请在「设置 → 模型与 API」重新登录，之后可继续任务。本次模型请求未发送。".to_string(),
         super::LlmFailureKind::Protocol {
             stage: LlmProtocolStage::LoadCredentials,
             ..

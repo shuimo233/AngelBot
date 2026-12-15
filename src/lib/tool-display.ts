@@ -23,6 +23,7 @@ const TOOL_LABELS: Record<string, string> = {
   click_trusted_app_image: '点击窗口位置',
   // Render compatibility for completed history only; never an active tool.
   invoke_trusted_app_control: '操作应用按钮（旧记录）',
+  calculate_time_window: '计算可用时段',
   schedule_reminder: '创建提醒',
   list_reminders: '查看提醒',
   cancel_reminder: '取消提醒',
@@ -36,12 +37,21 @@ const TOOL_LABELS: Record<string, string> = {
   get_delegation_status: '查询委派进展',
   remember_fact: '写入记忆',
   recall_memories: '查询记忆',
+  recall_conversation: '查找对话原文',
+  read_conversation: '核对对话原文',
+  context_compaction: '整理对话上下文',
   update_memory: '更新记忆',
   forget_memory: '遗忘记忆',
   create_goal: '创建目标',
   update_goal_progress: '更新目标',
   complete_goal: '完成目标',
 };
+
+const MEMORY_DIAGNOSTIC_TOOLS = new Set(['recall_memories', 'recall_conversation', 'read_conversation', 'context_compaction']);
+
+export function isMemoryDiagnosticTool(name: string) {
+  return MEMORY_DIAGNOSTIC_TOOLS.has(name);
+}
 
 function displayPart(value: string) {
   return value.replace(/_/g, ' ');

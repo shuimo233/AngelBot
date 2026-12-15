@@ -73,11 +73,23 @@ pub fn delete_scheduled_task(state: State<AppState>, id: String) -> Result<(), S
 ///
 /// This is intentionally idempotent for unprocessed events so app startup can
 /// call it every time without flooding the Agent queue.
-pub(crate) fn restore_enabled_scheduled_tasks(
-    conn: &rusqlite::Connection,
-) -> Result<usize, String> {
-    let mut stmt = conn
-        .prepare("SELECT id, type, trigger_at, content FROM scheduled_tasks WHERE enabled = 1 ORDER BY created_at ASC")
+pub(crate) fn restore_enabled_scheduled_tasks(conn: &mut Connection) -> Result<usize, String> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let mut stmt = tx
+        .prepare(
+            "WITH pending(valid_payload) AS (
+                 SELECT CASE WHEN json_valid(payload) THEN payload END
+                 FROM agent_events WHERE event_type='scheduled' AND processed=0
+             )
+             SELECT id, type, trigger_at, content FROM scheduled_tasks
+             WHERE enabled=1 AND id NOT IN (
+                 SELECT json_extract(valid_payload, '$.taskId') FROM pending
+                 WHERE json_type(valid_payload, '$.taskId')='text'
+             )
+             ORDER BY created_at ASC",
+        )
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([], |r| {
@@ -94,17 +106,6 @@ pub(crate) fn restore_enabled_scheduled_tasks(
     let mut queued = 0usize;
     for row in rows {
         let (id, task_type, trigger_at, content) = row.map_err(|e| e.to_string())?;
-        let exists: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM agent_events WHERE event_type = 'scheduled' AND processed = 0 AND payload LIKE ?1",
-                params![format!("%{}%", id)],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        if exists > 0 {
-            continue;
-        }
-
         let payload = serde_json::json!({
             "source": "startup_restore",
             "taskId": id,
@@ -112,7 +113,7 @@ pub(crate) fn restore_enabled_scheduled_tasks(
             "triggerAt": trigger_at,
             "content": content,
         });
-        conn.execute(
+        tx.execute(
             "INSERT INTO agent_events (id, session_id, event_type, payload, processed, created_at)
              VALUES (?1, NULL, 'scheduled', ?2, 0, ?3)",
             params![uuid::Uuid::new_v4().to_string(), payload.to_string(), now],
@@ -121,6 +122,8 @@ pub(crate) fn restore_enabled_scheduled_tasks(
         queued += 1;
     }
 
+    drop(stmt);
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(queued)
 }
 
@@ -441,6 +444,8 @@ pub struct NotificationSettings {
     pub reminder: bool,
     #[serde(default = "default_true")]
     pub task_complete: bool,
+    #[serde(default)]
+    pub task_issues_only: bool,
     #[serde(default = "default_true")]
     pub file_change: bool,
     #[serde(default = "default_true")]
@@ -457,6 +462,7 @@ impl Default for NotificationSettings {
             chat_reply: true,
             reminder: true,
             task_complete: true,
+            task_issues_only: false,
             file_change: true,
             system: true,
         }
@@ -468,6 +474,7 @@ fn notification_channel_enabled(settings: &NotificationSettings, channel: &str) 
         "chat_reply" => settings.chat_reply,
         "reminder" => settings.reminder,
         "task_complete" => settings.task_complete,
+        "task_routine" => settings.task_complete && !settings.task_issues_only,
         "file_change" => settings.file_change,
         "system" => settings.system,
         _ => true,
@@ -545,14 +552,22 @@ pub(crate) fn send_notification_channel_impl(
     body: String,
 ) -> Result<bool, String> {
     request_notification_with(state, &channel, &title, &body, |title, body| {
-        app_handle
-            .notification()
-            .builder()
-            .title(title)
-            .body(body)
-            .show()
-            .map_err(|error| format!("无法请求系统通知: {error}"))
+        show_native_notification(app_handle, title, body)
     })
+}
+
+pub(super) fn show_native_notification(
+    app_handle: &tauri::AppHandle,
+    title: &str,
+    body: &str,
+) -> Result<(), String> {
+    app_handle
+        .notification()
+        .builder()
+        .title(title)
+        .body(body)
+        .show()
+        .map_err(|error| format!("无法请求系统通知: {error}"))
 }
 
 pub(crate) fn request_notification_with(
@@ -611,6 +626,9 @@ pub(crate) fn autostart_registered(conn: &Connection) -> Result<bool, String> {
 }
 
 fn autostart_registration() -> Result<auto_launch::AutoLaunch, String> {
+    if cfg!(feature = "desktop-trial") {
+        return Err("桌面试用版仅手动启动，开机启动请在正式版设置。".into());
+    }
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
     let path = exe.to_str().ok_or("启动路径不是有效文本")?;
     // auto-launch 0.5's Windows backend does not quote executable paths.
@@ -987,7 +1005,7 @@ fn export_data_from_connection(
         // import cannot accidentally turn one observation into fresh evidence.
         export.adaptive_constraints = Some(query_table(
             &conn,
-            "SELECT id, scope, session_id, constraint_key, constraint_value, confidence, evidence_count, source, status, created_at, updated_at, expires_at FROM adaptive_constraints",
+            "SELECT id, scope, session_id, constraint_key, constraint_value, confidence, evidence_count, source, status, created_at, updated_at, expires_at, user_value FROM adaptive_constraints",
         )?);
         export.adaptive_constraint_evidence = Some(query_table(
             &conn,
@@ -1906,23 +1924,13 @@ mod tests {
     }
 
     fn test_state() -> AppState {
+        test_state_from_connection(test_db())
+    }
+
+    fn test_state_from_connection(conn: rusqlite::Connection) -> AppState {
         AppState {
-            db: Arc::new(Mutex::new(test_db())),
-            runtime_health: crate::runtime_health::RuntimeHealthState::default(),
-            delegation_pump: None,
-            delegation_available: false,
-            delegated_model_factory:
-                crate::agent::delegated_model_host::DeferredKeychainDelegatedModelHostFactory::new(),
-            foreground_automation_pump: Default::default(),
-            mcp_manager: Arc::new(crate::mcp_client::McpProcessManager::new()),
-            file_watcher: crate::file_watcher::FileWatcherManager::new(),
-            cached_settings: crate::settings_cache::new_cache(),
-            steering: crate::commands::steering::SteeringState::new(),
-            skills: crate::commands::skill::SkillState::new(),
-            event_emitter: None,
             dev_event_store: None,
-            desktop_adapter: crate::desktop_control::create_mock_adapter(),
-            desktop_action_previews: Default::default(),
+            ..crate::tests::test_app_state_with_connection(conn)
         }
     }
 
@@ -1968,12 +1976,11 @@ mod tests {
     #[test]
     fn daily_files_are_in_existing_encrypted_backup_and_restore_without_overwriting() {
         let source = tempfile::tempdir().unwrap();
-        let mut state = test_state();
         let conn = crate::db::init(&source.path().join("data.db")).unwrap();
         crate::db::migrate(&conn).unwrap();
         let root = super::super::file::personal_files_root(&conn).unwrap();
         std::fs::write(root.join("清单.csv"), "事项,状态\n采购,待办\n").unwrap();
-        state.db = Arc::new(Mutex::new(conn));
+        let mut state = test_state_from_connection(conn);
         let encrypted =
             export_encrypted_data_impl(&state, "daily files password".into(), None).unwrap();
         assert!(!encrypted.contains("采购"));
@@ -2050,7 +2057,6 @@ mod tests {
             ),
         ] {
             let directory = tempfile::tempdir().unwrap();
-            let mut state = test_state();
             let conn = init(&directory.path().join("data.db")).unwrap();
             migrate(&conn).unwrap();
             conn.execute(
@@ -2059,7 +2065,7 @@ mod tests {
                 [],
             ).unwrap();
             let root = super::super::file::personal_files_root(&conn).unwrap();
-            state.db = Arc::new(Mutex::new(conn));
+            let state = test_state_from_connection(conn);
             let import = serde_json::json!({
                 "version": 2,
                 "projects": [],
@@ -2887,12 +2893,11 @@ mod tests {
     #[test]
     fn failed_vault_write_rolls_back_replacement_and_cleans_staged_references() {
         let source_path = tempfile::tempdir().unwrap();
-        let mut source = test_state();
         let conn = init(&source_path.path().join("data.db")).unwrap();
         migrate(&conn).unwrap();
         let source_files = super::super::file::personal_files_root(&conn).unwrap();
         std::fs::write(source_files.join("restored.txt"), "source result").unwrap();
-        source.db = Arc::new(Mutex::new(conn));
+        let source = test_state_from_connection(conn);
         let source_store = MemoryMcpStore::default();
         set_test_mcp_secret(&source, &source_store, "import-a", "first source secret");
         set_test_mcp_secret(&source, &source_store, "import-b", "second source secret");
@@ -2905,7 +2910,6 @@ mod tests {
         .unwrap();
 
         let target_path = tempfile::tempdir().unwrap();
-        let mut restored = test_state();
         let conn = init(&target_path.path().join("data.db")).unwrap();
         migrate(&conn).unwrap();
         conn.execute(
@@ -2915,7 +2919,7 @@ mod tests {
         )
         .unwrap();
         let target_files = super::super::file::personal_files_root(&conn).unwrap();
-        restored.db = Arc::new(Mutex::new(conn));
+        let restored = test_state_from_connection(conn);
         let restored_store = MemoryMcpStore::default();
         set_test_mcp_secret(&restored, &restored_store, "existing", "original secret");
         *restored_store.writes_before_failure.lock().unwrap() = Some(1);
@@ -3130,6 +3134,7 @@ mod tests {
             chat_reply: false,
             reminder: true,
             task_complete: true,
+            task_issues_only: true,
             file_change: true,
             system: true,
         };
@@ -3149,6 +3154,7 @@ mod tests {
             .unwrap();
         assert!(!reloaded.chat_reply);
         assert!(reloaded.reminder);
+        assert!(reloaded.task_issues_only);
     }
 
     #[test]
@@ -3157,6 +3163,7 @@ mod tests {
             chat_reply: false,
             reminder: true,
             task_complete: false,
+            task_issues_only: false,
             file_change: true,
             system: false,
         };
@@ -3164,6 +3171,7 @@ mod tests {
         assert!(!notification_channel_enabled(&settings, "chat_reply"));
         assert!(notification_channel_enabled(&settings, "reminder"));
         assert!(!notification_channel_enabled(&settings, "task_complete"));
+        assert!(!notification_channel_enabled(&settings, "task_routine"));
         assert!(notification_channel_enabled(&settings, "file_change"));
         assert!(!notification_channel_enabled(&settings, "system"));
         assert!(notification_channel_enabled(&settings, "custom_channel"));
@@ -3177,6 +3185,7 @@ mod tests {
             chat_reply: false,
             reminder: true,
             task_complete: true,
+            task_issues_only: false,
             file_change: true,
             system: true,
         };
@@ -3364,7 +3373,7 @@ mod tests {
 
     #[test]
     fn restore_enabled_scheduled_tasks_queues_only_enabled_tasks() {
-        let conn = test_db();
+        let mut conn = test_db();
         let now = chrono::Utc::now().timestamp();
         conn.execute(
             r#"INSERT INTO scheduled_tasks (id, type, trigger_at, content, enabled, created_at)
@@ -3379,7 +3388,7 @@ mod tests {
         )
         .unwrap();
 
-        let queued = restore_enabled_scheduled_tasks(&conn).unwrap();
+        let queued = restore_enabled_scheduled_tasks(&mut conn).unwrap();
 
         assert_eq!(queued, 1);
         let rows: Vec<String> = conn
@@ -3394,6 +3403,72 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert!(rows[0].contains("enabled-task"));
         assert!(!rows[0].contains("disabled-task"));
+    }
+
+    #[test]
+    fn startup_restore_matches_only_exact_pending_task_ids_and_preserves_legacy_events() {
+        let mut conn = test_db();
+        conn.execute_batch(
+            r#"INSERT INTO scheduled_tasks(id,type,trigger_at,content,enabled,created_at) VALUES
+                 ('task','reminder','now','',1,1),
+                 ('task-10','reminder','now','',1,2),
+                 ('a%_b','reminder','now','',1,3),
+                 ('processed','reminder','now','',1,4);
+               INSERT INTO agent_events(id,event_type,payload,processed,created_at) VALUES
+                 ('known','scheduled','{"taskId":"task-10","content":"task, a%_b"}',0,1),
+                 ('other','scheduled','{"taskId":"AXXB"}',0,1),
+                 ('done','scheduled','{"taskId":"processed"}',1,1),
+                 ('legacy','scheduled','old plain text task',0,1),
+                 ('missing','scheduled','{"content":"task"}',0,1),
+                 ('null','scheduled',NULL,0,1),
+                 ('different','file_change','{"taskId":"task"}',0,1);"#,
+        )
+        .unwrap();
+
+        assert_eq!(restore_enabled_scheduled_tasks(&mut conn).unwrap(), 3);
+        assert_eq!(restore_enabled_scheduled_tasks(&mut conn).unwrap(), 0);
+        let restored = conn
+            .prepare(
+                "SELECT json_extract(payload,'$.taskId') FROM agent_events
+                 WHERE CASE WHEN json_valid(payload) THEN json_extract(payload,'$.source') END='startup_restore'
+                 ORDER BY 1",
+            )
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(restored, ["a%_b", "processed", "task"]);
+        let legacy: String = conn
+            .query_row(
+                "SELECT payload FROM agent_events WHERE id='legacy'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy, "old plain text task");
+    }
+
+    #[test]
+    fn startup_restore_reports_write_errors_without_leaving_partial_events() {
+        let mut conn = test_db();
+        conn.execute_batch(
+            "INSERT INTO scheduled_tasks(id,type,trigger_at,content,enabled,created_at) VALUES
+                 ('first','reminder','now','',1,1), ('second','reminder','now','',1,2);
+             CREATE TRIGGER reject_second BEFORE INSERT ON agent_events
+             WHEN json_extract(NEW.payload,'$.taskId')='second'
+             BEGIN SELECT RAISE(ABORT,'test restore failure'); END;",
+        )
+        .unwrap();
+        assert!(restore_enabled_scheduled_tasks(&mut conn)
+            .unwrap_err()
+            .contains("test restore failure"));
+        let count: usize = conn
+            .query_row("SELECT COUNT(*) FROM agent_events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        conn.execute_batch("DROP TRIGGER reject_second").unwrap();
+        assert_eq!(restore_enabled_scheduled_tasks(&mut conn).unwrap(), 2);
     }
 
     #[test]

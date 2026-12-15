@@ -9,8 +9,9 @@ const PROJECT_BATCH_SIZE = 20;
 const PROJECT_SEARCH_THRESHOLD = 5;
 
 /** Project selection is navigation, never a file grant or a new conversation. */
-export function ProjectsPage({ unreadWorkspaceIds, onWorkspaceOpened }: {
+export function ProjectsPage({ unreadWorkspaceIds, pendingWorkspaceIds, onWorkspaceOpened }: {
   unreadWorkspaceIds?: ReadonlySet<string>;
+  pendingWorkspaceIds?: ReadonlySet<string>;
   onWorkspaceOpened?: (workspaceId: string) => void;
 }) {
   const workspaces = useWorkspacesStore(state => state.workspaces);
@@ -24,7 +25,12 @@ export function ProjectsPage({ unreadWorkspaceIds, onWorkspaceOpened }: {
   const inFlight = useRef(false);
   const firstAddedProject = useRef<number | null>(null);
   const projectList = useRef<HTMLElement>(null);
-  const projects = useMemo(() => workspaces.filter(workspace => workspace.kind === 'project'), [workspaces]);
+  const projects = useMemo(() => {
+    const list = workspaces.filter(workspace => workspace.kind === 'project');
+    // Don't bury a pending decision past the first page. Keep peers in their existing order.
+    if (pendingWorkspaceIds?.size) list.sort((a, b) => Number(pendingWorkspaceIds.has(b.id)) - Number(pendingWorkspaceIds.has(a.id)));
+    return list;
+  }, [workspaces, pendingWorkspaceIds]);
   const search = normalizeProjectSearch(query);
   const filtered = useMemo(() => search ? projects.filter(project =>
     normalizeProjectSearch(project.name).includes(search)
@@ -70,13 +76,17 @@ export function ProjectsPage({ unreadWorkspaceIds, onWorkspaceOpened }: {
     {loading && !projects.length && <p role="status" className="projects-empty">正在读取项目…</p>}
     {!loading && !projects.length && !lastError && <p className="projects-empty">暂无项目</p>}
     {filtered.length > 0 && <section className="projects-list" aria-label="已有项目" ref={projectList}>
-      {filtered.slice(0, visibleCount).map(project => <button type="button" key={project.id} className="project-entry" disabled={opening !== null}
-        aria-busy={opening === project.id || undefined} aria-description={unreadWorkspaceIds?.has(project.id) ? '有新回复' : undefined}
-        data-unread-reply={unreadWorkspaceIds?.has(project.id) || undefined} onClick={() => void open(project.id)}>
-        <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true"><path d="M3 6h6l2 2h10v12H3V6zM3 6V4h7l2 2" /></svg>
-        <span className="project-entry-copy"><strong>{project.name}</strong><span title={project.rootPath}>{project.rootPath || '项目主对话'}</span></span>
-        <span className="project-entry-action">{opening === project.id ? '正在进入…' : project.directoryConfirmed === false ? '目录待确认' : unreadWorkspaceIds?.has(project.id) ? '查看新回复' : '进入项目'}<span aria-hidden="true"> →</span></span>
-      </button>)}
+      {filtered.slice(0, visibleCount).map(project => {
+        const pending = pendingWorkspaceIds?.has(project.id);
+        const unread = !pending && unreadWorkspaceIds?.has(project.id);
+        return <button type="button" key={project.id} className="project-entry" disabled={opening !== null}
+          aria-busy={opening === project.id || undefined} aria-description={unread ? '有新回复' : undefined}
+          data-pending-approval={pending || undefined} data-unread-reply={unread || undefined} onClick={() => void open(project.id)}>
+          <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true"><path d="M3 6h6l2 2h10v12H3V6zM3 6V4h7l2 2" /></svg>
+          <span className="project-entry-copy"><strong>{project.name}</strong><span title={project.rootPath}>{project.rootPath || '项目主对话'}</span></span>
+          <span className="project-entry-action">{opening === project.id ? '正在进入…' : project.directoryConfirmed === false ? '目录待确认' : pending ? '待确认' : unread ? '查看新回复' : '进入项目'}<span aria-hidden="true"> →</span></span>
+        </button>;
+      })}
       {remaining > 0 && <button type="button" className="projects-more" disabled={opening !== null} onClick={() => {
         firstAddedProject.current = visibleCount;
         setVisibleCount(count => count + PROJECT_BATCH_SIZE);

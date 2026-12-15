@@ -2,8 +2,12 @@ import { create } from 'zustand';
 import { initializeMemoryControls, saveMemoryControls, type MemoryControls } from '$lib/commands/memory';
 import type { UserPreferences } from '$types';
 
+export type RunningEnterAction = 'queue' | 'steer';
+
 interface PreferencesState {
   preferences: UserPreferences;
+  runningEnterAction: RunningEnterAction;
+  setRunningEnterAction: (action: RunningEnterAction) => boolean;
   loadPreferences: () => Promise<void>;
   updatePreferences: (partial: Partial<UserPreferences>) => void;
   persistPreferences: () => void;
@@ -19,6 +23,15 @@ interface PreferencesState {
 }
 
 const STORAGE_KEY = 'angelbot_preferences';
+const RUNNING_ENTER_KEY = 'angelbot.composer.runningEnterAction';
+
+function readRunningEnterAction(): RunningEnterAction {
+  try {
+    return localStorage.getItem(RUNNING_ENTER_KEY) === 'steer' ? 'steer' : 'queue';
+  } catch {
+    return 'queue';
+  }
+}
 
 const defaultPreferences: UserPreferences = {
   communication: {
@@ -79,6 +92,16 @@ let memoryControlsLoaded = false;
 
 export const usePreferencesStore = create<PreferencesState>((set, get) => ({
   preferences: loadFromStorage(),
+  runningEnterAction: readRunningEnterAction(),
+  setRunningEnterAction: (action) => {
+    try {
+      localStorage.setItem(RUNNING_ENTER_KEY, action);
+    } catch {
+      return false;
+    }
+    set({ runningEnterAction: action });
+    return true;
+  },
   memoryControlsBusy: false,
   memoryControlsError: null,
 

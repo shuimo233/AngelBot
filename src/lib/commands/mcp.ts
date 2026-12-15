@@ -2,6 +2,7 @@
  * MCP server commands - typed wrappers around Tauri IPC
  */
 import { invoke } from '../invoke';
+import { MCP_CONFIGURATION_CHANGED_EVENT } from '../mcp-events';
 import type { McpServer } from '$types';
 
 /** A local MCP process status, separate from whether a workspace may use it. */
@@ -23,8 +24,13 @@ export async function getMcpServers(): Promise<McpServer[]> {
   return invoke<McpServer[]>('get_mcp_servers');
 }
 
+function notifyMcpConfigurationChanged() {
+  window.dispatchEvent(new Event(MCP_CONFIGURATION_CHANGED_EVENT));
+}
+
 export async function saveMcpServer(server: McpServer): Promise<void> {
-  return invoke<void>('save_mcp_server', { server });
+  await invoke<void>('save_mcp_server', { server });
+  notifyMcpConfigurationChanged();
 }
 
 export async function prepareBrowserMcp(sessionId: string): Promise<Pick<McpServer, 'id' | 'name' | 'command' | 'args'>> {
@@ -57,20 +63,24 @@ export async function clearBrowserTempFiles(preview: Pick<BrowserCleanupPreview,
 
 /** Write-only credential commands. Neither command returns a stored value. */
 export async function setMcpEnvVar(serverId: string, key: string, value: string): Promise<void> {
-  return invoke<void>('set_mcp_env_var', { serverId, key, value });
+  await invoke<void>('set_mcp_env_var', { serverId, key, value });
+  notifyMcpConfigurationChanged();
 }
 
 export async function removeMcpEnvVar(serverId: string, key: string): Promise<void> {
-  return invoke<void>('remove_mcp_env_var', { serverId, key });
+  await invoke<void>('remove_mcp_env_var', { serverId, key });
+  notifyMcpConfigurationChanged();
 }
 
 /** Recovery when a service's saved environment cannot be read. */
 export async function clearMcpEnv(serverId: string): Promise<void> {
-  return invoke<void>('clear_mcp_env', { serverId });
+  await invoke<void>('clear_mcp_env', { serverId });
+  notifyMcpConfigurationChanged();
 }
 
 export async function deleteMcpServer(id: string): Promise<void> {
-  return invoke<void>('delete_mcp_server', { id });
+  await invoke<void>('delete_mcp_server', { id });
+  notifyMcpConfigurationChanged();
 }
 
 /** Explicit user-owned lifecycle controls for a configured MCP service. */

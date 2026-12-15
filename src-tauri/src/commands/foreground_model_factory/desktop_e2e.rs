@@ -35,6 +35,15 @@ enum DesktopE2eReply {
     Pending,
     /// Fail the inference boundary until the process restarts.
     Disconnect,
+    /// Consume a single typed transport failure. A partial delta simulates a
+    /// broken response stream; no delta simulates failure before the first byte.
+    DisconnectOnce {
+        partial: Option<String>,
+        #[serde(rename = "expectUserContentIncludes")]
+        expect_user_content_includes: Vec<String>,
+        #[serde(rename = "expectToolOutputs")]
+        expect_tool_outputs: Vec<DesktopE2eToolOutput>,
+    },
     Text {
         text: String,
         #[serde(default, rename = "finishReason")]
@@ -45,6 +54,8 @@ enum DesktopE2eReply {
         forbidden_tool_names: Vec<String>,
         #[serde(default, rename = "expectToolImageCallIds")]
         expect_tool_image_call_ids: Vec<String>,
+        #[serde(default, rename = "expectToolOutputs")]
+        expect_tool_outputs: Vec<DesktopE2eToolOutput>,
         #[serde(default, rename = "expectCurrentDesktopObservation")]
         expect_current_desktop_observation: Option<DesktopE2eRegionRequest>,
     },
@@ -73,6 +84,29 @@ enum DesktopE2eReply {
         source_call_id: String,
         title: String,
     },
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DesktopE2eToolOutput {
+    call_id: String,
+    tool_name: String,
+    contains: String,
+}
+
+impl DesktopE2eToolOutput {
+    fn check(&self, messages: &[crate::llm::Message]) -> Result<(), String> {
+        let (_, _, output) =
+            desktop_e2e_unique_tool_output(messages, &self.call_id, &self.tool_name)?;
+        if !self.contains.is_empty() && output.contains(&self.contains) {
+            Ok(())
+        } else {
+            Err(format!(
+                "desktop E2E receipt did not match call {}",
+                self.call_id
+            ))
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -141,6 +175,14 @@ struct DesktopE2eProvider {
 static DESKTOP_E2E_NEXT_REPLY: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+fn advance_interactive_reply(index: usize) -> Result<(), String> {
+    use std::sync::atomic::Ordering::SeqCst;
+    DESKTOP_E2E_NEXT_REPLY
+        .compare_exchange(index, index + 1, SeqCst, SeqCst)
+        .map(|_| ())
+        .map_err(|_| "desktop E2E interactive script advanced concurrently".to_string())
+}
+
 #[async_trait::async_trait]
 impl LlmProvider for DesktopE2eProvider {
     fn name(&self) -> &str {
@@ -149,6 +191,49 @@ impl LlmProvider for DesktopE2eProvider {
 
     fn supports_tool_images(&self) -> bool {
         true
+    }
+
+    async fn chat_stream_classified(
+        &self,
+        messages: &[crate::llm::Message],
+        tools: Option<&[crate::llm::ToolSchema]>,
+        thinking: Option<&ThinkingSettings>,
+        deltas: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    ) -> Result<crate::llm::LlmResponse, crate::llm::LlmFailure> {
+        use crate::llm::{LlmFailure, LlmFailureKind};
+        let index = DESKTOP_E2E_NEXT_REPLY.load(std::sync::atomic::Ordering::SeqCst);
+        if let Some(DesktopE2eReply::DisconnectOnce {
+            partial,
+            expect_user_content_includes,
+            expect_tool_outputs,
+        }) = self.replies.get(index)
+        {
+            if desktop_e2e_checkpoint_request(messages, tools, thinking).is_none()
+                && !desktop_e2e_is_reviewed_delivery_summary(tools)
+            {
+                desktop_e2e_assert_request(messages, tools, expect_user_content_includes, &[])?;
+                for receipt in expect_tool_outputs {
+                    receipt.check(messages)?;
+                }
+                let kind = if let Some(text) = partial {
+                    deltas
+                        .ok_or("missing desktop stream")?
+                        .send(text.clone())
+                        .map_err(|_| "closed desktop stream")?;
+                    LlmFailureKind::ResponseInterrupted
+                } else {
+                    LlmFailureKind::TransportUnavailable
+                };
+                advance_interactive_reply(index)?;
+                return Err(LlmFailure {
+                    kind,
+                    diagnostic: "desktop E2E transient fault".into(),
+                });
+            }
+        }
+        self.chat_stream(messages, tools, thinking, deltas)
+            .await
+            .map_err(Into::into)
     }
 
     async fn chat_stream(
@@ -163,14 +248,7 @@ impl LlmProvider for DesktopE2eProvider {
             && desktop_e2e_checkpoint_request(messages, tools, thinking).is_none()
             && !desktop_e2e_is_reviewed_delivery_summary(tools)
         {
-            DESKTOP_E2E_NEXT_REPLY
-                .compare_exchange(
-                    index,
-                    index + 1,
-                    std::sync::atomic::Ordering::SeqCst,
-                    std::sync::atomic::Ordering::SeqCst,
-                )
-                .map_err(|_| "desktop E2E interactive script advanced concurrently".to_string())?;
+            advance_interactive_reply(index)?;
             if let Some(deltas) = deltas {
                 let _ = deltas.send("native-model-waiting".into());
             }
@@ -229,6 +307,7 @@ impl LlmProvider for DesktopE2eProvider {
         let stage = match reply {
             Some(DesktopE2eReply::Pending) => "pending",
             Some(DesktopE2eReply::Disconnect) => return Err("Connection reset by peer".into()),
+            Some(DesktopE2eReply::DisconnectOnce { .. }) => "disconnect_once",
             Some(DesktopE2eReply::Text { .. }) => "text",
             Some(DesktopE2eReply::ToolCalls { .. }) => "tool_calls",
             Some(DesktopE2eReply::DeliveryReview { .. }) => "delivery_review",
@@ -238,8 +317,8 @@ impl LlmProvider for DesktopE2eProvider {
             None => "exhausted",
         };
         let result = (|| match reply {
-            Some(DesktopE2eReply::Pending) => {
-                Err("desktop E2E pending reply requires streaming".into())
+            Some(DesktopE2eReply::Pending | DesktopE2eReply::DisconnectOnce { .. }) => {
+                Err("desktop E2E transport fixture requires streaming".into())
             }
             Some(DesktopE2eReply::Text {
                 text,
@@ -247,6 +326,7 @@ impl LlmProvider for DesktopE2eProvider {
                 expect_user_content_includes,
                 forbidden_tool_names,
                 expect_tool_image_call_ids,
+                expect_tool_outputs,
                 expect_current_desktop_observation,
             }) => {
                 desktop_e2e_assert_request(
@@ -256,6 +336,9 @@ impl LlmProvider for DesktopE2eProvider {
                     forbidden_tool_names,
                 )?;
                 desktop_e2e_assert_tool_images(messages, expect_tool_image_call_ids)?;
+                for expected in expect_tool_outputs {
+                    expected.check(messages)?;
+                }
                 if let Some(request) = expect_current_desktop_observation {
                     desktop_e2e_assert_current_observation(messages, request)?;
                 }
@@ -311,14 +394,7 @@ impl LlmProvider for DesktopE2eProvider {
         // Validation failures are retried by the real runner. Keep the same
         // scripted response until it is successfully emitted, preserving the
         // original failure rather than skipping ahead to script exhaustion.
-        DESKTOP_E2E_NEXT_REPLY
-            .compare_exchange(
-                index,
-                index + 1,
-                std::sync::atomic::Ordering::SeqCst,
-                std::sync::atomic::Ordering::SeqCst,
-            )
-            .map_err(|_| "desktop E2E interactive script advanced concurrently".to_string())?;
+        advance_interactive_reply(index)?;
         Ok(response)
     }
 }
@@ -1004,6 +1080,7 @@ fn desktop_e2e_replies() -> Result<Option<Vec<DesktopE2eReply>>, ModelResolution
                 expect_user_content_includes: Vec::new(),
                 forbidden_tool_names: Vec::new(),
                 expect_tool_image_call_ids: Vec::new(),
+                expect_tool_outputs: Vec::new(),
                 expect_current_desktop_observation: None,
             }]
         }))
@@ -1336,6 +1413,28 @@ test('imports valid rows and reports the bad row number', () => {
             description: String::new(),
             parameters: json!({"type": "object"}),
         }
+    }
+
+    #[test]
+    fn scripted_report_requires_the_value_in_the_matching_tool_receipt() {
+        let expected: DesktopE2eToolOutput = serde_json::from_value(json!({
+            "callId":"read-report", "toolName":"read_file", "contains":"Total: 62"
+        }))
+        .unwrap();
+        let mut call = message("assistant", "Total: 62");
+        call.tool_calls = Some(vec![crate::llm::ToolCall {
+            id: "read-report".into(),
+            name: "read_file".into(),
+            arguments: json!({"path":"weekly.md"}),
+        }]);
+        let mut output = message("tool", "Total: 61");
+        output.tool_call_id = Some("read-report".into());
+        let mut transcript = [message("user", "Total: 62"), call, output];
+        assert!(expected.check(&transcript).is_err());
+        transcript[2].content = "Total: 62".into();
+        assert!(expected.check(&transcript).is_ok());
+        transcript[2].tool_call_id = Some("read-other".into());
+        assert!(expected.check(&transcript).is_err());
     }
 
     fn desktop_history() -> Vec<Message> {

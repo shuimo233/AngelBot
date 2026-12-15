@@ -201,3 +201,7 @@
   border-radius: 8px;
   background: var(--color-bg);
 }
+.drawer-diagnostic-output {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

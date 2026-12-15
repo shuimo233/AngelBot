@@ -1,4 +1,5 @@
 import type { ApiConfig } from '$types';
+import { getProviderMeta } from './providers';
 import type { ThinkingEffort } from '$stores/thinkingEffort';
 
 export const THINKING_LABELS: Record<ThinkingEffort, string> = {
@@ -30,7 +31,19 @@ const LEGACY_DEEPSEEK_EFFORT: Partial<Record<ThinkingEffort, ThinkingEffort>> = 
 export function supportsTemperature(config: ApiConfig | null): boolean {
   if (!config) return false;
   const model = config.model.trim().toLowerCase();
-  if (config.provider === 'deepseek' && (model.startsWith('deepseek-v4-') || model === 'deepseek-reasoner')) return false;
+  // Match the host's official Chat Completions bindings. Custom gateways
+  // and future model IDs can expose different sampling controls.
+  if ((config.provider === 'moonshot' || config.provider === 'minimax')
+    && (!config.protocol || config.protocol === 'openai_chat_completions')) {
+    const endpoint = config.baseUrl.trim().replace(/\/+$/, '');
+    if (!endpoint || endpoint === getProviderMeta(config.provider).defaultBaseUrl) {
+      const fixed = config.provider === 'moonshot'
+        ? ['kimi-k3', 'kimi-k3.1-pro', 'kimi-k3.1-pro-highspeed']
+        : ['minimax-m4', 'minimax-m3.1-flash', 'minimax-m3'];
+      if (fixed.includes(model)) return false;
+    }
+  }
+  if (config.provider === 'deepseek' && (model.startsWith('deepseek-v4-') || model === 'deepseek-flash' || model === 'deepseek-reasoner')) return false;
   if (config.provider === 'anthropic' && model.startsWith('claude-')) {
     return /(opus-4-[678]|sonnet-4-6|sonnet-5|fable-5|mythos-5)/.test(model);
   }

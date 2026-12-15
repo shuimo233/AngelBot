@@ -177,12 +177,42 @@ pub fn render_visible_projection(card: &AttentionCard) -> &'static str {
     }
 }
 
-/// Loads the compact, safe Attention summary for one Workspace conversation.
-///
-/// This intentionally does not reuse `load_context_cards`: the latter is a
-/// bounded model-context admission path, whereas the workbench must report all
-/// still-open items in the permitted Workspace scope. No diagnostic evidence or
-/// opaque recovery reference is read or returned here.
+// Keep the failure and its diagnostic evidence intact. A completed run settles
+// a retry reminder only along explicit, committed foreground continuation edges.
+// Walk indexed children instead of rescanning a long session on every poll.
+// UNION bounds traversal even with a malformed cycle. Both projections apply
+// this before counting or limiting, so a settled retry cannot crowd out a card.
+const OPEN_ATTENTION_SQL: &str = "
+    FROM attention_states AS notice
+    WHERE status = 'open'
+      AND ((?1 IS NOT NULL AND scope_owner_profile_id = ?1 AND scope_workspace_key = ?2)
+        OR (?1 IS NULL AND session_id = ?3))
+      AND NOT EXISTS (
+        WITH RECURSIVE chain(message_id, status) AS (
+          SELECT reply.id, origin.status
+          FROM task_runs origin JOIN messages reply ON reply.id = origin.message_id
+          WHERE notice.category = 'runtime_failure' AND notice.next_action = 'retry'
+            AND notice.impact = 'recoverable' AND notice.recovery_ref LIKE 'run:%'
+            AND origin.id = substr(notice.recovery_ref, 5) AND origin.session_id = notice.session_id
+            AND origin.status = 'needs_attention' AND origin.resumable = 1
+            AND reply.session_id = notice.session_id AND reply.role = 'assistant' AND reply.is_provisional = 0
+            AND notice.goal_ref IN ('message:' || reply.id, 'message:' || reply.parent_id)
+          UNION
+          SELECT child.id, run.status
+          FROM chain JOIN messages child INDEXED BY idx_messages_parent ON child.parent_id = chain.message_id
+            JOIN task_runs run ON run.id = child.id AND run.message_id = child.id
+          WHERE chain.status = 'needs_attention' AND child.session_id = notice.session_id
+            AND child.role = 'assistant' AND child.is_provisional = 0
+            AND run.session_id = notice.session_id
+            AND (run.status = 'completed' OR (run.status = 'needs_attention' AND run.resumable = 1))
+            AND json_extract(CASE WHEN json_valid(child.metadata) THEN child.metadata END,
+                             '$.angelbotContinuation.parentMessageId') = child.parent_id
+        )
+        SELECT 1 FROM chain WHERE status = 'completed'
+      )";
+
+/// Count all actionable cards in scope independently of the model context
+/// budget. No diagnostic evidence or recovery reference reaches the UI.
 pub fn load_visible_summary(
     conn: &Connection,
     session_id: &str,
@@ -190,12 +220,10 @@ pub fn load_visible_summary(
     let scope = cross_session_scope_for_session(conn, session_id)?;
     let (open_count, retry_reminder_ids): (i64, String) = conn
         .query_row(
-            "SELECT COUNT(*), json_group_array(id) FILTER (
-                 WHERE category = 'runtime_failure' AND next_action = 'retry')
-             FROM attention_states AS notice
-             WHERE status = 'open'
-               AND ((?1 IS NOT NULL AND scope_owner_profile_id = ?1 AND scope_workspace_key = ?2)
-                 OR (?1 IS NULL AND session_id = ?3))
+            &format!(
+                "SELECT COUNT(*), json_group_array(id) FILTER (
+                   WHERE category = 'runtime_failure' AND next_action = 'retry')
+                 {OPEN_ATTENTION_SQL}
                AND NOT (
                  category = 'runtime_failure' AND next_action = 'retry'
                  AND goal_ref LIKE 'message:%' AND COALESCE(recovery_ref, '') LIKE 'run:%'
@@ -203,7 +231,8 @@ pub fn load_visible_summary(
                    WHERE m.session_id = notice.session_id AND m.id = substr(notice.goal_ref, 9))
                  AND NOT EXISTS (SELECT 1 FROM task_runs r
                    WHERE r.session_id = notice.session_id AND r.id = substr(notice.recovery_ref, 5))
-               )",
+               )"
+            ),
             params![
                 scope.as_ref().map(|scope| scope.owner_profile_id),
                 scope.as_ref().map(|scope| scope.workspace_key.as_str()),
@@ -302,14 +331,11 @@ pub fn load_context_cards(
     session_id: &str,
 ) -> Result<Vec<AttentionCard>, String> {
     let scope = cross_session_scope_for_session(conn, session_id)?;
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT id, goal_ref, status, category, impact, next_action, progress_json, recovery_ref, evidence_refs_json
-         FROM attention_states
-         WHERE status = 'open'
-           AND ((?1 IS NOT NULL AND scope_owner_profile_id = ?1 AND scope_workspace_key = ?2)
-             OR (?1 IS NULL AND session_id = ?3))
+         {OPEN_ATTENTION_SQL}
          ORDER BY updated_at DESC, id DESC LIMIT 16"
-    ).map_err(|e| e.to_string())?;
+    )).map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(
             params![
@@ -527,6 +553,70 @@ mod tests {
         assert!(!encoded.contains("secret"));
         assert!(!encoded.contains("message-"));
         assert!(!encoded.contains("run-"));
+    }
+
+    #[test]
+    fn retry_reminder_requires_a_completed_explicit_continuation() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::migrate(&conn).unwrap();
+        seed_session(&conn, "current", None);
+        conn.execute_batch(
+            r#"INSERT INTO messages (id, session_id, role, content, created_at, parent_id, metadata) VALUES
+                ('source', 'current', 'assistant', '', 1, NULL, NULL),
+                ('child', 'current', 'assistant', '', 2, 'source', NULL),
+                ('next', 'current', 'assistant', '', 3, 'child', '{"angelbotContinuation":{"parentMessageId":"child"}}');
+               INSERT INTO task_runs (id, session_id, message_id, goal, status, plan, resumable, created_at, updated_at) VALUES
+                ('source', 'current', 'source', 'report', 'needs_attention', '[]', 1, 1, 1),
+                ('child', 'current', 'child', 'report', 'completed', '[]', 0, 2, 2),
+                ('next', 'current', 'next', 'report', 'running', '[]', 0, 3, 3);"#,
+        )
+        .unwrap();
+        let failure = record_recoverable_runtime_failure(
+            &conn,
+            "current",
+            "message:source",
+            "source",
+            "offline",
+        )
+        .unwrap();
+        let visible = || load_visible_summary(&conn, "current").unwrap();
+        // The same goal and a parent link alone do not prove task continuity.
+        assert_eq!(
+            visible().unwrap().retry_reminder_ids,
+            std::slice::from_ref(&failure.id)
+        );
+        conn.execute(
+            r#"UPDATE messages SET metadata='{"angelbotContinuation":{"parentMessageId":"source"}}' WHERE id='child'"#,
+            [],
+        ).unwrap();
+        assert!(visible().is_none());
+
+        // If the first retry also failed, only its own completed continuation settles the chain.
+        conn.execute(
+            "UPDATE task_runs SET status='needs_attention', resumable=1 WHERE id='child'",
+            [],
+        )
+        .unwrap();
+        for status in ["running", "failed", "unknown"] {
+            conn.execute("UPDATE task_runs SET status=?1 WHERE id='next'", [status])
+                .unwrap();
+            assert_eq!(visible().unwrap().open_count, 1);
+        }
+        conn.execute(
+            "UPDATE task_runs SET status='completed' WHERE id='next'",
+            [],
+        )
+        .unwrap();
+        assert!(visible().is_none());
+        assert!(load_context_cards(&conn, "current").unwrap().is_empty());
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM attention_states WHERE id=?1",
+                [&failure.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "open");
     }
 
     #[test]

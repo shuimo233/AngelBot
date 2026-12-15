@@ -1080,8 +1080,10 @@ body,
   min-width: 0;
 }
 
-.message-footer { column-gap: var(--ui-space-2); }
-.message-row.user .message-footer { justify-content: flex-end; }
+.message-footer { column-gap: var(--ui-space-2); max-width: 100%; }
+/* Keep the timestamp against the bubble edge. Hover actions occupy the
+   inside of the row even while hidden, without shifting the timestamp. */
+.message-row.user .message-footer { flex-direction: row-reverse; }
 
 .message-time {
   color: var(--color-muted);
@@ -1090,37 +1092,10 @@ body,
   white-space: nowrap;
 }
 
-.message-actions .action-btn {
-  display: inline-flex;
-  align-items: center;
-  flex-shrink: 0;
-  gap: 4px;
-  min-height: 26px;
-  padding: 3px 6px;
-  background: transparent;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  color: var(--color-muted);
-  cursor: pointer;
-  font-size: var(--ui-size-caption);
-  font-weight: 500;
-  font-family: inherit;
-  white-space: nowrap;
-  user-select: none;
-  transition: background 0.12s, color 0.12s, border-color 0.12s;
-}
-
-.message-actions .action-btn:is(:hover, :active, [data-active="true"]):not(:disabled) {
-  color: var(--color-text);
-  background: var(--ui-hover);
-}
-
-.message-actions .action-btn.danger:is(:hover, :active):not(:disabled) {
+.message-actions .message-action-delete:is(:hover, :focus-visible, :active):not(:disabled) {
   color: var(--color-danger);
   background: var(--ui-danger-soft);
 }
-
-.message-actions .action-btn:disabled { opacity: .55; cursor: not-allowed; }
 
 /* Edit a user turn in place, with the same clear submit/cancel hierarchy as
    the primary composer instead of icon-only controls. */

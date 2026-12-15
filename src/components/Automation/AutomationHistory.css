@@ -1,0 +1,76 @@
+.automation-plan-config {
+  margin-block-start: var(--ui-space-5);
+  padding-block-start: var(--ui-space-4);
+  border-block-start: 1px solid var(--color-border-muted);
+}
+
+.automation-plan-config h4 {
+  margin: 0;
+  color: var(--color-text);
+  font-size: var(--ui-size-base);
+}
+
+.automation-plan-config .automation-detail-fields,
+.automation-description-dialog .automation-plan-config .automation-description-full {
+  margin-block: var(--ui-space-2);
+}
+
+.automation-run-detail .automation-run-output {
+  max-block-size: min(40dvh, 24rem);
+}
+
+.automation-detail-panel .automation-receipts-panel {
+  display: flex;
+  flex: 1;
+  overflow: hidden;
+}
+
+.automation-receipts-panel .automation-run-browser {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.automation-receipts-panel .automation-run-list {
+  max-height: 100%;
+}
+
+.automation-receipts-panel .automation-run-detail {
+  overflow: auto;
+}
+
+.automation-run-detail:focus-visible {
+  outline: 2px solid var(--ui-focus);
+  outline-offset: -2px;
+}
+
+@media (max-width: 560px) {
+  .automation-receipts-panel .automation-run-browser {
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+}
+
+.automation-run-detail .automation-history-tasks {
+  list-style: none;
+  padding-inline-start: 0;
+}
+
+.automation-history-tasks li {
+  display: grid;
+  grid-template-columns: 0.4rem minmax(0, 1fr);
+  gap: var(--ui-space-2);
+  align-items: baseline;
+  padding-block: 2px;
+}
+
+.automation-history-tasks li::before {
+  content: '';
+  inline-size: 0.4rem;
+  block-size: 0.4rem;
+  border-radius: 50%;
+  background: var(--color-muted);
+}
+
+.automation-history-tasks li[data-state='failed']::before { background: var(--color-danger); }
+.automation-history-tasks li[data-state='unconfirmed']::before { background: var(--color-warning); }

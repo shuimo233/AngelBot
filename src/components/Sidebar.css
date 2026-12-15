@@ -1,13 +1,18 @@
 /* Workspace navigation owns its layout here; no legacy session-menu skin. */
-.sidebar { display: flex; flex-direction: column; height: 100%; overflow: hidden; background: var(--ui-subtle); border-right: 1px solid var(--color-border-muted); }
-.sidebar-identity { display: flex; align-items: center; gap: 10px; height: 64px; min-height: 64px; padding: 14px 20px; flex-shrink: 0; }
-.sidebar-profile-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 600; }
+.app-shell .sidebar { display: flex; flex-direction: column; height: 100%; overflow: hidden; background: var(--ui-navigation-plane); border-right: 1px solid var(--ui-navigation-line); color: var(--ui-morning-ink); }
+.sidebar-identity { display: flex; align-items: center; gap: 7px; height: 84px; min-height: 84px; padding: 14px 12px; flex-shrink: 0; }
+.sidebar-profile-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 500 22px/1.2 var(--ui-font-editorial); color: var(--ui-morning-ink); }
 .sidebar-quick-switch { display: flex; align-items: center; gap: 9px; min-height: 36px; margin: 12px 14px; padding: 0 10px; border: 1px solid var(--color-border-muted); border-radius: var(--radius-control); background: var(--ui-surface); color: var(--color-muted); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
 .sidebar kbd { margin-left: auto; font: inherit; font-size: 12px; color: var(--color-muted); }
 .sidebar-primary-nav { display: grid; gap: 4px; padding: 4px 12px 20px; border-bottom: 0; }
-.sidebar-primary-nav-item { display: flex; align-items: center; gap: 12px; min-height: 40px; padding: 0 12px; border: 0; border-radius: var(--radius-control); background: transparent; color: var(--color-text-secondary); font: inherit; font-size: 14px; font-weight: 400; text-align: left; cursor: pointer; }
-.sidebar-primary-nav-item.active { background: var(--ui-surface); color: var(--color-text); box-shadow: inset 2px 0 var(--color-accent); }
-.sidebar-primary-nav-item.active svg { color: var(--color-accent); }
+.sidebar-primary-nav-item { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 0 12px; border: 0; border-radius: var(--radius-control); background: transparent; color: var(--color-text-secondary); font: inherit; font-size: 15px; font-weight: 500; text-align: left; cursor: pointer; }
+.sidebar-primary-nav-item.active {
+  background: var(--ui-surface);
+  color: var(--color-text);
+  box-shadow: inset 2px 0 var(--ui-accent-text);
+  font-weight: var(--ui-weight-title);
+}
+.sidebar-primary-nav-item.active svg { color: var(--ui-accent-text); }
 .sidebar-primary-nav-item:hover, .sidebar-quick-switch:hover, .sidebar-settings:hover, .sidebar-add-project:hover, .sidebar-browse-projects:hover { background: var(--ui-hover); color: var(--color-text); }
 .sidebar-feedback { min-width: 0; max-height: min(35vh, 260px); flex-shrink: 0; overflow-y: auto; padding-inline: 12px; }
 .sidebar-section { flex: 1; min-height: 0; overflow-y: auto; padding: 0 12px 16px; }
@@ -25,8 +30,29 @@
 .app-shell[data-layout='B'] .sidebar-primary-nav-item[data-unread-reply]::after, .mobile-menu-btn[data-unread-reply]::after {
   inset-inline-end: 5px; top: 5px;
 }
+.sidebar-approval {
+  margin-inline-start: auto;
+  flex: none;
+  white-space: nowrap;
+  font: 500 12px/1.3 var(--ui-font-sans);
+  color: var(--ui-accent-text);
+}
+.app-shell[data-layout='B'] .sidebar-primary-nav-item[data-pending-approval],
+.mobile-menu-btn[data-pending-approval] {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  gap: 2px;
+}
+.app-shell[data-layout='B'] .sidebar-primary-nav-item .sidebar-approval,
+.mobile-menu-btn .sidebar-approval {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.15;
+}
 .session-item-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sidebar-project-heading { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; padding: 12px 8px 7px; background: var(--ui-subtle); }
+.sidebar-project-heading { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; padding: 12px 8px 7px; background: var(--ui-navigation-plane); }
 .sidebar-section-label { color: var(--color-muted); font-size: 12px; font-weight: 500; }
 .sidebar-add-project { display: flex; align-items: center; gap: 4px; min-height: 28px; padding: 2px 6px; border: 0; border-radius: var(--radius-control); background: transparent; color: var(--color-muted); font: inherit; font-size: 11px; cursor: pointer; }
 .sidebar-add-project > span:first-child { font-size: 16px; }
@@ -55,3 +81,7 @@
   .app-shell[data-layout='A'] .sidebar:not(.open) { visibility: hidden; }
 }
 @media (prefers-reduced-motion: reduce) { .sidebar { transition: none; } }
+
+.sidebar-brand-mark { width: 34px; height: 34px; object-fit: contain; flex: none; }
+.app-shell[data-layout="B"] .sidebar-brand-mark { display: none; }
+.sidebar button:focus-visible { outline: 2px solid var(--ui-morning-focus); outline-offset: -2px; }

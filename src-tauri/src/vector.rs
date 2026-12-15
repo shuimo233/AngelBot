@@ -29,31 +29,22 @@ pub fn is_relevant(similarity: f64, threshold: f64) -> bool {
     similarity >= threshold
 }
 
-/// Simple text embedding simulation using term frequency
-/// In production, this would call an embedding API
+/// Build an offline query embedding for hybrid search using term frequency.
 pub fn text_to_embedding(text: &str, dimensions: usize) -> Vec<f64> {
     let lowercase_text = text.to_lowercase();
-    let words: Vec<&str> = lowercase_text
+    let mut freq: HashMap<&str, f64> = HashMap::new();
+    let mut word_count = 0usize;
+    for word in lowercase_text
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
-        .collect();
-
-    let mut freq: HashMap<&str, f64> = HashMap::new();
-    for word in &words {
+    {
         *freq.entry(word).or_insert(0.0) += 1.0;
+        word_count += 1;
     }
 
-    // Normalize by total word count
-    let total = words.len() as f64;
-    if total > 0.0 {
-        for count in freq.values_mut() {
-            *count /= total;
-        }
-    }
-
-    // Simple hash-based embedding (for demo, not production quality)
     let mut embedding = vec![0.0; dimensions];
-    for (word, freq) in freq {
+    for (word, count) in freq {
+        let freq = count / word_count as f64;
         let hash = simple_hash(word);
         for i in 0..dimensions {
             // Distribute frequency across dimensions based on hash
@@ -78,22 +69,6 @@ fn simple_hash(s: &str) -> usize {
     s.bytes().fold(0usize, |acc, b| {
         acc.wrapping_mul(31).wrapping_add(b as usize)
     })
-}
-
-/// Calculate relevance scores between a query and multiple memories
-/// Returns a map of memory_id -> similarity_score
-pub fn batch_similarity_scores(
-    query_embedding: &[f64],
-    memory_embeddings: &[(String, Vec<f64>)],
-) -> HashMap<String, f64> {
-    let mut scores = HashMap::new();
-
-    for (id, embedding) in memory_embeddings {
-        let score = cosine_similarity(query_embedding, embedding);
-        scores.insert(id.clone(), score);
-    }
-
-    scores
 }
 
 /// Time-based fallback scoring when vectors are disabled
@@ -129,54 +104,6 @@ pub fn time_based_score(
     recency_score * recency_weight
         + frequency_score * frequency_weight
         + importance_score * importance_weight
-}
-
-// ─── Embedding Cache (Issue #30) ──────────────────────────────────────────────
-
-/// Look up an embedding in the cache by content hash.
-/// Returns (embedding_vec, dimension) if found and not expired.
-pub fn cache_lookup(
-    conn: &rusqlite::Connection,
-    content_hash: &str,
-    max_age_days: i64,
-) -> Option<(Vec<f32>, usize)> {
-    use rusqlite::params;
-    let cutoff = chrono::Utc::now().timestamp() - max_age_days * 86400;
-    conn.query_row(
-        "SELECT embedding, dimension FROM embedding_cache WHERE content_hash = ?1 AND last_accessed_at >= ?2",
-        params![content_hash, cutoff],
-        |r| {
-            let blob: Vec<u8> = r.get(0)?;
-            let dim: usize = r.get::<_, i32>(1)? as usize;
-            let embedding: Vec<f32> = blob
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
-            Ok((embedding, dim))
-        },
-    ).ok()
-}
-
-/// Store an embedding in the cache.
-pub fn cache_store(conn: &rusqlite::Connection, content_hash: &str, embedding: &[f32]) {
-    use rusqlite::params;
-    let blob: Vec<u8> = embedding.iter().flat_map(|f| f.to_le_bytes()).collect();
-    let now = chrono::Utc::now().timestamp();
-    let _ = conn.execute(
-        "INSERT OR REPLACE INTO embedding_cache (content_hash, embedding, dimension, created_at, last_accessed_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![content_hash, blob, embedding.len() as i32, now, now],
-    );
-}
-
-/// Clean up stale embedding cache entries (older than max_age_days).
-pub fn cache_cleanup(conn: &rusqlite::Connection, max_age_days: i64) -> Result<usize, String> {
-    let cutoff = chrono::Utc::now().timestamp() - max_age_days * 86400;
-    conn.execute(
-        "DELETE FROM embedding_cache WHERE last_accessed_at < ?1",
-        rusqlite::params![cutoff],
-    )
-    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -220,22 +147,6 @@ mod tests {
         // Check normalization
         let magnitude: f64 = emb.iter().map(|x| x * x).sum::<f64>().sqrt();
         assert!((magnitude - 1.0).abs() < 0.0001);
-    }
-
-    #[test]
-    fn test_batch_similarity() {
-        let query = vec![1.0, 0.0, 0.0];
-        let memories = vec![
-            ("mem1".to_string(), vec![1.0, 0.0, 0.0]), // identical
-            ("mem2".to_string(), vec![0.0, 1.0, 0.0]), // orthogonal
-            ("mem3".to_string(), vec![0.5, 0.5, 0.0]), // partial
-        ];
-
-        let scores = batch_similarity_scores(&query, &memories);
-
-        assert!((scores["mem1"] - 1.0).abs() < 0.0001);
-        assert!((scores["mem2"] - 0.0).abs() < 0.0001);
-        assert!(scores["mem3"] > 0.3 && scores["mem3"] < 0.8);
     }
 
     #[test]

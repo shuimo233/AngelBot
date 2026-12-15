@@ -1,4 +1,5 @@
-//! Host notification for newly completed, user-initiated workspace Main replies.
+//! Main conversation indicators. Only completed replies can send desktop notifications.
+//! A request for approval is derived from the current Main, never recorded as an unread reply.
 
 use super::foreground_message_contracts::Message;
 use super::settings;
@@ -67,6 +68,14 @@ pub(crate) struct ChatReplyTarget {
     workspace_id: String,
     session_id: String,
     message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kind: Option<TargetKind>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum TargetKind {
+    Approval,
 }
 
 /// Invoked within the transaction that promotes the final reply. Automation
@@ -122,6 +131,7 @@ fn unread_targets(
                 workspace_id: row.get(0)?,
                 session_id: row.get(1)?,
                 message_id: row.get(2)?,
+                kind: None,
             })
         })
         .map_err(|error| error.to_string())?;
@@ -133,7 +143,41 @@ pub(crate) fn get_unread_chat_replies_impl(
     state: &AppState,
 ) -> Result<Vec<ChatReplyTarget>, String> {
     let conn = state.db.lock().map_err(|error| error.to_string())?;
-    unread_targets(&conn, None)
+    let mut targets = unread_targets(&conn, None)?;
+    // A pending decision survives looking at the message. Project the same
+    // step ownership as load_pending_confirmation, without returning any text.
+    let mut query = conn
+        .prepare_cached(
+            "SELECT p.id, s.id, m.id
+           FROM projects p
+           JOIN sessions s ON s.id=p.active_session_id AND s.project_id=p.id
+           JOIN messages m ON m.session_id=s.id AND m.id=s.leaf_message_id
+           JOIN task_runs r ON r.session_id=s.id AND r.message_id=m.id
+          WHERE m.role='assistant' AND m.is_provisional=0
+            AND r.status='awaiting_confirmation' AND r.confirmation_state='pending'
+            AND NOT EXISTS(SELECT 1 FROM automation_runs a WHERE a.foreground_run_id=r.id)
+            AND EXISTS(
+              SELECT 1 FROM agent_steps x
+               WHERE x.session_id=s.id AND x.created_at=m.created_at AND x.success!=1
+                 AND (x.tool_output GLOB 'Confirmation required*'
+                      OR x.tool_output GLOB 'Error: Confirmation required*')
+            )",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = query
+        .query_map([], |row| {
+            Ok(ChatReplyTarget {
+                workspace_id: row.get(0)?,
+                session_id: row.get(1)?,
+                message_id: row.get(2)?,
+                kind: Some(TargetKind::Approval),
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    for row in rows {
+        targets.push(row.map_err(|e| e.to_string())?);
+    }
+    Ok(targets)
 }
 
 #[tauri::command]
@@ -148,7 +192,7 @@ pub(crate) fn mark_chat_reply_read_impl(
     target: &ChatReplyTarget,
 ) -> Result<bool, String> {
     let conn = state.db.lock().map_err(|error| error.to_string())?;
-    if !unread_targets(&conn, Some(&target.session_id))?.contains(target) {
+    if target.kind.is_some() || !unread_targets(&conn, Some(&target.session_id))?.contains(target) {
         return Ok(false);
     }
     conn.execute(
@@ -431,6 +475,67 @@ mod tests {
         assert!(unread_targets(&conn, None).unwrap().is_empty());
     }
 
+    #[test]
+    fn pending_main_is_a_live_decision_not_an_unread_reply() {
+        let state = main_state();
+        let unread = save_reply(&state, "old");
+        let _ = save_turn(
+            &state,
+            "ask",
+            crate::agent::AgentResponse::TextWithToolCalls {
+                text: "private approval".into(),
+                steps: vec![crate::agent::AgentStep {
+                    call_id: "once".into(),
+                    tool_name: "write_file".into(),
+                    arguments: serde_json::json!({"path":"weekly.md","content":"private notes"}),
+                    success: false,
+                    confirmation_required: true,
+                    confirmation_status: Some("pending".into()),
+                    output: "Confirmation required: write_file".into(),
+                    ..Default::default()
+                }],
+            },
+        );
+        let decision = ChatReplyTarget {
+            workspace_id: "personal".into(),
+            session_id: "personal-main".into(),
+            message_id: "ask".into(),
+            kind: Some(TargetKind::Approval),
+        };
+        let snapshot = || get_unread_chat_replies_impl(&state).unwrap();
+        assert_eq!(snapshot(), vec![unread.clone(), decision.clone()]);
+        assert_eq!(
+            serde_json::to_value(&decision).unwrap(),
+            serde_json::json!({
+                "workspaceId":"personal","sessionId":"personal-main","messageId":"ask","kind":"approval"
+            })
+        );
+        assert!(serde_json::to_value(&unread).unwrap().get("kind").is_none());
+        assert!(!mark_chat_reply_read_impl(&state, &decision).unwrap());
+        assert!(!claim_notification(&state, &decision).unwrap());
+        assert!(mark_chat_reply_read_impl(&state, &unread).unwrap());
+        let update = |sql| state.db.lock().unwrap().execute_batch(sql).unwrap();
+        for change in [
+             "UPDATE projects SET active_session_id=NULL WHERE id='personal'",
+             "UPDATE sessions SET leaf_message_id='old' WHERE id='personal-main'",
+             "UPDATE task_runs SET confirmation_state='none' WHERE message_id='ask'",
+             "UPDATE agent_steps SET tool_output='Confirmation rejected'",
+             "UPDATE messages SET is_provisional=1 WHERE id='ask'",
+             "INSERT INTO automations(id,title,prompt,trigger_kind,trigger_value,created_at,updated_at)
+              VALUES ('auto','test','test','daily','09:00',1,1);
+              INSERT INTO automation_runs(id,automation_id,status,started_at,foreground_run_id)
+              VALUES ('auto-run','auto','running',1,'ask')",
+        ] {
+            update("SAVEPOINT fixture");
+            update(change);
+            assert!(snapshot().is_empty(), "{change}");
+            update("ROLLBACK TO fixture; RELEASE fixture");
+        }
+        assert_eq!(snapshot(), vec![decision]);
+        crate::commands::message::cancel_agent_task_impl(&state, "personal-main", "ask").unwrap();
+        assert!(snapshot().is_empty());
+    }
+
     fn main_state() -> AppState {
         let state = crate::tests::test_app_state();
         prepare_main(&state);
@@ -444,6 +549,18 @@ mod tests {
     }
 
     fn save_reply(state: &AppState, id: &str) -> ChatReplyTarget {
+        save_turn(
+            state,
+            id,
+            crate::agent::AgentResponse::Text("private answer".into()),
+        )
+    }
+
+    fn save_turn(
+        state: &AppState,
+        id: &str,
+        response: crate::agent::AgentResponse,
+    ) -> ChatReplyTarget {
         let store = ForegroundRunStore::new(state.db.clone())
             .track_chat_reply(crate::agent::ToolCancellation::new());
         let run = store
@@ -458,16 +575,12 @@ mod tests {
                 now: 1,
             })
             .unwrap();
-        let projected = project_agent_response(
-            "private prompt",
-            crate::agent::AgentResponse::Text("private answer".into()),
-        )
-        .unwrap();
+        let projected = project_agent_response("private prompt", response).unwrap();
         store
-            .complete_with_mcp_revisions(&run, projected.clone(), &Default::default())
+            .complete_with_mcp_revisions(&run, projected.clone(), &Default::default(), &[])
             .unwrap();
         assert!(store
-            .complete_with_mcp_revisions(&run, projected, &Default::default())
+            .complete_with_mcp_revisions(&run, projected, &Default::default(), &[])
             .is_err());
         get_unread_chat_replies_impl(state).unwrap().pop().unwrap()
     }

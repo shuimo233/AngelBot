@@ -105,24 +105,9 @@ impl LlmProvider for AnthropicProvider {
         if !api_key.is_empty() {
             request = request.header("x-api-key", &api_key);
         }
-        let resp = transport::send_model_request(request)
-            .await
-            .map_err(|error| transport::request_failure(error, "Anthropic Messages"))?;
-
-        if !resp.status().is_success() {
-            return Err(transport::api_response_failure(resp, "Anthropic Messages").await);
-        }
-
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|error| transport::response_read_failure(error, "Anthropic Messages"))?;
-        let resp_json: Value = serde_json::from_slice(&bytes)
-            .map_err(|_| "Anthropic Messages 响应 JSON 格式无效。")?;
-        if let Some(failure) = transport::json_response_failure(&resp_json, "Anthropic Messages") {
-            return Err(failure);
-        }
-        self.parse_response(resp_json).map_err(Into::into)
+        let response = transport::send_checked_request(request, "Anthropic Messages").await?;
+        let value = transport::read_model_json(response, "Anthropic Messages").await?;
+        self.parse_response(value).map_err(Into::into)
     }
 }
 

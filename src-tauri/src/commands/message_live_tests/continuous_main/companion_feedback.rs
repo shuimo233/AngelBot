@@ -30,7 +30,7 @@ pub(super) async fn journey(
     factory: Arc<dyn Fn() -> Box<dyn LlmProvider> + Send + Sync>,
 ) -> Result<Value, String> {
     let db = root.join("companion.db");
-    let mut state = preference_test_state(&db);
+    let mut state = open_test_state(&db);
     let thinking = crate::llm::resolve_thinking_settings(model, None)?;
     let mut session = String::new();
     let mut rows = Vec::new();
@@ -42,7 +42,7 @@ pub(super) async fn journey(
     ] {
         if phase == "vent" {
             drop(state);
-            state = preference_test_state(&db);
+            state = open_test_state(&db);
         }
         if phase != "ask" {
             session = workspace(&state, root, phase)?;

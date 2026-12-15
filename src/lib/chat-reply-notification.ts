@@ -8,6 +8,8 @@ export interface ChatReplyTarget {
   workspaceId: string;
   sessionId: string;
   messageId: string;
+  /** Only explicit tool decisions can clear these targets. They are never unread replies. */
+  kind?: 'approval';
 }
 
 export function reportVisibleChatSession(sessionId: string | null): Promise<void> {
@@ -23,6 +25,7 @@ export function getUnreadChatReplies(): Promise<ChatReplyTarget[]> {
 }
 
 export function markChatReplyRead(target: ChatReplyTarget): Promise<boolean> {
+  if (target.kind === 'approval') return Promise.resolve(false);
   return invoke<boolean>('mark_chat_reply_read', { target });
 }
 

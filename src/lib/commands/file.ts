@@ -34,6 +34,28 @@ export async function readSessionFile(sessionId: string, path: string): Promise<
   }
 }
 
+export interface SessionPng {
+  dataUrl: string;
+  width: number;
+  height: number;
+}
+
+/** A transient, native-validated PNG for the workbench. Never accept remote URLs. */
+export async function readSessionPng(sessionId: string, path: string): Promise<SessionPng> {
+  const result = await invoke<SessionPng>('read_session_png', { sessionId, path }).catch((error: unknown) => {
+    if (error instanceof Error) throw error;
+    throw new Error(typeof error === 'string' ? error : '无法读取当前会话的图片。');
+  });
+  const prefix = 'data:image/png;base64,';
+  if (typeof result?.dataUrl !== 'string' || !result.dataUrl.startsWith(prefix + 'iVBORw0KGgo')
+    || result.dataUrl.length > prefix.length + Math.ceil(16 * 1024 * 1024 / 3) * 4
+    || ![result.width, result.height].every(side => Number.isInteger(side) && side > 0 && side <= 8192)
+    || result.width * result.height > 16 * 1024 * 1024) {
+    throw new Error('未收到有效的 PNG 预览。');
+  }
+  return result;
+}
+
 export function listWorkDir(sessionId: string, path = ''): Promise<WorkDirEntry[]> {
   return invoke<WorkDirEntry[]>('list_work_dir', { sessionId, path });
 }

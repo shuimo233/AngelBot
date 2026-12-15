@@ -12,6 +12,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:desktop": "python scripts/desktop_e2e.py",
+    "project:check": "python -B -X utf8 scripts/project_status.py",
+    "desktop:build": "python -B -X utf8 scripts/release.py desktop",
     "release:check": "python scripts/release.py check",
     "release:build": "npm run release:check && tauri build --bundles nsis",
     "postrelease:build": "python scripts/release.py link-windows-build"
@@ -24,6 +26,7 @@
     "@tauri-apps/plugin-process": "^2.3.1",
     "@tauri-apps/plugin-updater": "^2.11.0",
     "diff": "8.0.4",
+    "mdast-util-from-markdown": "^2.0.3",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-markdown": "^10.1.0",

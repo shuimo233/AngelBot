@@ -10,6 +10,8 @@ export interface SkillManifest {
   dependencies: string[];
   permissions: string[];
   prompts?: Array<{ name: string; content: string }>;
+  enabled?: boolean;
+  source?: string | null;
 }
 
 export interface SkillAction {
@@ -21,6 +23,14 @@ export interface SkillAction {
 
 export function getSkills(): Promise<SkillManifest[]> {
   return invoke<SkillManifest[]>('get_skills');
+}
+
+export function setSkillEnabled(skillId: string, enabled: boolean): Promise<void> {
+  return invoke('set_skill_enabled', { skillId, enabled });
+}
+
+export function getSkillSource(skillId: string): Promise<{text: string; truncated: boolean}> {
+  return invoke('get_skill_source', { skillId });
 }
 
 export function loadSkills(directory: string): Promise<number> {

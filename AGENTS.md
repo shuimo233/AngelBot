@@ -67,6 +67,9 @@ Use `python scripts/verify.py` as the canonical test entry point.
 - Run `full` after intended code edits and review findings are resolved, for
   milestone acceptance and before a code handoff, commit or CI-readiness claim.
   A full pass is a verification gate, not an instruction to end ongoing work.
+- After verifying a change to the desktop app's appearance or behavior, rebuild
+  and update the user's local desktop copy. Verify that their usual launch
+  path resolves to the new executable by comparing it with the build output.
 - Documentation/instruction-only work that does not change executable code,
   dependencies, build or CI configuration uses diff hygiene, reference checks
   and applicable document/skill validators instead of rebuilding the app. Do not

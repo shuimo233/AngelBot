@@ -19,6 +19,7 @@
 }
 .project-entry-copy > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-muted); font: 13px/1.6 var(--ui-font-sans); }
 .project-entry-action { flex-shrink: 0; color: var(--color-muted); font-size: 12px; }
+.project-entry[data-pending-approval] .project-entry-action { color: var(--ui-accent-text); font-weight: 500; }
 .projects-empty { padding: 48px 0; color: var(--color-muted); line-height: 1.8; }
 .projects-error { margin: 20px 0; padding: 12px; border-left: 2px solid var(--ui-danger); background: var(--ui-danger-soft); color: var(--ui-danger); }
 .projects-page button:disabled { opacity: .6; cursor: wait; }

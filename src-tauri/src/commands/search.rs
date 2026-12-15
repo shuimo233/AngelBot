@@ -44,7 +44,6 @@ pub fn hybrid_search_memories(
     vector_weight: Option<f64>,
     limit: Option<usize>,
 ) -> Result<Vec<fts::HybridSearchResult>, String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
     let weight = vector_weight.unwrap_or(0.5);
     // Generate query embedding using TF (real API would be better but adds latency)
     let embedding = crate::vector::text_to_embedding(&query, 128);
@@ -53,5 +52,6 @@ pub fn hybrid_search_memories(
         v.resize(1536, 0.0);
         v
     };
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
     fts::hybrid_search_memories(&conn, &query, &query_f32, weight, limit.unwrap_or(20))
 }

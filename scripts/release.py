@@ -9,12 +9,16 @@ updater key; the private signing key is never written to disk by this script.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
+from datetime import datetime, timezone
 from pathlib import Path
 
 
@@ -191,40 +195,146 @@ def write_updater_config(output: Path, public_key: str) -> None:
     output.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
+def file_hash(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def set_shortcut(link: Path, target: Path) -> None:
+    """Replace the shortcut only after Windows can resolve the new one."""
+    link.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=link.parent) as directory:
+        pending = Path(directory) / link.name
+        subprocess.run([
+            "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+            "$ErrorActionPreference = 'Stop'; $shell = New-Object -ComObject WScript.Shell; "
+            "$link = $shell.CreateShortcut($env:BUILD_SHORTCUT); "
+            "$link.TargetPath = $env:BUILD_DESTINATION; $link.WorkingDirectory = (Get-Location).Path; "
+            "$link.Save(); if ($shell.CreateShortcut($env:BUILD_SHORTCUT).TargetPath "
+            "-ne $env:BUILD_DESTINATION) {throw 'Shortcut target mismatch'}",
+        ], cwd=target.parent, env={**os.environ, "BUILD_SHORTCUT": str(pending),
+                                  "BUILD_DESTINATION": str(target)}, check=True)
+        pending.replace(link)
+
+
 def link_windows_build() -> int:
+    """Packaging an installer must never change the daily desktop binary."""
     if os.name != "nt":
         return 0
-    release = ROOT / "src-tauri/target/release"
+    target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "src-tauri/target")
+    folder = target.resolve() / "release/bundle/nsis"
+    if not folder.is_dir() or not any(folder.glob("*.exe")):
+        raise FileNotFoundError(f"NSIS installer not found in {folder}")
+    set_shortcut(ROOT / "dist/windows/installers/Installers (default NSIS).lnk", folder)
+    return 0
+
+
+# Both notification implementations recognize this suffix for an unpackaged app.
+LOCAL_EXE = Path("target/release/angelbot.exe")
+DAILY_LINK = "AngelBot (default release).lnk"
+
+
+def desktop_revision() -> tuple[str, str]:
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", *args], cwd=ROOT, text=True, encoding="utf-8").strip()
+
+    if git("status", "--porcelain", "--untracked-files=all"):
+        raise RuntimeError("Commit the verified changes before building the daily desktop.")
+    return git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}")
+
+
+def install_desktop(release: Path, output: Path, revision: tuple[str, str]) -> None:
+    """Keep the last working directory intact until the replacement is verified."""
+    current = output / "current"
+    output.mkdir(parents=True, exist_ok=True)
+    if current.is_symlink() or (current.exists() and not current.is_dir()):
+        raise RuntimeError(f"Expected a local directory at {current}")
+    source = release / "angelbot.exe"
+    now = datetime.now(timezone.utc)
+    metadata = {
+        "version": load_json(PACKAGE_JSON)["version"], "commit": revision[0], "tree": revision[1],
+        "built_at": now.isoformat(), "sha256": file_hash(source),
+    }
+    link = output / DAILY_LINK
+    old_exe = current / LOCAL_EXE
+    old_hash = file_hash(old_exe) if old_exe.is_file() else None
+    if old_hash == metadata["sha256"]:
+        try:
+            old = load_json(current / "build.json")
+            datetime.fromisoformat(old["built_at"]).astimezone()
+        except (OSError, ValueError, TypeError, KeyError, OverflowError):
+            old = {}
+        if all(old.get(k) == metadata[k] for k in ("version", "commit", "tree", "sha256")):
+            set_shortcut(link, old_exe)
+            print(f"Already current: {revision[0][:10]}")
+            return
+    with tempfile.TemporaryDirectory(dir=output) as folder:
+        staged = Path(folder) / "current"
+        exe = staged / LOCAL_EXE
+        exe.parent.mkdir(parents=True)
+        shutil.copy2(source, exe)
+        if file_hash(exe) != metadata["sha256"]:
+            raise RuntimeError("Desktop copy failed verification")
+        resources = exe.parent / "_up_"
+        resources.mkdir()
+        for name in ("LICENSE", "THIRD_PARTY_NOTICES.txt"):
+            shutil.copy2(ROOT / name, resources / name)
+        (staged / "build.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+        previous = None
+        if current.exists():
+            label = old_hash[:10] if old_hash else "incomplete"
+            previous = output / "previous" / f"{now:%Y%m%d-%H%M%S%f}-{label}"
+            previous.parent.mkdir(exist_ok=True)
+            current.rename(previous)
+        try:
+            staged.rename(current)
+            set_shortcut(link, current / LOCAL_EXE)
+        except BaseException:
+            if not staged.exists() and current.exists():
+                current.rename(staged)
+            if previous is not None:
+                previous.rename(current)
+            raise
+    print(f"Desktop {metadata['version']} @ {revision[0][:10]}  {metadata['sha256']}\n{current / LOCAL_EXE}")
+
+
+def build_desktop() -> int:
+    if os.name != "nt":
+        raise RuntimeError("The local desktop build requires Windows.")
+    if errors := check_release(None):
+        raise RuntimeError("\n".join(errors))
+    revision = desktop_revision()
     output = ROOT / "dist/windows"
-    # These links refer to the normal local release, including when the caller
-    # has built a separate target. Keep both names explicit about that distinction.
-    for name, target in (
-        ("AngelBot (default release).lnk", release / "angelbot.exe"),
-        ("Installers (default NSIS).lnk", release / "bundle/nsis"),
-    ):
-        link = output / name
-        if not target.exists():
-            link.unlink(missing_ok=True)
-            continue
-        output.mkdir(parents=True, exist_ok=True)
-        result = subprocess.run([
-            "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-            "$ErrorActionPreference = 'Stop'; "
-            "$link = (New-Object -ComObject WScript.Shell).CreateShortcut($env:BUILD_SHORTCUT); "
-            "$link.TargetPath = $env:BUILD_DESTINATION; "
-            "$link.WorkingDirectory = (Get-Location).Path; $link.Save()",
-        ], cwd=release, env={**os.environ, "BUILD_SHORTCUT": str(link), "BUILD_DESTINATION": str(target)})
-        if result.returncode:
-            return result.returncode
-        print(f"{link.relative_to(ROOT)} -> {target}")
+    target_dir = ROOT / "src-tauri/target/local-desktop"
+    # This command always builds the normal profile. Never infer a deliverable from
+    # whichever trial, test executable or installer happened to be created last.
+    # If Cargo selects a different target triple, fail rather than relabel an old binary.
+    cached = target_dir / "release/angelbot.exe"
+    if cached.resolve() != cached:
+        raise RuntimeError("Refusing a redirected local build cache")
+    cached.unlink(missing_ok=True)
+    subprocess.run(["npm.cmd", "run", "tauri", "--", "build", "--no-bundle"], cwd=ROOT,
+                   env={**os.environ, "CARGO_TARGET_DIR": str(target_dir),
+                        "ANGELBOT_LOCAL_MARKS": "1"}, check=True)
+    if desktop_revision() != revision:
+        raise RuntimeError("Source changed during the build. Keeping the previous desktop.")
+    if not cached.is_file():
+        raise FileNotFoundError(f"Expected fresh desktop executable at {cached}")
+    subprocess.run([
+        "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+        "if (Get-Process -Name angelbot -ErrorAction SilentlyContinue | "
+        "Where-Object Path -eq $env:DAILY_APP) {throw 'Exit the daily AngelBot before updating'}",
+    ], env={**os.environ, "DAILY_APP": str(output / "current" / LOCAL_EXE)}, check=True)
+    install_desktop(target_dir / "release", output, revision)
     return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="command", required=True)
-    subcommands.add_parser("link-windows-build", help="expose the normal local Windows release outputs in dist/windows")
+    subcommands.add_parser("link-windows-build", help="link the installer output without changing the daily app")
 
+    subcommands.add_parser("desktop", help="build, verify and update the daily Windows app")
     check_parser = subcommands.add_parser("check", help="validate release invariants")
     check_parser.add_argument("--tag", help="require this release tag to match the project version")
     check_parser.add_argument(
@@ -240,6 +350,8 @@ def main() -> int:
     write_parser.add_argument("--output", type=Path, default=DEFAULT_RELEASE_CONFIG)
     args = parser.parse_args()
 
+    if args.command == "desktop":
+        return build_desktop()
     if args.command == "link-windows-build":
         return link_windows_build()
 

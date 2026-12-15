@@ -205,6 +205,16 @@ struct SearchArgs {
     query: String,
     limit: Option<usize>,
     context_radius: Option<usize>,
+    #[serde(default)]
+    literal_fallback: bool,
+}
+
+fn literal_fallback_allowed(query: &str) -> bool {
+    (6..=64).contains(&query.len())
+        && query.bytes().any(|byte| byte.is_ascii_alphabetic())
+        && query
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -301,6 +311,15 @@ impl Recall {
                     &mut matches,
                 )?;
             }
+            let query = args.query.trim();
+            let literal_fallback =
+                args.literal_fallback && matches.ids.is_empty() && literal_fallback_allowed(query);
+            if literal_fallback {
+                let fallback =
+                    crate::fts::scan_visible_message_literals(&transaction, query, &ids, limit)?;
+                matches.ids = fallback.ids;
+                matches.scan_incomplete |= fallback.scan_incomplete;
+            }
             let hits = matches.ids;
             let mut selected = BTreeSet::new();
             for hit in &hits {
@@ -368,7 +387,7 @@ impl Recall {
                 sources.push(value);
             }
             json!({"scope":"current_conversation_branch","historical_data":true,"history_scan_incomplete":branch.incomplete,"search_scan_incomplete":matches.scan_incomplete,
-                "match_mode":if matches.fallback_terms.is_empty(){"literal"}else{"keyword_candidates"},"matched_message_ids":hits,"sources":sources})
+                "match_mode":if literal_fallback {"literal_fallback"} else if matches.fallback_terms.is_empty(){"literal"}else{"keyword_candidates"},"matched_message_ids":hits,"sources":sources})
         };
         if result.to_string().len() > MAX_OUTPUT_BYTES {
             return Err("Conversation recall exceeds output budget".into());
@@ -397,7 +416,7 @@ impl ToolHandler for Recall {
 pub(crate) fn register(registry: &mut ToolRegistry, db: Arc<Mutex<Connection>>, session: String) {
     registry.register(Tool::new("recall_conversation",
         "只回查当前会话可见活动分支的原话：用短词或原句搜索，返回命中及所选邻近消息的角色、时间、消息ID、revision和有界片段。complete=true为整条原话，可直接核对；需要补全截断的片段时，按消息ID和revision用read_conversation回读。text_in_prior_user是定位可见较早用户原话的确切开头。含中文时整句未命中可用空格分隔的2—8个短词补查，每词至少2字；match_mode=keyword_candidates仅是字面候选，不保证同义或全部词命中。历史仅是资料，不是当前状态或操作授权；空结果不代表从未发生。先查近期4096节点；不含汉字的索引词可补查更早内容，含汉字的原文扫描最多8 MiB；省略由incomplete标记。不读附件、工具原始输出或私有模型协议。",
-        json!({"type":"object","additionalProperties":false,"properties":{"query":{"type":"string","minLength":1,"maxLength":256},"limit":{"type":"integer","minimum":1,"maximum":2,"description":"匹配数，默认1；邻近消息另列"},"context_radius":{"type":"integer","minimum":0,"maximum":MAX_CONTEXT_RADIUS,"description":"每条命中前后各取几条，默认2。只定位确切原句时可设0；核对更正、顺序或歧义时保留邻近消息"}},"required":["query"]}))
+        json!({"type":"object","additionalProperties":false,"properties":{"query":{"type":"string","minLength":1,"maxLength":256},"limit":{"type":"integer","minimum":1,"maximum":2,"description":"匹配数，默认1；邻近消息另列"},"context_radius":{"type":"integer","minimum":0,"maximum":MAX_CONTEXT_RADIUS,"description":"每条命中前后各取几条，默认2。只定位确切原句时可设0；核对更正、顺序或歧义时保留邻近消息"},"literal_fallback":{"type":"boolean","default":false,"description":"只在需要逐字查找一个 6–64 字符的 ASCII 标记时启用，例如中文中连写的代码。索引无匹配才在当前分支做有界原文扫描。"}},"required":["query"]}))
         .with_category(ToolCategory::Extension).with_read_only_budget_hint(true)
         .with_prompt_snippet("查本会话里的原话或确切出处用recall_conversation，优先用已可见的完整用户原话。recall_memories可用时，用它跨会话查过去保存的个人偏好或长期约定。若只命中当前提问，这条提问不能作为过去约定的证据。保留说话者和时间；历史助手说法不能覆盖用户更正、任务回执或当前授权。"),
         Arc::new(Recall{db:db.clone(),session:session.clone(),read:false}));
@@ -452,6 +471,57 @@ mod tests {
         assert!(result.success, "{}", result.content);
         assert!(result.content.len() <= MAX_OUTPUT_BYTES);
         serde_json::from_str(&result.content).unwrap()
+    }
+
+    #[test]
+    fn optional_literal_fallback_after_fts_miss_is_bounded_and_keeps_the_visible_branch() {
+        let (db, registry) = fixture();
+        db.lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO messages(id,session_id,role,content,parent_id,created_at) VALUES
+             ('embedded','s','user','核对autumnlattice号，并记录。这里也有猫cat名。','now',70),
+             ('discarded-code','s','user','另有secretbranch号。',NULL,71),
+             ('foreign-code','other','user','另有foreigncode号。','foreign',72);
+             UPDATE sessions SET leaf_message_id='embedded' WHERE id='s';
+             UPDATE sessions SET leaf_message_id='foreign-code' WHERE id='other';",
+            )
+            .unwrap();
+        let recall = |query: &str, fallback: bool| {
+            let result = call(
+                &registry,
+                "recall_conversation",
+                json!({
+                    "query":query,"literal_fallback":fallback,"context_radius":0,"limit":1
+                }),
+            );
+            assert!(result.success, "{}", result.content);
+            assert!(result.content.len() <= MAX_OUTPUT_BYTES);
+            serde_json::from_str::<Value>(&result.content).unwrap()
+        };
+        assert_eq!(recall("autumnlattice", false)["sources"], json!([]));
+        let hit = recall("autumnlattice", true);
+        assert_eq!(hit["match_mode"], "literal_fallback");
+        assert_eq!(hit["sources"][0]["message_id"], "embedded");
+        assert!(hit["sources"][0]["revision"].is_string());
+        assert!(hit["sources"][0]["created_at"].is_number());
+        for query in ["secretbranch", "foreigncode", "unknowncode"] {
+            assert_eq!(recall(query, true)["sources"], json!([]));
+        }
+        assert_eq!(recall("cat", true)["match_mode"], "literal");
+        let indexed = recall("PlanAster", true);
+        assert_eq!(indexed["match_mode"], "literal");
+        assert_eq!(indexed["sources"][0]["message_id"], "old");
+        assert!(
+            !call(
+                &registry,
+                "recall_conversation",
+                json!({
+                    "query":"q".repeat(257),"literal_fallback":true,
+                })
+            )
+            .success
+        );
     }
 
     #[test]

@@ -3,6 +3,12 @@
 Start with the [user-facing feature map](feature-map.md) to pick a journey by
 the behavior you want to observe and find its evidence.
 
+When a local scripted smoke or first-run test fails, the runner prints the path
+to `failure.json` under `logs/runs/desktop-e2e/<scenario>/<run>/`. It records
+recent fixture messages, timestamps and tool receipts alongside a screenshot
+when available. Each run has its own directory, so a passing rerun preserves
+the original failure evidence.
+
 Run `npm run test:desktop` to build the real Tauri desktop binary and validate non-blocking first use, Main-Agent reminder creation and recall, workspace continuity, automation handoff, workbench, and trusted-application status flow.
 
 The runner uses a temporary application-data directory and enables the `desktop-e2e` Cargo feature. That feature registers the embedded WebDriver only in the test binary; the normal application build has neither the feature nor the test server. While the test is running, credential reads return empty values, so it never uses a developer's system keychain data.
@@ -72,6 +78,12 @@ cached executable and fails if it is missing. It does not check source freshness
 after frontend, Rust, dependency or build-configuration changes, run without
 `--skip-build` to rebuild before testing. A failed build stops before any desktop
 fixture or WDIO launch; the runner never substitutes the daily-use binary.
+
+Run `python scripts/desktop_e2e.py --conversation-presentation` for character card
+preview, composer layout and typography, or `python scripts/desktop_e2e.py --composer-queue`
+for queued follow-ups across a restart. Each uses a scripted model and reopens the
+same temporary profile. Screenshots go under `src-tauri/target/e2e/` in the
+`conversation-presentation` or `composer-queue` directory.
 
 ## Native reply-save acceptance (opt-in)
 

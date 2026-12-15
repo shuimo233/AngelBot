@@ -3,10 +3,11 @@ import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { chatgptPlanStatus, chatgptPlanSignIn, chatgptPlanChangeAccount, chatgptPlanModels, chatgptPlanCancelSignIn, chatgptPlanDisconnect, testModelConnection, saveApiConfig } from '$lib/commands/settings';
 import { useSettingsStore } from '$stores/settings';
+import { useThemeStore } from '$stores/theme';
 import { useConversationModelOptionsStore } from '$stores/conversationModelOptions';
 import { useThinkingEffortStore } from '$stores/thinkingEffort';
 import type { ApiConfig } from '$types';
-import { getProviderMeta } from '$lib/providers';
+import { ALL_PROVIDERS, getProviderMeta } from '$lib/providers';
 import { ApiSettings } from './ApiSettings';
 
 vi.mock('$lib/commands/settings', () => ({
@@ -29,7 +30,9 @@ async function openConnection(user: ReturnType<typeof userEvent.setup>, provider
     ? '配置当前连接' : getProviderMeta(provider).name;
   await user.click(screen.getByRole('button', { name }));
   await confirmDiscard();
-  return screen.findByRole('dialog', { name: `${getProviderMeta(provider).name}连接` });
+  const dialog = await screen.findByRole('dialog', { name: `${getProviderMeta(provider).name}连接` });
+  await waitFor(() => expect(within(dialog).getByRole('button', { name: '返回' })).toHaveFocus());
+  return dialog;
 }
 
 describe('ApiSettings', () => {
@@ -59,6 +62,89 @@ describe('ApiSettings', () => {
     });
   });
 
+  it('keeps local brand marks decorative and tied to each service, including after a theme change', () => {
+    const original = useThemeStore.getState().resolvedTheme;
+    const { container } = render(<ApiSettings />);
+    const current = screen.getByRole('region', { name: '当前连接' });
+    const directory = screen.getByRole('region', { name: '服务商' });
+    for (const { id, name } of ALL_PROVIDERS) {
+      const entry = id === 'anthropic' ? current : within(directory).getByRole('button', { name });
+      const mark = entry.querySelector('[data-mark]');
+      expect(mark).toHaveAttribute('data-mark', id);
+      expect(mark).toHaveAttribute('aria-hidden', 'true');
+      const icon = mark?.querySelector('img');
+      if (id === 'custom') {
+        expect(icon).toBeNull();
+        expect(mark?.querySelector('svg')).not.toBeNull();
+      } else {
+        expect(icon).toHaveAttribute('alt', '');
+        expect(mark).not.toHaveAttribute('data-artwork');
+        expect(decodeURIComponent(icon?.getAttribute('src') ?? '')).toMatch(/<text [^>]+>[A-Z]{1,2}<\/text>/);
+        expect(icon?.getAttribute('src')).toMatch(/^\/(?!\/)|^data:image\//);
+      }
+    }
+    const openAiMark = container.querySelector('[data-mark="openai"] img');
+    const src = openAiMark?.getAttribute('src');
+    try {
+      act(() => useThemeStore.setState({ resolvedTheme: original === 'light' ? 'dark' : 'light' }));
+      expect(openAiMark?.getAttribute('src')).not.toBe(src);
+    } finally {
+      act(() => useThemeStore.setState({ resolvedTheme: original }));
+    }
+  });
+
+  it('finds a vendor by model or alias, preserves search on return, and clears it with Escape', async () => {
+    const user = userEvent.setup();
+    useSettingsStore.setState(state => ({ apiConfig: state.activeApiConfig }));
+    render(<ApiSettings />);
+    const directory = within(screen.getByRole('region', { name: '服务商' }));
+    const search = directory.getByRole('searchbox', { name: '搜索厂商或模型' });
+    expect(directory.getAllByRole('button')).toHaveLength(ALL_PROVIDERS.length - 1);
+    const group = (name: string) => within(directory.getByRole('group', { name }));
+    expect(group('模型厂商').getByRole('button', { name: 'DeepSeek' })).toBeEnabled();
+    expect(group('托管与聚合').getByRole('button', { name: 'OpenRouter' })).toBeEnabled();
+    expect(group('本地与自定义').getByRole('button', { name: '自定义 API' })).toBeEnabled();
+    await user.type(search, '千问');
+    expect(directory.getAllByRole('group')).toHaveLength(1);
+    const qwen = directory.getByRole('button', { name: getProviderMeta('qwen').name });
+    await user.click(qwen);
+    expect(screen.getByRole('dialog').querySelector('[data-mark]')).toHaveAttribute('data-mark', 'qwen');
+    expect(document.querySelector('.model-current [data-mark]')).toHaveAttribute('data-mark', 'anthropic');
+    expect(screen.getByLabelText('API 地址')).toHaveValue(getProviderMeta('qwen').defaultBaseUrl);
+    expect(screen.getByLabelText('API Key')).toHaveValue('');
+    expect(screen.getByRole('button', { name: '测试连接' })).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: '返回' }));
+    await waitFor(() => expect(qwen).toHaveFocus());
+    expect(search).toHaveValue('千问');
+    await user.clear(search);
+    await user.type(search, 'grok');
+    expect(directory.getByRole('button', { name: getProviderMeta('xai').name })).toBeEnabled();
+    await user.type(search, ' missing');
+    expect(directory.getByRole('status')).toHaveTextContent('没有匹配');
+    await user.keyboard('{Escape}');
+    expect(search).toHaveValue('');
+    expect(testModelConnection).not.toHaveBeenCalled();
+    expect(saveApiConfig).not.toHaveBeenCalled();
+  });
+
+  it('isolates the selected connection and sends its own model, endpoint and credential for a test only', async () => {
+    const user = userEvent.setup();
+    useSettingsStore.setState(state => ({ apiConfig: state.activeApiConfig }));
+    render(<ApiSettings />);
+    const meta = getProviderMeta('moonshot');
+    await openConnection(user, meta.id);
+    await user.click(screen.getByRole('button', { name: '生成参数' }));
+    expect(screen.queryByRole('spinbutton', { name: /Temperature/ })).toBeNull();
+    await user.click(screen.getByRole('button', { name: '返回模型设置' }));
+    await user.type(screen.getByLabelText('API Key'), 'isolated-example');
+    await user.click(screen.getByRole('button', { name: '测试连接' }));
+    expect(testModelConnection).toHaveBeenCalledWith(expect.objectContaining({
+      provider: 'moonshot', model: meta.models[0].value, base_url: meta.defaultBaseUrl, api_key: 'isolated-example',
+    }));
+    expect(useSettingsStore.getState().activeApiConfig.provider).toBe('anthropic');
+    expect(saveApiConfig).not.toHaveBeenCalled();
+  });
+
   it('keeps the connection test unavailable until required credentials exist', async () => {
     const user = userEvent.setup();
     render(<ApiSettings />);
@@ -84,12 +170,12 @@ describe('ApiSettings', () => {
     await openConnection(user);
     expect(screen.getByLabelText('API Key')).toHaveAccessibleDescription('密钥保存在系统凭据库。');
     expect(screen.getByLabelText('API 地址')).toBeVisible();
-    expect(screen.getByLabelText('模型标识')).toBeVisible();
+    expect(screen.getByLabelText('默认模型')).toBeVisible();
     expect(screen.getByRole('button', { name: '测试连接' })).toBeDisabled();
     expect(screen.getByRole('region', { name: '连接测试' })).toContainElement(screen.getByRole('button', { name: '保存' }));
     await openConnection(user, 'openai');
     expect(screen.getByRole('combobox', { name: '协议' })).toBeEnabled();
-    expect(screen.getByRole('combobox', { name: '选择模型' })).toBeEnabled();
+    expect(screen.getByRole('combobox', { name: '默认模型' })).toBeEnabled();
     expect(screen.queryByRole('spinbutton', { name: '最大输出 Token' })).not.toBeInTheDocument();
     expect(saveApiConfig).not.toHaveBeenCalled();
   });
@@ -116,12 +202,28 @@ describe('ApiSettings', () => {
     expect(saveApiConfig).not.toHaveBeenCalled();
   });
 
+  it('asks for a required custom endpoint before the secret bound to it', async () => {
+    const user = userEvent.setup();
+    render(<ApiSettings />);
+    await openConnection(user, 'custom');
+    const endpoint = screen.getByLabelText('API 地址');
+    const key = screen.getByLabelText('API Key');
+    expect(endpoint.compareDocumentPosition(key) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    await user.type(endpoint, 'https://gateway.example/v1');
+    await user.type(key, 'synthetic-custom-key');
+    await user.type(screen.getByRole('combobox', { name: '默认模型' }), 'my-model');
+    await user.click(screen.getByRole('button', { name: '测试连接' }));
+    expect(testModelConnection).toHaveBeenCalledWith(expect.objectContaining({
+      base_url: 'https://gateway.example/v1', api_key: 'synthetic-custom-key', model: 'my-model',
+    }));
+  });
+
   it('keeps connection fields visible and edits generation parameters in a keyboard-accessible draft dialog', async () => {
     const user = userEvent.setup();
     useSettingsStore.setState(state => ({ apiConfig: { ...state.apiConfig, hasApiKey: true, credentialSource: 'keychain' } }));
     render(<ApiSettings />);
     await openConnection(userEvent.setup());
-    expect(screen.getByLabelText('模型标识')).toBeVisible();
+    expect(screen.getByLabelText('默认模型')).toBeVisible();
     const endpoint = screen.getByLabelText('API 地址');
     expect(endpoint).toBeVisible();
     await user.type(endpoint, '/gateway');
@@ -160,16 +262,20 @@ describe('ApiSettings', () => {
     render(<ApiSettings />);
     await openConnection(userEvent.setup());
     await openConnection(user, 'deepseek');
-    const choices = screen.getByRole('combobox', { name: '选择模型' });
-    const available = within(choices).getAllByRole('option').filter((option) => !option.hasAttribute('disabled'));
-    expect(available.length).toBeGreaterThan(1);
-    const selected = available[1] as HTMLOptionElement;
-    await user.selectOptions(choices, selected.value);
-    expect(screen.getByLabelText('模型标识')).toHaveValue(selected.value);
-    await user.clear(screen.getByLabelText('模型标识'));
-    await user.type(screen.getByLabelText('模型标识'), 'custom-new-model');
-    expect(choices).toHaveValue('');
-    expect(screen.getByLabelText('模型标识')).toHaveValue('custom-new-model');
+    const choices = screen.getByRole('combobox', { name: '默认模型' });
+    await user.click(choices);
+    await user.keyboard('{ArrowDown}{ArrowDown}{Enter}');
+    expect(choices).toHaveValue('deepseek-flash');
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+    await user.clear(choices);
+    await user.type(choices, 'custom-new-model');
+    expect(choices).toHaveValue('custom-new-model');
+    await user.tab();
+    await user.click(choices);
+    await user.keyboard('{Escape}');
+    expect(screen.getByRole('dialog', { name: /DeepSeek.*连接/ })).toBeVisible();
+    expect(choices).toHaveFocus();
+    expect(useSettingsStore.getState().apiConfig.model).toBe('custom-new-model');
     expect(saveApiConfig).not.toHaveBeenCalled();
   });
 
@@ -193,8 +299,8 @@ describe('ApiSettings', () => {
     expect(useThinkingEffortStore.getState().effort).toBe('ultra');
     expect(useConversationModelOptionsStore.getState().defaultFastMode).toBe(false);
     expect(saveApiConfig).not.toHaveBeenCalled();
-    await user.clear(screen.getByLabelText('模型标识'));
-    await user.type(screen.getByLabelText('模型标识'), 'unconfirmed-model');
+    await user.clear(screen.getByLabelText('默认模型'));
+    await user.type(screen.getByLabelText('默认模型'), 'unconfirmed-model');
     expect(screen.queryByRole('radiogroup', { name: '默认快速模式' })).not.toBeInTheDocument();
     expect(screen.queryByRole('radiogroup', { name: '默认思考强度' })).not.toBeInTheDocument();
   });
@@ -227,16 +333,17 @@ describe('ApiSettings', () => {
     await openConnection(user, 'openai');
     await user.selectOptions(screen.getByLabelText('认证方式'), 'chatgpt_plan');
     await waitFor(() => expect(chatgptPlanModels).toHaveBeenCalledOnce());
-    expect(screen.getByRole('combobox', { name: '选择模型' })).toBeDisabled();
-    expect(screen.getByRole('option', { name: '正在读取账号模型…' })).toBeInTheDocument();
-    await user.clear(screen.getByLabelText('模型标识'));
-    await user.type(screen.getByLabelText('模型标识'), 'manual-authorized-model');
+    expect(screen.getByRole('combobox', { name: '默认模型' })).toHaveAccessibleDescription('正在读取账号模型…');
+    await user.clear(screen.getByLabelText('默认模型'));
+    await user.type(screen.getByLabelText('默认模型'), 'manual-authorized-model');
     await act(async () => { resolve([{ id: 'account-model', name: 'Account model' }]); });
-    const choices = screen.getByRole('combobox', { name: '选择模型' });
+    const choices = screen.getByRole('combobox', { name: '默认模型' });
     expect(choices).toBeEnabled();
-    expect(screen.getByLabelText('模型标识')).toHaveValue('manual-authorized-model');
-    await user.selectOptions(choices, 'account-model');
-    expect(screen.getByLabelText('模型标识')).toHaveValue('account-model');
+    expect(screen.getByLabelText('默认模型')).toHaveValue('manual-authorized-model');
+    await user.tab();
+    await user.click(choices);
+    await user.click(screen.getByRole('option', { name: /Account model/ }));
+    expect(screen.getByLabelText('默认模型')).toHaveValue('account-model');
     expect(saveApiConfig).not.toHaveBeenCalled();
   });
 
@@ -249,9 +356,9 @@ describe('ApiSettings', () => {
     await openConnection(userEvent.setup());
     await openConnection(user, 'openai');
     await user.selectOptions(screen.getByLabelText('认证方式'), 'chatgpt_plan');
-    await screen.findByRole('option', { name: outcome === 'failed' ? '列表读取失败，可手动填写' : '账号未提供候选，可手动填写' });
-    expect(screen.getByRole('combobox', { name: '选择模型' })).toBeDisabled();
-    expect(screen.getByLabelText('模型标识')).toBeEnabled();
+    await screen.findByText(outcome === 'failed' ? /无法读取账号模型列表/ : '账号未提供候选，可手动填写。');
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+    expect(screen.getByLabelText('默认模型')).toBeEnabled();
     expect(screen.getByRole('button', { name: '测试连接' })).toBeEnabled();
     if (outcome === 'failed') expect(screen.getByRole('alert')).toHaveTextContent('offline catalog unavailable');
     expect(saveApiConfig).not.toHaveBeenCalled();
@@ -365,8 +472,7 @@ describe('ApiSettings', () => {
     await waitFor(() => expect(testModelConnection).toHaveBeenCalledWith(expect.objectContaining({
       base_url: 'https://api.anthropic.com', api_key: '', provider: 'anthropic', model: 'claude-sonnet-4-20250514',
     })));
-    expect(within(screen.getByRole('region', { name: '连接测试' })).getByText('连接测试通过')).toBeInTheDocument();
-    expect(testPanel.getByText('已验证对话和工具往返。')).toBeInTheDocument();
+    expect(testPanel.getByText('对话和工具调用均已通过验证')).toHaveAttribute('data-state', 'success');
 
     for (const [status, detail] of [
       ['notObserved', '本次未收到工具调用。可核对模型或协议后重试。'],
@@ -380,7 +486,7 @@ describe('ApiSettings', () => {
       await waitFor(() => expect(screen.getByText(detail)).toBeInTheDocument());
       expect(within(screen.getByRole('region', { name: '连接测试' })).getByText('对话连接正常，工具往返未验证')).toBeInTheDocument();
       expect(screen.getByText('对话连接正常，工具往返未验证')).toHaveAttribute('data-state', 'partial');
-      expect(screen.queryByText('连接测试通过')).not.toBeInTheDocument();
+      expect(screen.queryByText('对话和工具调用均已通过验证')).not.toBeInTheDocument();
       expect(saveApiConfig).not.toHaveBeenCalled();
     }
   });
@@ -391,7 +497,7 @@ describe('ApiSettings', () => {
     await openConnection(user, 'custom');
     await user.selectOptions(screen.getByLabelText('协议'), 'anthropic_messages');
     await user.selectOptions(screen.getByLabelText('认证方式'), 'none');
-    await user.type(screen.getByLabelText('模型标识'), 'local-model');
+    await user.type(screen.getByLabelText('默认模型'), 'local-model');
     await user.type(screen.getByLabelText('API 地址'), 'http://localhost:1234');
     expect(screen.queryByLabelText('API Key')).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '测试连接' }));
@@ -431,9 +537,9 @@ describe('ApiSettings', () => {
     render(<ApiSettings />);
     await openConnection(userEvent.setup());
 
-    const overview = within(screen.getByRole('region', { name: 'OpenAI (GPT)' }));
-    expect(await overview.findByText('无法读取 ChatGPT 连接状态')).toBeInTheDocument();
-    expect(screen.getByText('ChatGPT 授权状态未知')).toBeInTheDocument();
+    const testPanel = within(screen.getByRole('region', { name: '连接测试' }));
+    expect(await testPanel.findByText('无法读取 ChatGPT 连接状态')).toBeInTheDocument();
+    expect(screen.getByText('无法读取账号状态')).toBeInTheDocument();
     expect(useSettingsStore.getState().activeApiConfig).toMatchObject({
       credentialRef: 'saved-ref', planEnabled: false, planStatusError: '资料正在迁移或需要恢复。',
     });
@@ -468,8 +574,8 @@ describe('ApiSettings', () => {
     expect(useSettingsStore.getState().activeApiConfig).toMatchObject({ provider: 'anthropic', model: 'claude-sonnet-4-20250514', hasApiKey: true });
     expect(useSettingsStore.getState().activeApiConfig.authMode).not.toBe('chatgpt_plan');
     expect(screen.getByRole('button', { name: '测试连接' })).toBeEnabled();
-    await user.clear(screen.getByLabelText('模型标识'));
-    await user.type(screen.getByLabelText('模型标识'), 'manual-authorized-model');
+    await user.clear(screen.getByLabelText('默认模型'));
+    await user.type(screen.getByLabelText('默认模型'), 'manual-authorized-model');
     await user.click(screen.getByRole('button', { name: '测试连接' }));
     expect(testModelConnection).toHaveBeenCalledWith(expect.objectContaining({ provider: 'openai', protocol: 'openai_responses', auth_mode: 'chatgpt_plan', credential_ref: 'opaque-account-ref', api_key: '', model: 'manual-authorized-model' }));
   });
@@ -514,11 +620,11 @@ describe('ApiSettings', () => {
     render(<ApiSettings />);
     await openConnection(userEvent.setup());
     await user.click(screen.getByRole('button', { name: '测试连接' }));
-    await user.clear(screen.getByLabelText('模型标识'));
-    await user.type(screen.getByLabelText('模型标识'), 'edited-model');
+    await user.clear(screen.getByLabelText('默认模型'));
+    await user.type(screen.getByLabelText('默认模型'), 'edited-model');
     await act(async () => { resolve?.({ toolRoundTrip: 'verified' }); });
     expect(within(screen.getByRole('region', { name: '连接测试' })).getByText('尚未测试')).toBeInTheDocument();
-    expect(screen.queryByText('连接测试通过')).not.toBeInTheDocument();
+    expect(screen.queryByText('对话和工具调用均已通过验证')).not.toBeInTheDocument();
   });
 
   it('does not apply an old disconnect result after a new plan lifecycle starts', async () => {

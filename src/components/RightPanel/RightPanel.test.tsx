@@ -1,10 +1,12 @@
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { StrictMode } from 'react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { RightPanel } from '.';
-import { listWorkDir, openDailyResultsFolder, readSessionFile, saveSessionFile } from '$lib/commands/file';
+import { listWorkDir, openDailyResultsFolder, readSessionFile, readSessionPng, saveSessionFile } from '$lib/commands/file';
 import { getWorkspaceAutomationOverview } from '$lib/commands/automation';
 import { useSessionsStore } from '$stores/sessions';
+import { useMessagesStore } from '$stores/messages';
 import { useWorkspaceActivityStore } from '$stores/workspaceActivity';
 import { useWorkspacesStore } from '$stores/workspaces';
 import { useNavigationStore } from '$stores/navigation';
@@ -18,12 +20,19 @@ vi.mock('$lib/commands/file', () => ({
   listWorkDir: vi.fn(),
   openDailyResultsFolder: vi.fn(),
   readSessionFile: vi.fn(),
+  readSessionPng: vi.fn(),
   saveSessionFile: vi.fn(),
 }));
+
+const png = {
+  dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+  width: 1, height: 1,
+};
 
 describe('RightPanel file workbench', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(readSessionFile).mockReset();
     localStorage.removeItem('workbenchWidth');
     vi.mocked(openProjectFolder).mockResolvedValue(false);
     vi.mocked(getWorkspaceAutomationOverview).mockResolvedValue({ items: [], truncated: false });
@@ -110,16 +119,90 @@ describe('RightPanel file workbench', () => {
     }
   });
 
+  it('keeps the file list to the right of the preview when the panel has room, including in a compact window', async () => {
+    let width = 520;
+    let onResize = () => {};
+    vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(measure: () => void) { onResize = measure; }
+      observe() {}
+      disconnect() {}
+    });
+    const rect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(() => new DOMRect(0, 0, width, 720));
+    try {
+      const user = userEvent.setup();
+      vi.mocked(listWorkDir).mockResolvedValue([{ name: 'report.md', path: 'report.md', isDirectory: false, size: 5 }]);
+      vi.mocked(readSessionFile).mockResolvedValue({ success: true, content: '# 报告正文' });
+      const { container } = render(<RightPanel workspaceView="files" />);
+      const file = await screen.findByRole('button', { name: '打开 report.md' });
+      await user.click(file);
+      const heading = await screen.findByRole('heading', { name: 'report.md' });
+      const layout = container.querySelector('.workbench-file-layout');
+      expect(layout?.firstElementChild).toHaveClass('file-preview');
+      expect(file).toBeVisible();
+      expect(file).toHaveFocus();
+
+      width = 519;
+      act(onResize);
+      expect(heading).toHaveFocus();
+      expect(file).not.toBeVisible();
+
+      const back = screen.getByRole('button', { name: /返回文件列表/ });
+      back.focus();
+      for (const narrow of [420, 336, 335]) {
+        width = narrow;
+        act(onResize);
+        expect(back).toHaveFocus();
+        expect(file).not.toBeVisible();
+        expect(screen.getByRole('heading', { name: '报告正文' })).toBeVisible();
+      }
+      width = 540;
+      act(onResize);
+      expect(heading).toHaveFocus();
+      expect(screen.getByRole('button', { name: '打开 report.md' })).toBe(file);
+      await user.click(screen.getByRole('button', { name: '关闭文件预览' }));
+      expect(file).toHaveFocus();
+      expect(listWorkDir).toHaveBeenCalledTimes(1);
+    } finally {
+      rect.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('keeps the keyboard-adjusted workbench width when the panel is reopened', async () => {
     const user = userEvent.setup();
     const view = render(<RightPanel />);
     const separator = screen.getByRole('separator', { name: '调整工作台宽度' });
     separator.focus();
     await user.keyboard('{ArrowLeft}{ArrowLeft}');
-    expect(separator).toHaveAttribute('aria-valuenow', '368');
+    expect(separator).toHaveAttribute('aria-valuenow', '452');
     view.unmount();
     render(<RightPanel />);
-    expect(screen.getByRole('separator', { name: '调整工作台宽度' })).toHaveAttribute('aria-valuenow', '368');
+    expect(screen.getByRole('separator', { name: '调整工作台宽度' })).toHaveAttribute('aria-valuenow', '452');
+  });
+
+  it('reserves reading space on wide screens until the user explicitly sizes the workbench', async () => {
+    const user = userEvent.setup();
+    vi.mocked(listWorkDir).mockResolvedValue([]);
+    const view = render(<RightPanel workspaceView="files" />);
+    const separator = screen.getByRole('separator', { name: '调整工作台宽度' });
+    expect(separator).toHaveAttribute('aria-valuenow', '600');
+    expect(localStorage.getItem('workbenchWidth')).toBeNull();
+
+    separator.focus();
+    await user.keyboard('{ArrowRight}');
+    await user.click(screen.getByRole('button', { name: '任务' }));
+    expect(separator).toHaveAttribute('aria-valuenow', '584');
+    view.unmount();
+    render(<RightPanel workspaceView="files" />);
+    const restored = screen.getByRole('separator', { name: '调整工作台宽度' });
+    expect(restored).toHaveAttribute('aria-valuenow', '584');
+    fireEvent.doubleClick(restored);
+    expect(restored).toHaveAttribute('aria-valuenow', '600');
+    expect(localStorage.getItem('workbenchWidth')).toBeNull();
+    await user.click(screen.getByRole('button', { name: '任务' }));
+    expect(restored).toHaveAttribute('aria-valuenow', '420');
   });
 
   it('offers the shared folder-opening flow without replacing current files on cancellation or failure', async () => {
@@ -156,6 +239,41 @@ describe('RightPanel file workbench', () => {
     await screen.findByRole('button', { name: '展开 docs' });
   });
 
+  it('browses visible rows and folder levels by keyboard without opening files on focus', async () => {
+    const user = userEvent.setup();
+    vi.mocked(listWorkDir).mockImplementation(async (_session, folder) => folder === 'docs'
+      ? [{ name: 'notes.md', path: 'docs/notes.md', isDirectory: false, size: 5 }]
+      : [{ name: 'docs', path: 'docs', isDirectory: true, size: null },
+        { name: 'report.md', path: 'report.md', isDirectory: false, size: 5 }]);
+    render(<RightPanel workspaceView="files" />);
+
+    const folder = await screen.findByRole('button', { name: '展开 docs' });
+    const root = screen.getByRole('button', { name: '收起 项目目录' });
+    const report = screen.getByRole('button', { name: '打开 report.md' });
+    root.focus();
+    await user.keyboard('{ArrowRight}');
+    expect(folder).toHaveFocus();
+    await user.keyboard('{ArrowRight}');
+    const note = await screen.findByRole('button', { name: '打开 notes.md' });
+    expect(folder).toHaveFocus();
+    await user.keyboard('{ArrowRight}');
+    expect(note).toHaveFocus();
+    await user.keyboard('{ArrowDown}');
+    expect(report).toHaveFocus();
+    await user.keyboard('{ArrowUp}{ArrowLeft}');
+    expect(folder).toHaveFocus();
+    await user.keyboard('{ArrowLeft}');
+    expect(folder).toHaveAttribute('aria-expanded', 'false');
+    await user.keyboard('{ArrowLeft}');
+    expect(root).toHaveFocus();
+    await user.keyboard('{End}');
+    expect(report).toHaveFocus();
+    await user.keyboard('{Home}');
+    expect(root).toHaveFocus();
+    expect(listWorkDir).toHaveBeenCalledTimes(2);
+    expect(readSessionFile).not.toHaveBeenCalled();
+  });
+
   it('labels host-owned browser scratch without hiding ordinary log or yaml files', async () => {
     vi.mocked(listWorkDir).mockResolvedValue([
       { path: 'browser-runtime-owned', name: 'browser-runtime-owned', isDirectory: true, size: null, temporary: true },
@@ -185,13 +303,16 @@ describe('RightPanel file workbench', () => {
     expect(await screen.findByRole('heading', { name: 'Notes' })).toBeInTheDocument();
     expect(screen.getByRole('table')).toHaveTextContent('436.70');
     expect(screen.queryByRole('img', { name: '报告图' })).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '查看源码' }));
+    const previewActions = within(screen.getByRole('group', { name: '文件预览操作' }));
+    await user.click(previewActions.getByRole('button', { name: '查看源码' }));
     expect(screen.queryByRole('table')).not.toBeInTheDocument();
     expect(screen.getByText(/^# Notes/)).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '阅读预览' }));
+    await user.keyboard('{Enter}');
     expect(screen.getByRole('table')).toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: '引用文件' }));
+    await user.tab();
+    expect(previewActions.getByRole('button', { name: '引用文件' })).toHaveFocus();
+    await user.keyboard('{Enter}');
     expect(referenced).toHaveBeenCalledTimes(1);
     expect((referenced.mock.calls[0][0] as CustomEvent).detail).toEqual({ path: 'notes.md' });
     window.removeEventListener('angelbot:reference-file', referenced);
@@ -246,6 +367,162 @@ describe('RightPanel file workbench', () => {
     await screen.findByRole('button', { name: '复制原文' });
     expect(container.querySelector('.file-preview-content')?.textContent).toBe(content);
     expect(container.querySelector('.file-preview-source')).not.toBeInTheDocument();
+  });
+
+  it.each(['', 'docs/'])('updates only the stale directory when a chat delivery lands in %s', async (folder) => {
+    const entry = (name: string) => ({ name, path: folder + name, isDirectory: false, size: 20 });
+    const files = [entry('A.md')];
+    vi.mocked(listWorkDir).mockImplementation(async (_id, parent) => folder && !parent
+      ? [{ name: 'docs', path: 'docs', isDirectory: true, size: null }] : [...files]);
+    vi.mocked(readSessionFile).mockImplementation(async (_id, path) => ({ success: true, content: '# 预览 ' + path }));
+    const open = (name: string, revision: number) =>
+      <RightPanel locateRequest={{ path: folder + name, revision, sessionId: 'session-1' }} />;
+    const { rerender } = render(open('A.md', 1));
+    expect(await screen.findByRole('button', { name: '打开 A.md', current: true })).toBeVisible();
+    vi.mocked(listWorkDir).mockClear();
+    files.push(entry('B.md'));
+    rerender(open('B.md', 2));
+    expect(await screen.findByRole('button', { name: '打开 B.md', current: true })).toBeVisible();
+    expect(await screen.findByRole('heading', { name: '预览 ' + folder + 'B.md' })).toBeVisible();
+    rerender(open('A.md', 3));
+    expect(await screen.findByRole('heading', { name: '预览 ' + folder + 'A.md' })).toBeVisible();
+    expect(vi.mocked(listWorkDir).mock.calls).toEqual([folder ? ['session-1', 'docs'] : ['session-1']]);
+  });
+
+  it('keeps narrow refresh accessible and ignores its late result after selecting a different file', async () => {
+    const user = userEvent.setup();
+    const rect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 320, 720));
+    try {
+      vi.mocked(listWorkDir).mockResolvedValue(['A.md', 'B.md'].map(name => ({ path: name, name, isDirectory: false, size: 9 })));
+      let finish!: (value: Awaited<ReturnType<typeof readSessionFile>>) => void;
+      vi.mocked(readSessionFile).mockResolvedValueOnce({ success: true, content: '# 首稿' })
+        .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+        .mockResolvedValueOnce({ success: true, content: '# 另一份' });
+      render(<RightPanel workspaceView="files" />);
+      await user.click(await screen.findByRole('button', { name: '打开 A.md' }));
+      const refresh = await screen.findByRole('button', { name: '刷新文件' });
+      await user.click(refresh);
+      expect(refresh).toHaveFocus();
+      expect(screen.getByRole('button', { name: '引用文件' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: '复制原文' })).toBeDisabled();
+      await user.click(screen.getByRole('button', { name: /返回文件列表/ }));
+      await user.click(await screen.findByRole('button', { name: '打开 B.md' }));
+      await act(async () => finish({ success: true, content: '# 迟到的首稿' }));
+      expect(screen.getByRole('heading', { name: '另一份' })).toBeVisible();
+      expect(screen.queryByText('迟到的首稿')).not.toBeInTheDocument();
+    } finally {
+      rect.mockRestore();
+    }
+  });
+
+  it('refreshes only a confirmed write to the open document without stealing focus', async () => {
+    const user = userEvent.setup();
+    const receipt = (id: string, path = 'todo.md', success = true, sessionId = 'session-1') => ({
+      id, sessionId, role: 'assistant' as const, content: '已处理', createdAt: 1,
+      taskRun: { id, goal: '续改', status: 'completed' as const, plan: [], confirmationState: 'none' as const,
+        resumable: false, stepCount: 1, completedStepCount: 1 },
+      toolCalls: [{ id, name: 'edit_file', arguments: JSON.stringify({ path }) }],
+      toolResults: [{ callId: id, toolName: 'edit_file', output: '', success }],
+    });
+    const history = [receipt('initial')];
+    useMessagesStore.setState({ messages: history });
+    vi.mocked(listWorkDir).mockResolvedValue([{ path: 'todo.md', name: 'todo.md', isDirectory: false, size: 12 }]);
+    vi.mocked(readSessionFile).mockResolvedValueOnce({ success: true, content: '# 初稿' })
+      .mockResolvedValueOnce({ success: true, content: '# 保留手改的新版' });
+    const view = render(<><RightPanel workspaceView="files" /><textarea aria-label="草稿" /></>);
+    try {
+      await user.click(await screen.findByRole('button', { name: '打开 todo.md' }));
+      await user.click(await screen.findByRole('button', { name: '查看源码' }));
+      const draft = screen.getByLabelText('草稿');
+      await user.type(draft, '继续输入');
+      const send = (item: ReturnType<typeof receipt>) => act(() => useMessagesStore.getState().appendMessage(item));
+      send(receipt('elsewhere', 'todo.md', true, 'other'));
+      send(receipt('different', 'folder/todo.md'));
+      send(receipt('failed', 'todo.md', false));
+      expect(readSessionFile).toHaveBeenCalledTimes(1);
+      send(receipt('changed'));
+      await waitFor(() => expect(screen.getByLabelText('文件原文')).toHaveTextContent('# 保留手改的新版'));
+      act(() => useMessagesStore.setState(state => ({ messages: [...state.messages] })));
+      expect(draft).toHaveFocus();
+      expect(draft).toHaveValue('继续输入');
+      expect(readSessionFile).toHaveBeenCalledTimes(2);
+      expect(listWorkDir).toHaveBeenCalledTimes(1);
+      await user.click(screen.getByRole('button', { name: '关闭文件预览' }));
+      send(receipt('closed'));
+      expect(readSessionFile).toHaveBeenCalledTimes(2);
+    } finally {
+      view.unmount();
+      useMessagesStore.setState({ messages: [] });
+    }
+  });
+
+  it('picks up a manual edit on return without resetting the draft, reading mode or scroll container', async () => {
+    const user = userEvent.setup();
+    vi.mocked(listWorkDir).mockResolvedValue([{ path: '周报.md', name: '周报.md', isDirectory: false, size: 12 }]);
+    let finish!: (value: Awaited<ReturnType<typeof readSessionFile>>) => void;
+    vi.mocked(readSessionFile).mockResolvedValueOnce({ success: true, content: '# 首稿' })
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce({ success: false, error: 'read failed: file not found: C:/private/周报.md' });
+    render(<><RightPanel workspaceView="files" /><textarea aria-label="草稿" /></>);
+    await user.click(await screen.findByRole('button', { name: '打开 周报.md' }));
+    await user.click(await screen.findByRole('button', { name: '查看源码' }));
+    const source = screen.getByLabelText('文件原文');
+    const draft = screen.getByLabelText('草稿');
+    await user.type(draft, '继续写');
+    fireEvent.focus(window);
+    await waitFor(() => expect(readSessionFile).toHaveBeenCalledTimes(2));
+    expect(source).toBeVisible();
+    await act(async () => finish({ success: true, content: '# 手工更新' }));
+    expect(screen.getByLabelText('文件原文')).toBe(source);
+    expect(source).toHaveTextContent('# 手工更新');
+    expect(draft).toHaveFocus();
+    expect(draft).toHaveValue('继续写');
+    expect(listWorkDir).toHaveBeenCalledTimes(1);
+    fireEvent.focus(window);
+    expect(await screen.findByRole('alert')).toHaveTextContent('可能已移动或删除');
+    expect(screen.queryByLabelText('文件原文')).not.toBeInTheDocument();
+    expect(screen.queryByText(/C:\/private/)).not.toBeInTheDocument();
+  });
+
+  it('ignores a late focus read when leaving the file and never polls a closed preview', async () => {
+    const user = userEvent.setup();
+    vi.mocked(listWorkDir).mockResolvedValue([{ path: 'a.md', name: 'a.md', isDirectory: false, size: 12 }]);
+    let finish!: (value: Awaited<ReturnType<typeof readSessionFile>>) => void;
+    vi.mocked(readSessionFile).mockResolvedValueOnce({ success: true, content: '# 原文' })
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    render(<RightPanel workspaceView="files" />);
+    await user.click(await screen.findByRole('button', { name: '打开 a.md' }));
+    await screen.findByRole('heading', { name: '原文' });
+    fireEvent.focus(window);
+    await waitFor(() => expect(readSessionFile).toHaveBeenCalledTimes(2));
+    await user.click(screen.getByRole('button', { name: '关闭文件预览' }));
+    await act(async () => finish({ success: true, content: '# 迟到的结果' }));
+    fireEvent.focus(window);
+    expect(screen.queryByText('迟到的结果')).not.toBeInTheDocument();
+    expect(readSessionFile).toHaveBeenCalledTimes(2);
+  });
+
+  it('refreshes the open source view and removes stale content and actions after deletion', async () => {
+    const user = userEvent.setup();
+    vi.mocked(listWorkDir).mockResolvedValue([{ path: 'todo.md', name: 'todo.md', isDirectory: false, size: 12 }]);
+    vi.mocked(readSessionFile).mockResolvedValueOnce({ success: true, content: '# 初稿' })
+      .mockResolvedValueOnce({ success: true, content: '# 手改版' })
+      .mockResolvedValueOnce({ success: false, error: 'read failed: file not found: C:/private/notice.md' });
+    render(<RightPanel workspaceView="files" />);
+    await user.click(await screen.findByRole('button', { name: '打开 todo.md' }));
+    await user.click(await screen.findByRole('button', { name: '查看源码' }));
+    const refresh = screen.getByRole('button', { name: '刷新目录' });
+    await user.click(refresh);
+    await waitFor(() => expect(screen.getByLabelText('文件原文')).toHaveTextContent('# 手改版'));
+    expect(refresh).toHaveFocus();
+    vi.mocked(listWorkDir).mockResolvedValue([]);
+    await user.keyboard('{Enter}');
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('可能已移动或删除');
+    expect(alert).not.toHaveTextContent('C:/private');
+    expect(screen.queryByRole('button', { name: /引用文件|复制原文|打开 todo.md/ })).not.toBeInTheDocument();
+    expect(document.querySelector('.file-preview')).toBeNull();
+    expect(readSessionFile).toHaveBeenCalledTimes(3);
   });
 
   it('clears the preview when refreshing its directory is rejected', async () => {
@@ -320,12 +597,16 @@ describe('RightPanel file workbench', () => {
 
     const selected = await screen.findByRole('button', { name: `打开 ${name}`, current: true });
     expect(selected).toBeVisible();
+    expect(selected).toHaveAttribute('title', path);
+    expect(selected).toHaveTextContent(name);
+    expect(within(selected).getByText('.md')).toBeVisible();
     expect(screen.getByRole('button', { name: '收起 docs' })).toBeVisible();
     expect(screen.getByRole('button', { name: '收起 项目资料' })).toBeVisible();
     expect(screen.getByRole('button', { name: '展开 archive' })).toBeVisible();
     expect(screen.getByRole('button', { name: '展开 src' })).toBeVisible();
     expect(await screen.findByRole('heading', { name: 'Project plan' })).toBeVisible();
-    expect(screen.getByRole('heading', { name: path })).toHaveAttribute('title', path);
+    expect(screen.getByRole('heading', { name: path })).toHaveFocus();
+    expect(screen.getByText('docs/项目资料')).toBeVisible();
     expect(vi.mocked(listWorkDir).mock.calls).toEqual([['session-1'], ['session-1', 'docs'], ['session-1', 'docs/项目资料']]);
     expect(vi.mocked(readSessionFile).mock.calls).toEqual([['session-1', path]]);
 
@@ -342,6 +623,46 @@ describe('RightPanel file workbench', () => {
     expect(screen.queryByRole('heading', { name: 'Project plan' })).not.toBeInTheDocument();
     expect(listWorkDir).toHaveBeenCalledTimes(3);
     expect(readSessionFile).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps keyboard focus in the file filter if a chat-linked preview arrives late', async () => {
+    const user = userEvent.setup();
+    const path = 'report.md';
+    vi.mocked(listWorkDir).mockResolvedValue([{ name: path, path, isDirectory: false, size: 5 }]);
+    let finish!: (result: Awaited<ReturnType<typeof readSessionFile>>) => void;
+    vi.mocked(readSessionFile).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    render(<RightPanel locateRequest={{ path, revision: 1, sessionId: 'session-1' }} />);
+    await screen.findByRole('button', { name: '打开 report.md' });
+    const filter = screen.getByRole('searchbox', { name: '筛选已读取的文件' });
+    await user.click(filter);
+    await act(async () => { finish({ success: true, content: '# 工作报告' }); });
+    expect(await screen.findByRole('heading', { name: '工作报告' })).toBeVisible();
+    expect(filter).toHaveFocus();
+  });
+
+  it('keeps compact file search visible when the user continues browsing during a slow read', async () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({ matches: query.includes('1050px'), addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+    try {
+      const user = userEvent.setup();
+      const path = 'report.md';
+      vi.mocked(listWorkDir).mockResolvedValue([{ name: path, path, isDirectory: false, size: 5 }]);
+      let finish!: (result: Awaited<ReturnType<typeof readSessionFile>>) => void;
+      vi.mocked(readSessionFile).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+      render(<RightPanel workspaceView="files" />);
+      await user.click(await screen.findByRole('button', { name: '打开 report.md' }));
+      const filter = screen.getByRole('searchbox', { name: '筛选已读取的文件' });
+      await user.type(filter, 'rep');
+      await act(async () => { finish({ success: true, content: '# 工作报告' }); });
+      expect(filter).toBeVisible();
+      expect(filter).toHaveFocus();
+      expect(screen.queryByRole('heading', { name: '工作报告' })).not.toBeInTheDocument();
+      expect(screen.queryByText('正在读取文件…')).not.toBeInTheDocument();
+      vi.mocked(readSessionFile).mockResolvedValueOnce({ success: true, content: '# 工作报告' });
+      await user.click(screen.getByRole('button', { name: 'report.md' }));
+      expect(await screen.findByRole('heading', { name: path })).toHaveFocus();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('filters previously read file names and paths without traversing unopened directories', async () => {
@@ -367,12 +688,18 @@ describe('RightPanel file workbench', () => {
     expect(match).toBeVisible();
     expect(screen.queryByRole('button', { name: /notes\.md/ })).not.toBeInTheDocument();
     expect(vi.mocked(listWorkDir).mock.calls).toEqual([['session-1'], ['session-1', 'docs']]);
-    await user.click(match);
+    expect(fireEvent.keyDown(filter, { key: 'ArrowDown', keyCode: 229, isComposing: false })).toBe(true);
+    expect(filter).toHaveFocus();
+    await user.keyboard('{ArrowDown}');
+    expect(match).toHaveFocus();
+    await user.keyboard('{Enter}');
     expect(await screen.findByRole('heading', { name: '会议记录' })).toBeVisible();
     expect(readSessionFile).toHaveBeenCalledWith('session-1', 'docs/会议摘要.md');
     await user.clear(filter);
     expect(screen.getByRole('button', { name: '收起 docs' })).toBeVisible();
-    expect(screen.getByRole('button', { name: '打开 会议摘要.md', current: true })).toBeVisible();
+    const selected = screen.getByRole('button', { name: '打开 会议摘要.md', current: true });
+    await user.click(screen.getByRole('button', { name: '关闭文件预览' }));
+    expect(selected).toHaveFocus();
   });
 
   it('batches long directories while keeping undisplayed files searchable and locatable', async () => {
@@ -415,7 +742,9 @@ describe('RightPanel file workbench', () => {
     vi.mocked(readSessionFile).mockImplementation(async (_session, file) => ({ success: true, content: `# ${file}` }));
     render(<RightPanel locateRequest={{ path, revision: 1, sessionId: 'session-1' }} />);
 
-    expect(await screen.findByRole('button', { name: '打开 report.md', current: true })).toBeVisible();
+    const located = await screen.findByRole('button', { name: '打开 report.md', current: true });
+    await user.click(screen.getByRole('button', { name: '关闭文件预览' }));
+    expect(located).toHaveFocus();
     await user.click(screen.getByRole('button', { name: '打开 sibling.md' }));
     expect(await screen.findByRole('button', { name: '打开 sibling.md', current: true })).toBeVisible();
     expect(screen.getByRole('button', { name: '收起 z-reports' })).toBeVisible();
@@ -471,6 +800,132 @@ describe('RightPanel file workbench', () => {
     expect(screen.queryByText('正在读取文件…')).not.toBeInTheDocument();
   });
 
+  it('opens a workbench delivery in the current session and follows the removed trigger to its preview', async () => {
+    const user = userEvent.setup();
+    useWorkspacesStore.setState({
+      workspaces: [{ id: 'workspace-1', name: 'Demo', kind: 'project', createdAt: 1, updatedAt: 1, activeSessionId: 'session-1' }],
+      activeWorkspaceId: 'workspace-1',
+    });
+    useMessagesStore.setState({ messages: [{
+      id: 'report', sessionId: 'session-1', role: 'assistant', content: '已完成', createdAt: 1,
+      taskRun: { id: 'report', goal: '整理周报', status: 'completed', plan: [], confirmationState: 'none',
+        resumable: false, stepCount: 1, completedStepCount: 1 },
+      toolCalls: [{ id: 'write', name: 'write_file', arguments: '{"path":"weekly.md"}' }],
+      toolResults: [{ callId: 'write', toolName: 'write_file', output: '', success: true }],
+    }] });
+    vi.mocked(listWorkDir).mockResolvedValue([{ path: 'weekly.md', name: 'weekly.md', isDirectory: false, size: 4 }]);
+    vi.mocked(readSessionFile).mockResolvedValue({ success: true, content: '# 本周进展' });
+    const view = render(<RightPanel />);
+    const locate = (event: Event) => {
+      const { path } = (event as CustomEvent<{ path: string }>).detail;
+      view.rerender(<RightPanel locateRequest={{ path, revision: 1, sessionId: 'session-1' }} />);
+    };
+    window.addEventListener('angelbot:locate-file', locate);
+    try {
+      await user.click(await screen.findByRole('button', { name: '在工作台中定位 weekly.md' }));
+      expect(await screen.findByRole('heading', { name: '本周进展' })).toBeVisible();
+      expect(screen.getByRole('heading', { name: 'weekly.md' })).toHaveFocus();
+      expect(readSessionFile).toHaveBeenCalledWith('session-1', 'weekly.md');
+    } finally {
+      window.removeEventListener('angelbot:locate-file', locate);
+      act(() => useMessagesStore.setState({ messages: [] }));
+    }
+  });
+
+  it('opens a PNG only on request, zooms the loaded preview and returns to its compact tree row', async () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({ matches: query.includes('1050px'), addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+    try {
+      const user = userEvent.setup();
+      const path = '周报图.PNG';
+      vi.mocked(listWorkDir).mockResolvedValue([{ path, name: path, isDirectory: false, size: 120 }]);
+      vi.mocked(readSessionPng).mockResolvedValueOnce(png);
+      vi.mocked(saveSessionFile).mockResolvedValueOnce({ status: 'saved', name: '副本.png', bytes: 120 });
+      render(<RightPanel workspaceView="files" />);
+      const file = await screen.findByRole('button', { name: '打开 周报图.PNG' });
+      act(() => file.focus());
+      expect(readSessionPng).not.toHaveBeenCalled();
+      await user.keyboard('{Enter}');
+      const zoom = await screen.findByRole('button', { name: '放大查看 周报图.PNG' });
+      expect(readSessionPng).toHaveBeenCalledWith('session-1', path);
+      expect(screen.getByRole('heading', { name: path })).toHaveFocus();
+      expect(screen.getByText('1 × 1 像素')).toBeVisible();
+      expect(within(zoom).getByRole('img', { name: path })).toHaveAttribute('src', png.dataUrl);
+      expect(screen.queryByRole('button', { name: /复制原文|查看源码|引用文件/ })).not.toBeInTheDocument();
+      await user.click(zoom);
+      expect(within(await screen.findByRole('dialog')).getByRole('img', { name: path })).toHaveAttribute('src', png.dataUrl);
+      await user.keyboard('{Escape}');
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: '另存为…' }));
+      expect(saveSessionFile).toHaveBeenCalledWith('session-1', path);
+      await user.click(screen.getByRole('button', { name: /返回文件列表/ }));
+      expect(file).toHaveFocus();
+      expect(readSessionPng).toHaveBeenCalledOnce();
+      expect(readSessionFile).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('discards late PNG reads and never replays a chat link when the same session changes roots', async () => {
+    const project = { id: 'project', name: '项目', kind: 'project' as const, rootPath: 'D:/first',
+      directoryConfirmed: true, createdAt: 1, updatedAt: 1, activeSessionId: 'session-1' };
+    useWorkspacesStore.setState({ workspaces: [project], activeWorkspaceId: project.id });
+    const path = 'report.png';
+    const panel = (revision: number, sessionId = 'session-1') =>
+      <StrictMode><RightPanel locateRequest={{ path, revision, sessionId }} /></StrictMode>;
+    vi.mocked(listWorkDir).mockResolvedValue([{ path, name: path, isDirectory: false, size: 24 }]);
+    let finish!: (result: typeof png) => void;
+    vi.mocked(readSessionPng).mockReturnValueOnce(new Promise(resolve => { finish = resolve; })).mockResolvedValueOnce(png);
+    const { rerender } = render(panel(1));
+    await waitFor(() => expect(readSessionPng).toHaveBeenCalledOnce());
+    await act(async () => useWorkspacesStore.setState({ workspaces: [{ ...project, rootPath: 'D:/second' }] }));
+    await act(async () => finish(png));
+    expect(screen.queryByRole('img')).not.toBeInTheDocument();
+    expect(readSessionPng).toHaveBeenCalledOnce();
+    rerender(panel(2, 'another-session'));
+    expect(readSessionPng).toHaveBeenCalledOnce();
+    rerender(panel(3));
+    const zoom = await screen.findByRole('button', { name: '放大查看 report.png' });
+    expect(vi.mocked(readSessionPng).mock.calls).toEqual([['session-1', path], ['session-1', path]]);
+    expect(screen.getByRole('heading', { name: path })).toHaveFocus();
+    await userEvent.setup().click(zoom);
+    expect(screen.getByRole('dialog')).toBeVisible();
+    await act(async () => useSessionsStore.setState({
+      activeSessionId: 'other', activeSession: { id: 'other', title: '其他会话', createdAt: 2, updatedAt: 2, contextVersion: 0 },
+    }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(screen.queryByRole('img')).not.toBeInTheDocument();
+    expect(readSessionPng).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the original available after a PNG read failure and ignores stale errors after selecting a text file', async () => {
+    const user = userEvent.setup();
+    const path = 'figure.png';
+    vi.mocked(listWorkDir).mockResolvedValue([path, 'report.txt'].map(name => ({ path: name, name, isDirectory: false, size: 24 })));
+    let fail!: (error: Error) => void;
+    vi.mocked(readSessionPng).mockRejectedValueOnce(new Error('图片尺寸过大'))
+      .mockResolvedValueOnce(png).mockReturnValueOnce(new Promise((_resolve, reject) => { fail = reject; }));
+    vi.mocked(readSessionFile).mockResolvedValueOnce({ success: true, content: '报告正文' });
+    vi.mocked(saveSessionFile).mockResolvedValueOnce({ status: 'cancelled' });
+    render(<RightPanel workspaceView="files" />);
+    const file = await screen.findByRole('button', { name: '打开 figure.png' });
+    await user.click(file);
+    expect(await screen.findByRole('alert')).toHaveTextContent('图片尺寸过大');
+    expect(readSessionFile).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: '另存 figure.png' }));
+    expect(saveSessionFile).toHaveBeenCalledWith('session-1', path);
+    await user.click(file);
+    fireEvent.error(await screen.findByRole('img', { name: path }));
+    expect(screen.getByRole('alert')).toHaveTextContent('图片无法显示');
+    expect(screen.getByRole('button', { name: '另存为…' })).toBeEnabled();
+    await user.click(file);
+    await user.click(screen.getByRole('button', { name: '打开 report.txt' }));
+    await act(async () => fail(new Error('迟到的图片错误')));
+    expect(await screen.findByText('报告正文')).toBeVisible();
+    expect(screen.getByRole('button', { name: '复制原文' })).toBeVisible();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
   it('shows Daily files and exports original bytes even when preview is unsupported', async () => {
     useWorkspacesStore.setState({
       workspaces: [{ id: 'personal', name: 'AngelBot 日常', kind: 'personal', createdAt: 1, updatedAt: 1, activeSessionId: 'session-1' }],
@@ -479,15 +934,18 @@ describe('RightPanel file workbench', () => {
     vi.mocked(listWorkDir).mockResolvedValue([{ path: 'download.bin', name: 'download.bin', isDirectory: false, size: 4 }]);
     vi.mocked(readSessionFile).mockResolvedValue({ success: false, error: '不支持文字预览' });
     vi.mocked(saveSessionFile).mockResolvedValue({ status: 'cancelled' });
-    render(<RightPanel workspaceView="files" />);
+    render(<RightPanel workspaceView="activity" />);
     const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: '查看日常结果文件' }));
     expect(await screen.findByText('日常结果')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '结果文件', pressed: true })).toHaveFocus();
     await user.click(screen.getByRole('button', { name: '打开日常结果目录' }));
     expect(openDailyResultsFolder).toHaveBeenCalledOnce();
     expect(openProjectFolder).not.toHaveBeenCalled();
     expect(useWorkspacesStore.getState().activeWorkspaceId).toBe('personal');
     await user.click(await screen.findByRole('button', { name: '打开 download.bin' }));
     expect(await screen.findByText('不支持文字预览')).toBeInTheDocument();
+    expect(readSessionPng).not.toHaveBeenCalled();
     await user.click(screen.getByRole('button', { name: '另存 download.bin' }));
     expect(saveSessionFile).toHaveBeenCalledWith('session-1', 'download.bin');
     expect(screen.queryByText(/已另存/)).not.toBeInTheDocument();

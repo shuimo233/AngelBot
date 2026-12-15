@@ -280,6 +280,8 @@ pub struct MemoryInput {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct UpdateMemoryRequest {
     pub id: String,
+    #[serde(default, rename = "expectedScope")]
+    pub expected_scope: Option<String>,
     pub scope: String,
     pub category: String,
     pub content: String,
@@ -625,6 +627,14 @@ fn update_memory_record(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "找不到可修改的记忆。".to_string())?;
 
+    // A content edit from a stale window must never undo a scope restriction.
+    // Legacy callers without a snapshot may still edit within the current scope.
+    if let Some(req) = settings {
+        if req.expected_scope.as_deref().unwrap_or(&req.scope) != existing.0 {
+            return Err("适用范围已变更，请重新打开条目并核对范围。".into());
+        }
+    }
+
     let (scope, category, importance, is_permanent) = settings.map_or(
         (
             existing.0.as_str(),
@@ -791,57 +801,74 @@ pub fn update_memory_frequency(
 pub fn decay_memories(state: State<AppState>) -> Result<i32, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     let now = Utc::now().timestamp();
-    let config = MemoryConfig::default();
 
-    // Get all non-permanent memories that need decay
-    let mut stmt = conn
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let (decayed, _) = decay_active_memories(&tx, now, false)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(decayed)
+}
+
+// The standalone command marks the stage. Batch maintenance also shortens
+// newly summarized content and invalidates embeddings when the text changes.
+fn decay_active_memories(
+    conn: &Connection,
+    now: i64,
+    shorten_summaries: bool,
+) -> Result<(i32, i32), String> {
+    let config = MemoryConfig::default();
+    let mut statement = conn
         .prepare(
-            "SELECT id, frequency, last_mentioned, decay_factor
-             FROM memories
-             WHERE is_permanent = 0 AND forget_stage = 'active' AND superseded_by IS NULL",
+            "SELECT id, COALESCE(frequency, 0), last_mentioned, COALESCE(decay_factor, 1.0)
+             FROM memories WHERE is_permanent = 0 AND forget_stage = 'active'
+               AND superseded_by IS NULL AND last_mentioned IS NOT NULL",
         )
         .map_err(|e| e.to_string())?;
-
-    let memories: Vec<(String, i32, Option<i64>, f64)> = stmt
-        .query_map([], |r| {
+    // Finish reading before changing the table. Fetch a body only when it
+    // actually needs shortening, so the batch never buffers all memory text.
+    let candidates = statement
+        .query_map([], |row| {
             Ok((
-                r.get(0)?,
-                r.get::<_, Option<i32>>(1)?.unwrap_or(0),
-                r.get(2)?,
-                r.get::<_, Option<f64>>(3)?.unwrap_or(1.0),
+                row.get::<_, String>(0)?,
+                row.get::<_, i32>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, f64>(3)?,
             ))
         })
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
 
-    let mut updated_count = 0;
-    let seconds_per_day = 86400.0;
-
-    for (id, frequency, last_mentioned, current_decay) in memories {
-        if let Some(last_ts) = last_mentioned {
-            let days_elapsed = (now - last_ts) as f64 / seconds_per_day;
-            // Exponential decay: decay_factor = base_decay ^ days_elapsed
-            let new_decay = current_decay * config.base_decay_rate.powf(days_elapsed);
-
-            // Check if should forget (frequency * decay < threshold)
-            let memory_score = frequency as f64 * new_decay;
-            let new_stage = if memory_score < config.forget_threshold {
+    let mut read_content = conn
+        .prepare("SELECT content FROM memories WHERE id=?1")
+        .map_err(|e| e.to_string())?;
+    let mut update_factor = conn
+        .prepare("UPDATE memories SET decay_factor=?1, forget_stage=?2, updated_at=?3 WHERE id=?4")
+        .map_err(|e| e.to_string())?;
+    let mut decayed = 0;
+    let mut summarized = 0;
+    for (id, frequency, last_mentioned, factor) in candidates {
+        let days = (now - last_mentioned) as f64 / 86400.0;
+        let new_factor = factor * config.base_decay_rate.powf(days);
+        let below_threshold = f64::from(frequency) * new_factor < config.forget_threshold;
+        if below_threshold && shorten_summaries {
+            let content = read_content
+                .query_row([&id], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            summarize_for_forgetting(conn, &id, content, now, Some(new_factor))?;
+            summarized += 1;
+        } else {
+            let stage = if below_threshold {
                 "summarized"
             } else {
                 "active"
             };
-
-            conn.execute(
-                "UPDATE memories SET decay_factor = ?1, forget_stage = ?2, updated_at = ?3 WHERE id = ?4",
-                params![new_decay, new_stage, now, id],
-            )
-            .map_err(|e| e.to_string())?;
-            updated_count += 1;
+            update_factor
+                .execute(params![new_factor, stage, now, id])
+                .map_err(|e| e.to_string())?;
         }
+        decayed += 1;
     }
-
-    Ok(updated_count)
+    Ok((decayed, summarized))
 }
 
 #[tauri::command]
@@ -1621,62 +1648,7 @@ fn run_batch_forgetting_in_conn(
     let archive_days = archive_threshold.unwrap_or(30); // Archive after 30 days
     let delete_days = delete_threshold.unwrap_or(90); // Delete after 90 days
 
-    let mut result = BatchForgetResult {
-        decayed: 0,
-        summarized: 0,
-        archived: 0,
-        deleted: 0,
-    };
-
-    // Step 1: Decay all active memories
-    // Get all memories that need decay
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, frequency, last_mentioned, decay_factor, content
-             FROM memories
-             WHERE is_permanent = 0 AND forget_stage = 'active' AND superseded_by IS NULL",
-        )
-        .map_err(|e| e.to_string())?;
-
-    let memories: Vec<(String, i32, Option<i64>, f64, String)> = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get(0)?,
-                r.get::<_, Option<i32>>(1)?.unwrap_or(0),
-                r.get(2)?,
-                r.get::<_, Option<f64>>(3)?.unwrap_or(1.0),
-                r.get(4)?,
-            ))
-        })
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-
-    let seconds_per_day = 86400.0;
-
-    for (id, frequency, last_mentioned, current_decay, content) in memories {
-        if let Some(last_ts) = last_mentioned {
-            let days_elapsed = (now - last_ts) as f64 / seconds_per_day;
-            let new_decay = current_decay * 0.9_f64.powf(days_elapsed);
-
-            // Calculate score
-            let score = frequency as f64 * new_decay;
-
-            if score < 0.5 {
-                summarize_for_forgetting(conn, &id, content, now, Some(new_decay))?;
-                result.summarized += 1;
-            } else {
-                conn.execute(
-                    "UPDATE memories SET decay_factor = ?1, updated_at = ?2 WHERE id = ?3",
-                    params![new_decay, now, id],
-                )
-                .map_err(|e| e.to_string())?;
-            }
-            result.decayed += 1;
-        }
-    }
-
-    // Step 2: Archive old summarized memories
+    let (decayed, summarized) = decay_active_memories(conn, now, true)?;
     let archive_cutoff = now - (archive_days as i64 * 86400);
     let archived_count = conn
         .execute(
@@ -1686,14 +1658,14 @@ fn run_batch_forgetting_in_conn(
             params![now, archive_cutoff],
         )
         .map_err(|e| e.to_string())?;
-    result.archived = archived_count as i32;
-
-    // Step 3: Delete old archived memories
-    result.deleted = mark_expired_archived_memories_deleted(conn, now, delete_days)?;
-
-    drop(stmt);
+    let deleted = mark_expired_archived_memories_deleted(conn, now, delete_days)?;
     tx.commit().map_err(|e| e.to_string())?;
-    Ok(result)
+    Ok(BatchForgetResult {
+        decayed,
+        summarized,
+        archived: archived_count as i32,
+        deleted,
+    })
 }
 
 #[tauri::command]
@@ -2140,6 +2112,11 @@ pub async fn run_evolution_review_impl(
         let latest = inputs.last().expect("a review always has user input");
         state.through_created_at = latest.created_at;
         state.through_message_id = Some(latest.id.clone());
+        // A paraphrase can lose a one-off qualifier. If every source is
+        // temporary, only independently quoted standing clauses are eligible.
+        let can_infer = inputs.iter().any(|input| {
+            !crate::agent::adaptive_constraints::is_temporary_preference(&input.content)
+        });
         // A failed explicit-evidence claim must not quietly re-enter the
         // inferred path and acquire confidence through repeated bad quotes.
         let inferred = crate::agent::evolution::EvolutionResult {
@@ -2147,9 +2124,11 @@ pub async fn run_evolution_review_impl(
                 .new_memories
                 .iter()
                 .filter(|m| {
-                    !evo.explicit_preferences
-                        .iter()
-                        .any(|p| p.content == m.content)
+                    can_infer
+                        && !evo
+                            .explicit_preferences
+                            .iter()
+                            .any(|p| p.content == m.content)
                 })
                 .cloned()
                 .collect(),
@@ -2854,42 +2833,43 @@ fn restore_replaced_memory_in_conn(
 // Profile Commands
 // ============================================
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Profile {
-    pub name: String,
-    pub preferences: String,
-    pub habits: String,
-    pub background: String,
-}
+pub use crate::agent::config::UserProfile as Profile;
 
 #[tauri::command]
 pub fn get_profile(state: State<AppState>) -> Result<Profile, String> {
+    get_profile_impl(&state)
+}
+
+pub(crate) fn get_profile_impl(state: &AppState) -> Result<Profile, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
-    let result = conn.query_row(
-        "SELECT name, preferences, habits, background FROM profile WHERE id = 1",
-        [],
-        |r| {
-            Ok(Profile {
-                name: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                preferences: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                habits: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                background: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-            })
-        },
-    );
-    match result {
-        Ok(profile) => Ok(profile),
-        Err(_) => Ok(Profile {
-            name: String::new(),
-            preferences: String::new(),
-            habits: String::new(),
-            background: String::new(),
-        }),
-    }
+    Ok(read_user_profile(&conn)?.unwrap_or_default())
+}
+
+pub(crate) fn read_user_profile(conn: &Connection) -> Result<Option<Profile>, String> {
+    let profile = conn
+        .query_row(
+            "SELECT name, preferences, habits, background FROM profile WHERE id = 1",
+            [],
+            |r| {
+                Ok(Profile {
+                    name: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                    preferences: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    habits: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    background: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                })
+            },
+        )
+        .optional()
+        .map_err(|error| format!("用户档案读取失败: {error}"))?;
+    Ok(profile.filter(|profile| !profile.is_empty()))
 }
 
 #[tauri::command]
 pub fn save_profile(state: State<AppState>, profile: Profile) -> Result<(), String> {
+    save_profile_impl(&state, profile)
+}
+
+pub(crate) fn save_profile_impl(state: &AppState, profile: Profile) -> Result<(), String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     let now = Utc::now().timestamp();
     conn.execute(
@@ -2995,6 +2975,76 @@ mod tests {
             is_permanent: Some(false),
             user_confirmed,
         }
+    }
+
+    #[test]
+    fn memory_index_upgrade_backfills_pre_fts_records_only() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::migrate_through(&conn, 3).unwrap();
+        let insert = |id: &str| {
+            conn.execute(
+                "INSERT INTO memories(id,scope,category,content,created_at,updated_at)
+             VALUES(?1,'global','fact','journal',1,1)",
+                [id],
+            )
+            .unwrap()
+        };
+        insert("before-index");
+        crate::db::migrate_through(&conn, 92).unwrap();
+        insert("indexed");
+        let matches = || {
+            conn.query_row(
+                "SELECT count(*) FROM memories_fts WHERE memories_fts MATCH 'journal'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        let indexed_rowid = || {
+            conn.query_row(
+                "SELECT rowid FROM memories_fts WHERE id='indexed'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(matches(), 1);
+        let initial = indexed_rowid();
+        crate::db::migrate(&conn).unwrap();
+        assert_eq!(matches(), 2);
+        assert_eq!(indexed_rowid(), initial);
+    }
+
+    #[test]
+    fn stage_only_decay_keeps_full_text_and_skips_undated_memories() {
+        let (_tmp, conn) = setup_db();
+        let now = 2 * 86400;
+        let content = "unchanged paragraph ".repeat(10);
+        conn.execute(
+            "INSERT INTO memories (id,scope,category,content,frequency,last_mentioned,created_at,updated_at)
+             VALUES ('old','global','fact',?1,0,1,1,1),
+                    ('active','global','fact',?1,2,?2,1,1),
+                    ('undated','global','fact',?1,0,NULL,1,1)",
+            params![content, now],
+        )
+        .unwrap();
+        let before = conn.total_changes();
+        assert_eq!(decay_active_memories(&conn, now, false).unwrap().0, 2);
+        assert_eq!(
+            conn.total_changes() - before,
+            2,
+            "metadata-only decay rewrote the index"
+        );
+        let state: (String, String, i64) = conn
+            .query_row(
+                "SELECT (SELECT content FROM memories WHERE id='old' AND forget_stage='summarized'),
+                        (SELECT forget_stage FROM memories WHERE id='active'),
+                        (SELECT updated_at FROM memories WHERE id='undated')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(state, (content, "active".into(), 1));
     }
 
     #[test]
@@ -4017,6 +4067,41 @@ mod tests {
     }
 
     #[test]
+    fn update_memory_rejects_stale_scope_without_republishing_a_restricted_item() {
+        let (_tmp, conn) = setup_db();
+        conn.execute(
+            "INSERT INTO memories (id,scope,category,content,importance,created_at,updated_at)
+             VALUES ('doc','global','knowledge','draft',3,1,1)",
+            [],
+        )
+        .unwrap();
+        let edit = |expected_scope: Option<&str>, scope: &str| UpdateMemoryRequest {
+            id: "doc".into(),
+            expected_scope: expected_scope.map(str::to_owned),
+            scope: scope.into(),
+            category: "knowledge".into(),
+            content: "draft".into(),
+            importance: 3,
+            is_permanent: false,
+        };
+        update_memory_impl(&conn, edit(Some("global"), "project:one")).unwrap();
+        for snapshot in [Some("global"), None] {
+            let error = update_memory_impl(&conn, edit(snapshot, "global")).unwrap_err();
+            assert!(error.contains("适用范围已变更"));
+        }
+        let stored: (String, i64) = conn
+            .query_row(
+                "SELECT scope, (SELECT count(*) FROM memory_history WHERE memory_id='doc')
+                 FROM memories WHERE id='doc'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored, ("project:one".into(), 1));
+        update_memory_impl(&conn, edit(Some("project:one"), "global")).unwrap();
+    }
+
+    #[test]
     fn update_memory_edits_fields_and_writes_history() {
         unsafe {
             crate::vector_store::load_extension_globally();
@@ -4040,6 +4125,7 @@ mod tests {
         update_memory_impl(
             &conn,
             UpdateMemoryRequest {
+                expected_scope: None,
                 id: "m1".to_string(),
                 scope: "global".to_string(),
                 category: "preference".to_string(),
@@ -4088,6 +4174,7 @@ mod tests {
         update_memory_impl(
             &conn,
             UpdateMemoryRequest {
+                expected_scope: None,
                 id: "m1".into(),
                 scope: "global".into(),
                 category: "preference".into(),
@@ -4117,6 +4204,7 @@ mod tests {
         assert!(update_memory_impl(
             &conn,
             UpdateMemoryRequest {
+                expected_scope: None,
                 id: "m1".into(),
                 scope: "global".into(),
                 category: "preference".into(),
@@ -4311,6 +4399,48 @@ mod tests {
                 0
             );
         }
+    }
+
+    #[tokio::test]
+    async fn automatic_review_keeps_a_quoted_revision_without_learning_local_reactions() {
+        const REVIEW: &str = r#"{
+          "memories": [
+            {"category":"preference","content":"不喜欢任何玩笑"},
+            {"category":"preference","content":"偏好短答"},
+            {"category":"preference","content":"先说困难"}
+          ],
+          "explicit_preferences": [
+            {"memory_index":0,"source_index":0,"quote":"我不喜欢你这个说法"},
+            {"memory_index":2,"source_index":1,"quote":"以后聊工作进度时改为先说困难"}
+          ],
+          "summary":"偏好复盘"
+        }"#;
+        let (_file, conn) = setup_db();
+        conn.execute_batch(
+            "INSERT INTO sessions(id,title,created_at,updated_at) VALUES('s','Main',1,1);
+             INSERT INTO messages(id,session_id,role,content,parent_id,created_at) VALUES
+               ('a','s','assistant','你肯定不喜欢任何玩笑。',NULL,1),
+               ('u1','s','user','我不喜欢你这个说法。','a',2),
+               ('u2','s','user','今天有点累，说短点。以后聊工作进度时改为先说困难。','u1',3);
+             UPDATE sessions SET leaf_message_id='u2' WHERE id='s';",
+        )
+        .unwrap();
+        let db = Arc::new(Mutex::new(conn));
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        run_evolution_review_impl(
+            db.clone(),
+            "s",
+            Box::new(StaticProvider(prompts.clone(), ReviewReply::Text(REVIEW))),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!prompts.lock().unwrap()[0].contains("你肯定不喜欢任何玩笑"));
+        let conn = db.lock().unwrap();
+        let learned = crate::agent::adaptive_constraints::learned_preferences(&conn).unwrap();
+        assert_eq!(learned.len(), 1);
+        assert_eq!(learned[0].content, "以后聊工作进度时改为先说困难");
+        assert_eq!(learned[0].source_created_at, Some(3));
     }
 
     #[test]
@@ -4559,7 +4689,16 @@ mod tests {
             }
             let opening = crate::agent::adaptive_constraints::render_opening_preference_timeline(
                 &config.adaptive_constraints,
+                "工作进度和新概念",
             );
+            let targeted = crate::agent::adaptive_constraints::render_opening_preference_timeline(
+                &config.adaptive_constraints,
+                request,
+            );
+            assert_eq!(targeted.contains(TEACHING), session == "project");
+            assert_eq!(targeted.contains(CHANGED), session == "daily");
+            assert_eq!(targeted.contains(OLD), session == "daily");
+            assert!(!targeted.contains(TODAY));
             assert!(opening.find(OLD).unwrap() < opening.find(TEACHING).unwrap());
             assert!(opening.find(TEACHING).unwrap() < opening.find(CHANGED).unwrap());
             assert!(!opening.contains(TODAY));

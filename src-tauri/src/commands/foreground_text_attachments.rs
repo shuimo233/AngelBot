@@ -155,12 +155,14 @@ pub(crate) fn metadata(attachments: &[TextAttachment]) -> Option<String> {
 pub(crate) fn from_metadata(metadata: Option<&str>) -> Result<Vec<TextAttachment>, String> {
     // Older metadata is not necessarily JSON; unrelated legacy values do not
     // imply an attachment. A present snapshot key, however, must validate.
-    let Some(value) =
-        metadata.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
-    else {
-        return Ok(Vec::new());
-    };
-    let Some(value) = value.get("textAttachments") else {
+    let metadata = metadata.and_then(|text| serde_json::from_str(text).ok());
+    from_metadata_value(metadata.as_ref())
+}
+
+pub(crate) fn from_metadata_value(
+    metadata: Option<&serde_json::Value>,
+) -> Result<Vec<TextAttachment>, String> {
+    let Some(value) = metadata.and_then(|value| value.get("textAttachments")) else {
         return Ok(Vec::new());
     };
     let attachments: Vec<TextAttachment> = serde_json::from_value(value.clone())
